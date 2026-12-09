@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from tests.fixtures.services import FAKE_TG
 
-from identity_hub import IdentityCreate, IdentityHub, LeaseLost, LeaseMode, SpaceHandle, ValidationFailed
+from identity_hub import IdentityCreate, IdentityHub, LeaseLost, SpaceHandle, ValidationFailed
 from identity_hub.clock import FakeClock
 from identity_hub.enums import LeaseEndReason
 from identity_hub.read.events import EventFilters
@@ -81,7 +81,7 @@ async def test_renewal_never_passes_the_deadline(hub_under_test: IdentityHub, sp
 
     batch = (await hub_under_test._store.renew_leases([lease._row.token], 60.0))[lease._row.token]
     async with space._tx(own=True) as tx:
-        single = await tx.extend_lease(lease._row, 60.0, LeaseCounters.empty(), shared=False)
+        single = await tx.extend_lease(lease._row, 60.0, LeaseCounters.empty())
 
     assert batch.expires_at == single.expires_at == lease.hold_deadline
     await lease.release()
@@ -206,7 +206,7 @@ async def test_plain_expiry_stays_expired(hub_under_test: IdentityHub, space: Sp
 
 
 async def test_shared_lease_respects_the_deadline(hub_under_test: IdentityHub, space: SpaceHandle) -> None:
-    hub_under_test.register_service(replace(FAKE_TG, name="fake_shared", lease_mode=LeaseMode.SHARED))
+    hub_under_test.register_service(replace(FAKE_TG, name="fake_shared", max_holders=None))
     await hub_under_test.start()  # строка сервиса в БД
     await _ready(space, service="fake_shared")
     lease = await space.pools.define("read", service="fake_shared", holder="r", **TIMING).acquire(
@@ -215,12 +215,12 @@ async def test_shared_lease_respects_the_deadline(hub_under_test: IdentityHub, s
     assert lease.hold_deadline == lease.acquired_at + HOLD
 
     async with space._tx(own=True) as tx:
-        live = await tx.extend_lease(lease._row, 60.0, LeaseCounters.empty(), shared=True)
+        live = await tx.extend_lease(lease._row, 60.0, LeaseCounters.empty())
     assert live.expires_at == lease.hold_deadline
 
     await _pass(hub_under_test, 1.2)
     async with space._tx(own=True) as tx:
-        gone = await tx.extend_lease(lease._row, 60.0, LeaseCounters.empty(), shared=True)
+        gone = await tx.extend_lease(lease._row, 60.0, LeaseCounters.empty())
     assert gone == LeaseRenewal(None, LeaseEndReason.MAX_HOLD)
 
 
@@ -244,5 +244,5 @@ async def _ids(space: SpaceHandle) -> list[Any]:
 async def _renewals(hub: IdentityHub, space: SpaceHandle, lease: Any) -> tuple[LeaseRenewal, LeaseRenewal]:
     batch = (await hub._store.renew_leases([lease._row.token], 60.0))[lease._row.token]
     async with space._tx(own=True) as tx:
-        single = await tx.extend_lease(lease._row, 60.0, LeaseCounters.empty(), shared=False)
+        single = await tx.extend_lease(lease._row, 60.0, LeaseCounters.empty())
     return batch, single

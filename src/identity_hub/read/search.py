@@ -107,10 +107,13 @@ class AccountSearchOptions:
 
 @dataclass(frozen=True, slots=True)
 class AccountLeaseInfo:
+    """Старейшая живая аренда аккаунта и число его держателей (D-354)."""
+
     pool: str
     holder: str
     acquired_at: datetime
     expires_at: datetime
+    holders: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,7 +367,7 @@ class SearchMixin(SpaceBase):
             # I6.2 (R2-D08): детали страницы читаются пачкой — число запросов не растёт со строками
             link_counts = await tx.link_counts(page_ids)
             regions_by_id = await tx.regions_for(page_ids)
-            leases_by_id = await tx.current_leases_for(page_ids)
+            leases_by_id = await tx.live_leases_for(page_ids)
             proxies_by_id = await tx.bindings_for(page_ids)
             history_by_id = await tx.last_lease_for(page_ids)
             usage_by_id = await tx.quota_usage_for(page_ids) if options.quota_kind is not None else {}
@@ -372,7 +375,8 @@ class SearchMixin(SpaceBase):
             items: list[AccountListItem] = []
             for row in page_rows:
                 regions = regions_by_id.get(row.id, [])
-                lease = leases_by_id.get(row.id)
+                live = leases_by_id.get(row.id, [])
+                lease = live[0] if live else None
                 proxy = proxies_by_id.get(row.id)
                 last_lease = history_by_id.get(row.id)
                 blockers = _account_blockers(row, now)
@@ -425,6 +429,7 @@ class SearchMixin(SpaceBase):
                                 lease.holder,
                                 lease.acquired_at,
                                 lease.expires_at,
+                                len(live),
                             )
                             if lease is not None
                             else None

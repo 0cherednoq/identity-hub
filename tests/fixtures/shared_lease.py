@@ -1,19 +1,15 @@
-"""FR-6.6: общий сценарий shared-аренды для MemoryStore и PostgreSQL (D-140)."""
+"""FR-6.6: общий сценарий аренды без лимита держателей для MemoryStore и PostgreSQL (D-140, D-354)."""
 
 from __future__ import annotations
 
 from dataclasses import replace
 
-import pytest
-
 from identity_hub.enums import Lifecycle
-from identity_hub.errors import ValidationFailed
 from identity_hub.hub import IdentityHub
-from identity_hub.service import LeaseMode
 from tests.fixtures.api import register
 from tests.fixtures.services import FAKE_TG
 
-SHARED_TG = replace(FAKE_TG, name="imap", lease_mode=LeaseMode.SHARED)
+SHARED_TG = replace(FAKE_TG, name="imap", max_holders=None)
 
 
 async def check_parallel_shared_leases_keep_writing(hub: IdentityHub) -> None:
@@ -29,9 +25,11 @@ async def check_parallel_shared_leases_keep_writing(hub: IdentityHub) -> None:
 
     async with first.operation("probe"):
         pass
+    await first.session()  # при нескольких держателях слот пишется от прочитанной ревизии (D-357)
     await first.save_session({"auth_key": "s1"})
     async with second.operation("probe"):
         pass
+    await second.session()
     await second.save_session({"auth_key": "s2"})
     await first.release()
     await second.release()
@@ -56,11 +54,16 @@ async def check_shared_rotates_least_recently_leased(hub: IdentityHub) -> None:
     await lease.release()
 
 
-async def check_shared_rejects_idempotency_key(hub: IdentityHub) -> None:
-    """Ключ идемпотентности не поддерживается в shared-режиме — явная ошибка вместо молчаливого игнора."""
+async def check_idempotency_key_among_many_holders(hub: IdentityHub) -> None:
+    """Ключ идемпотентности работает и при нескольких держателях: аренда хранится строкой (D-354)."""
     space = hub.space("shared-key", create=True)
     await register(
         space, service=SHARED_TG, external_ref="box-k", session={"auth_key": "s"}, lifecycle=Lifecycle.READY
     )
-    with pytest.raises(ValidationFailed, match="shared"):
-        await space.pools.define("mail", service=SHARED_TG).acquire(idempotency_key="job:1")
+    pool = space.pools.define("mail", service=SHARED_TG)
+    neighbour = await pool.acquire()
+    first = await pool.acquire(idempotency_key="job:1")
+    again = await pool.acquire(idempotency_key="job:1")
+    assert again.lease_id == first.lease_id != neighbour.lease_id
+    await first.release()
+    await neighbour.release()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import timedelta
 from typing import Any
 from uuid import uuid4
@@ -147,6 +148,16 @@ async def test_cleanup_statements_use_indexes(hub: IdentityHub, space: SpaceHand
                 continue  # список пространств — справочник из нескольких строк
             rows = await conn.exec_driver_sql("EXPLAIN " + statement, parameters)
             plan = "\n".join(str(row[0]) for row in rows)
+            scanned = set(re.findall(r"Seq Scan on (\w+)", plan))
+            if scanned and not scanned & tables:
+                # Таблицу, которую тест не наполнял, планировщик читает последовательно, если
+                # autovacuum успел записать ей «0 страниц»: индекс ради нуля строк не нужен. Это
+                # зависит от времени прогона, а не от схемы, поэтому пригодность индекса для неё
+                # проверяется без оценки стоимости. Наполненные таблицы — по обычному плану.
+                await conn.exec_driver_sql("SET enable_seqscan = off")
+                rows = await conn.exec_driver_sql("EXPLAIN " + statement, parameters)
+                await conn.exec_driver_sql("RESET enable_seqscan")
+                plan = "\n".join(str(row[0]) for row in rows)
             assert "Seq Scan" not in plan, f"{statement}\n{plan}"
 
 

@@ -8,7 +8,7 @@ from uuid import UUID
 
 from identity_hub.domain.idempotency import LEASE_FAMILY, fingerprint
 from identity_hub.enums import LeaseUnavailableReason
-from identity_hub.errors import IdempotencyConflict, LeaseUnavailable, ValidationFailed
+from identity_hub.errors import IdempotencyConflict, LeaseUnavailable
 from identity_hub.events import EventDraft
 from identity_hub.pool import Pool
 from identity_hub.proxy_allocator import (
@@ -80,7 +80,7 @@ def request_base(pool: Pool[Any, Any], primary: ProxyGroupRow | None) -> dict[st
         "version": 2,
         "service": pool.service.name,
         "service_revision": pool._service_revision,
-        "lease_mode": str(pool.service.lease_mode),
+        "lease_mode": "exclusive" if pool.exclusive else "shared",
         "policy": None
         if policy is None
         else {
@@ -148,8 +148,6 @@ async def issue(
         reuse = False
     actual = current_group if reuse else primary
     if managed(actual):
-        if pool.shared:
-            raise ValidationFailed("allocations accounting requires exclusive leases")
         assert actual is not None
         request = request_snapshot(pool, primary, actual)
         allocation = await reserve(

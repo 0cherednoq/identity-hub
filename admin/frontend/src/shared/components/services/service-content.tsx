@@ -12,6 +12,13 @@ import {
   TableRow,
 } from "@/shared/ui/table";
 
+function holdersLabel(maxHolders: number | null) {
+  if (maxHolders === null) return "без лимита держателей";
+  return maxHolders === 1
+    ? "1 держатель"
+    : `до ${String(maxHolders)} держателей`;
+}
+
 function Support({ value }: { value: boolean }) {
   return (
     <Badge variant={value ? "secondary" : "outline"}>
@@ -50,7 +57,9 @@ export function ServiceCatalogContent({
               факторов
             </p>
             <div className="flex flex-wrap gap-2">
-              <Badge variant="outline">{item.capabilities.lease_mode}</Badge>
+              <Badge variant="outline">
+                {holdersLabel(item.capabilities.max_holders)}
+              </Badge>
               <Support value={item.proxy_policy.supported} />
             </div>
           </CardContent>
@@ -115,8 +124,10 @@ export function ServiceDetailContent({
               </div>
             ))}
             <p>
-              Режим аренды:{" "}
-              <Badge variant="outline">{item.capabilities.lease_mode}</Badge>
+              Аренда аккаунта:{" "}
+              <Badge variant="outline">
+                {holdersLabel(item.capabilities.max_holders)}
+              </Badge>
             </p>
             <p>Импортёров: {item.capabilities.importer_count}</p>
           </CardContent>

@@ -15,7 +15,6 @@ from identity_hub import (
     IdentityCreate,
     IdentityHub,
     LeaseLost,
-    LeaseMode,
     LeaseUnavailable,
     SpaceHandle,
     Throttle,
@@ -241,7 +240,7 @@ async def test_shared_holders_use_one_atomic_state(hub_under_test: IdentityHub, 
         replace(
             FAKE_TG,
             name="fake_shared_throttle",
-            lease_mode=LeaseMode.SHARED,
+            max_holders=None,
             throttles={"api": Throttle(2, timedelta(seconds=10))},
         )
     )

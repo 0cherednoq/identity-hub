@@ -112,7 +112,7 @@ async def test_orphan_closed_after_old_runtime_lost_current_row(space, hub_under
     _, _, (old,) = await _setup(space)
     if backend_sessionmaker is None:
         store = hub_under_test._store
-        store._state.leases.pop(old.identity_id)
+        store._state.leases.pop(old.lease_id)
         store._state.history[old.lease_id] = replace(
             store._state.history[old.lease_id], released_at=hub_under_test.clock.now()
         )

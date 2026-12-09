@@ -220,6 +220,7 @@ class _MemoryState:
     session_slots: dict[tuple[UUID, str], UUID] = field(default_factory=dict)
     links: dict[tuple[UUID, str], UUID] = field(default_factory=dict)
     data: dict[tuple[UUID, str], DataRow] = field(default_factory=dict)
+    # lease_id → строка: у аккаунта столько строк, сколько держателей (D-354)
     leases: dict[UUID, LeaseRow] = field(default_factory=dict)
     history: dict[UUID, LeaseHistoryRow] = field(default_factory=dict)
     # lease_id → пространство: история переживает удаление аккаунта, как ih_lease_history.space_id
@@ -333,6 +334,14 @@ def _window_start(now: datetime, charge: QuotaCharge) -> datetime:
     return _utc(charge.origin) + timedelta(seconds=(seconds // charge.window_seconds) * charge.window_seconds)
 
 
+def _leases_of(state: Any, identity_id: UUID) -> list[LeaseRow]:
+    """Строки аренд аккаунта, старейшая первой — порядок `live_leases` в PostgreSQL."""
+    return sorted(
+        (row for row in state.leases.values() if row.identity_id == identity_id),
+        key=lambda row: (row.acquired_at, row.lease_id),
+    )
+
+
 def _gone(state: Any, token: UUID) -> LeaseRenewal:
     """Чем кончилась аренда с этим token — как `_renewals_of_gone` в PostgreSQL."""
     lease_id = next((key for key, value in state.history_tokens.items() if value == token), None)
@@ -341,7 +350,7 @@ def _gone(state: Any, token: UUID) -> LeaseRenewal:
         return LeaseRenewal(None)
     if history.released_at is not None:
         return LeaseRenewal(None, LeaseEndReason(history.end_reason))
-    current = state.leases.get(history.identity_id)
+    current = state.leases.get(history.lease_id)
     if current is None or current.token != token:
         return LeaseRenewal(None)
     # строка наша, но срок вышел
@@ -781,12 +790,16 @@ class MemoryTx(StoreTx):
         expires_at: datetime | None = None,
         mode: str = "in_place",
         value_fingerprint: str | None = None,
+        expected_revision: int | None = None,
     ) -> SessionWrite | None:
         if self._own(identity_id) is None:
             return None
         current = self._current_session(identity_id, slot)
         if current is not None and current.written_by_fencing > fencing:
             return None
+        actual = current.revision if current is not None else 0
+        if expected_revision is not None and expected_revision != actual:  # условная запись (D-357)
+            raise RevisionConflict("session", f"{identity_id}/{slot}", expected_revision, actual)
         if current is not None and mode == "in_place":
             updated = replace(
                 current,
@@ -918,8 +931,8 @@ class MemoryTx(StoreTx):
         self.state.acceptance.pop(identity_id, None)
         self.state.probe_attempts.pop(identity_id, None)
         # как каскад в PostgreSQL: строка аренды уходит, а её незакрытая история закрывается (R2-D14)
-        stale = self.state.leases.pop(identity_id, None)
-        if stale is not None:
+        for stale in _leases_of(self.state, identity_id):
+            self.state.leases.pop(stale.lease_id)
             history = self.state.history.get(stale.lease_id)
             if history is not None and history.released_at is None:
                 self.state.history[stale.lease_id] = replace(
@@ -1078,11 +1091,24 @@ class MemoryTx(StoreTx):
             return False
         if query.among is not None and row.id not in query.among:  # множество из `_with_among_ids`
             return False
-        lease = self.state.leases.get(row.id)
-        if not query.shared and lease is not None and lease.expires_at > now:
-            return False
+        if not query.any_lease:
+            live = self._live(row.id)
+            if query.max_holders == 1:
+                if live:
+                    return False
+            elif any(lease.exclusive for lease in live) or (
+                query.max_holders is not None and len(live) >= query.max_holders
+            ):
+                return False  # к живой эксклюзивной не подселяемся; лимит держателей (D-354)
+            elif (
+                query.pool is not None
+                and query.pool_max_holders is not None
+                and sum(lease.pool == query.pool for lease in live) >= query.pool_max_holders
+            ):
+                return False  # лимит держателей в пределах пула (D-358)
         if (
-            not query.shared
+            not query.any_lease
+            and query.max_holders == 1
             and row.yield_reserved_until is not None
             and row.yield_reserved_until > now
             and row.yield_reserved_priority is not None
@@ -1141,7 +1167,7 @@ class MemoryTx(StoreTx):
     async def request_yield(
         self, query: CandidateQuery, priority: int, grace_seconds: float | None = None
     ) -> YieldRequest | None:
-        admissible = replace(_with_among_ids(query), shared=True)
+        admissible = replace(_with_among_ids(query), any_lease=True)
         victims = [
             lease
             for lease in self.state.leases.values()
@@ -1159,7 +1185,7 @@ class MemoryTx(StoreTx):
             and victim.yield_requested_at is not None
             and victim.yield_requested_at + timedelta(seconds=grace_seconds) <= self._now
         ):
-            await close_lease_use(self, victim, shared=False)
+            await close_lease_use(self, victim)
             history = self.state.history[victim.lease_id]
             self.state.history[victim.lease_id] = replace(
                 history,
@@ -1168,7 +1194,7 @@ class MemoryTx(StoreTx):
                 end_reason=str(LeaseEndReason.YIELDED),
             )
             self._record_throttle_recovery_end(victim.identity_id, self._now)
-            self.state.leases.pop(victim.identity_id)
+            self.state.leases.pop(victim.lease_id)
             identity = self._own(victim.identity_id)
             assert identity is not None
             self.state.identities[identity.id] = replace(
@@ -1180,7 +1206,7 @@ class MemoryTx(StoreTx):
         if victim.yield_requested_priority is not None and victim.yield_requested_priority >= priority:
             return None
         updated = replace(victim, yield_requested_at=self._now, yield_requested_priority=priority)
-        self.state.leases[victim.identity_id] = updated
+        self.state.leases[victim.lease_id] = updated
         identity = self._own(victim.identity_id)
         assert identity is not None
         await self.emit(
@@ -1243,14 +1269,13 @@ class MemoryTx(StoreTx):
         )
 
     async def count_live_candidates(self, query: CandidateQuery, limit: int) -> int:
-        unrestricted = replace(_with_among_ids(query), shared=True)
+        unrestricted = replace(_with_among_ids(query), any_lease=True)
         return min(
             limit,
             sum(
                 row.space_id == self.space.id
                 and self._candidate(row, unrestricted)
-                and (lease := self.state.leases.get(row.id)) is not None
-                and lease.expires_at > self._now
+                and bool(self._live(row.id))
                 for row in self.state.identities.values()
             ),
         )
@@ -1267,6 +1292,9 @@ class MemoryTx(StoreTx):
             None,
         )
 
+    def _live(self, identity_id: UUID) -> list[LeaseRow]:
+        return [row for row in _leases_of(self.state, identity_id) if row.expires_at > self._now]
+
     async def acquire_lease(
         self,
         identity: IdentityRow,
@@ -1275,11 +1303,12 @@ class MemoryTx(StoreTx):
         holder: str,
         ttl_seconds: float,
         idempotency_key: str | None,
-        shared: bool,
+        max_holders: int | None = 1,
+        pool_max_holders: int | None = None,
         proxy_id: UUID | None = None,
         options: LeaseOptions = NO_LEASE_OPTIONS,
         lease_id: UUID | None = None,
-    ) -> tuple[LeaseRow, LeaseRow | None]:
+    ) -> tuple[LeaseRow, tuple[LeaseRow, ...]]:
         if lease_id is not None and lease_id in self.state.history:
             raise AlreadyExists("lease", lease_id)
         current = self._own(identity.id)
@@ -1287,27 +1316,37 @@ class MemoryTx(StoreTx):
             raise LeaseUnavailable(
                 f"аккаунт {identity.id} недоступен", reason=LeaseUnavailableReason.NO_CANDIDATES
             )
-        reclaimed: LeaseRow | None = None
-        old = self.state.leases.get(identity.id)
-        if not shared and old is not None:
+        exclusive = max_holders == 1
+        held = _leases_of(self.state, identity.id)
+        live = [row for row in held if row.expires_at > self._now]
+        if (
+            (exclusive and live)
+            or any(row.exclusive for row in live)
+            or (max_holders is not None and len(live) >= max_holders)
+            or (pool_max_holders is not None and sum(row.pool == pool for row in live) >= pool_max_holders)
+        ):
+            raise LeaseUnavailable(f"аккаунт {identity.id} уже в аренде", reason=LeaseUnavailableReason.BUSY)
+        reclaimed: list[LeaseRow] = []
+        for old in held:
             if old.expires_at > self._now:
-                raise LeaseUnavailable(
-                    f"аккаунт {identity.id} уже в аренде", reason=LeaseUnavailableReason.BUSY
-                )
+                continue
+            # просроченная строка места не занимает с момента истечения, уборку не ждём (D-355)
             await close_reclaimed_use(self, old)
             history = self.state.history[old.lease_id]
             if history.released_at is None:
-                reclaimed = old
+                reclaimed.append(old)
                 self.state.history[old.lease_id] = replace(
                     history,
                     released_at=old.expires_at,
                     duration=old.expires_at - history.acquired_at,
                     end_reason=str(expiry_reason(history.hold_deadline, old.expires_at)),
                 )
-                self._record_throttle_recovery_end(identity.id, old.expires_at)
-        # shared-аренды не вытесняют друг друга: fencing растёт только при эксклюзивном захвате (D-140)
-        fencing = current.fencing_seq if shared else current.fencing_seq + 1
-        # время захвата ставят обе аренды — по нему идёт LRU-выборка (IMP-01, D-209)
+                if old.exclusive:
+                    self._record_throttle_recovery_end(identity.id, old.expires_at)
+            self.state.leases.pop(old.lease_id)
+        # fencing растёт только при эксклюзивном захвате: остальные держатели берут текущий номер (D-355)
+        fencing = current.fencing_seq + 1 if exclusive else current.fencing_seq
+        # время захвата ставят все аренды — по нему идёт LRU-выборка (IMP-01, D-209)
         self.state.identities[identity.id] = replace(
             current,
             fencing_seq=fencing,
@@ -1340,9 +1379,9 @@ class MemoryTx(StoreTx):
             ref=options.ref,
             hold_deadline=hold_deadline,
             priority=options.priority,
+            exclusive=exclusive,
         )
-        if not shared:
-            self.state.leases[identity.id] = lease
+        self.state.leases[lease.lease_id] = lease
         self.state.history_spaces[lease.lease_id] = self.space.id
         self.state.history_tokens[lease.lease_id] = lease.token
         self.state.history[lease.lease_id] = LeaseHistoryRow(
@@ -1366,7 +1405,7 @@ class MemoryTx(StoreTx):
             hold_deadline=hold_deadline,
             priority=options.priority,
         )
-        return lease, reclaimed
+        return lease, tuple(reclaimed)
 
     async def extend_lease(
         self,
@@ -1374,40 +1413,26 @@ class MemoryTx(StoreTx):
         ttl_seconds: float,
         counters: LeaseCounters,
         *,
-        shared: bool,
         flush: bool = True,
     ) -> LeaseRenewal:
-        if not shared:
-            current = self.state.leases.get(lease.identity_id)
-            if current is None or current.token != lease.token or current.expires_at <= self._now:
-                return _gone(self.state, lease.token)
+        current = self.state.leases.get(lease.lease_id)
+        if current is None or current.token != lease.token or current.expires_at <= self._now:
+            return _gone(self.state, lease.token)
         history = self.state.history.get(lease.lease_id)
         if history is None or history.released_at is not None:
             return _gone(self.state, lease.token)
-        expires_at = self._now + timedelta(seconds=ttl_seconds)
-        if shared and history.hold_deadline is not None and history.hold_deadline <= self._now:
-            return LeaseRenewal(None, LeaseEndReason.MAX_HOLD)  # потолок разделяемой — в истории
-        if not shared and current is not None:
-            expires_at = max(expires_at, current.expires_at)  # продление не укорачивает (D-213)
+        # продление не укорачивает (D-213) и не выходит за потолок удержания
+        expires_at = max(self._now + timedelta(seconds=ttl_seconds), current.expires_at)
         if history.hold_deadline is not None:
-            expires_at = min(expires_at, history.hold_deadline)  # и не выходит за потолок удержания
-        if not shared and current is not None:
-            self.state.leases[lease.identity_id] = replace(
-                current, expires_at=expires_at, heartbeat_at=self._now
+            expires_at = min(expires_at, history.hold_deadline)
+        self.state.leases[lease.lease_id] = replace(current, expires_at=expires_at, heartbeat_at=self._now)
+        if flush:
+            self.state.history[lease.lease_id] = replace(
+                history, last_heartbeat_at=self._now, **_merge_counters(history, counters)
             )
-            if not flush:
-                return LeaseRenewal(expires_at, yield_requested=current.yield_requested_at is not None)
-        self.state.history[lease.lease_id] = replace(
-            history, last_heartbeat_at=self._now, **_merge_counters(history, counters)
-        )
-        return LeaseRenewal(
-            expires_at,
-            yield_requested=(not shared and current is not None and current.yield_requested_at is not None),
-        )
+        return LeaseRenewal(expires_at, yield_requested=current.yield_requested_at is not None)
 
-    async def release_lease(
-        self, lease: LeaseRow, reason: str, counters: LeaseCounters, *, shared: bool
-    ) -> str:
+    async def release_lease(self, lease: LeaseRow, reason: str, counters: LeaseCounters) -> str:
         if (
             self.state.history_spaces.get(lease.lease_id) != self.space.id
             or self.state.history_tokens.get(lease.lease_id) != lease.token
@@ -1416,18 +1441,20 @@ class MemoryTx(StoreTx):
         history = self.state.history.get(lease.lease_id)
         if history is None or history.identity_id != lease.identity_id or history.fencing != lease.fencing:
             return "closed"
-        await close_lease_use(self, lease, shared=shared)
-        if history is None or history.released_at is not None:
-            return "revoked" if history is not None and history.end_reason == "revoked" else "closed"
+        await close_lease_use(self, lease)
+        if history.released_at is not None:
+            return "revoked" if history.end_reason == "revoked" else "closed"
         released_at, end_reason, expired = self._now, reason, False
-        if not shared:
-            current = self.state.leases.get(lease.identity_id)
-            if current is None or current.token != lease.token:
-                return "closed"
-            self.state.leases.pop(lease.identity_id)
-            if current.expires_at <= self._now:  # срок вышел, аккаунт никто не взял (D-213)
-                released_at, expired = current.expires_at, True
-                end_reason = str(expiry_reason(history.hold_deadline, released_at))
+        current = self.state.leases.get(lease.lease_id)
+        if current is not None and current.token == lease.token:
+            # завершение удаляет строку: место освобождается сразу (D-355)
+            self.state.leases.pop(lease.lease_id)
+        else:
+            current = None
+        if current is None or current.expires_at <= self._now:
+            # срок вышел, аккаунт никто не взял: история закрывается как истёкшая (D-213)
+            released_at, expired = current.expires_at if current is not None else self._now, True
+            end_reason = str(expiry_reason(history.hold_deadline, released_at))
         self.state.history[lease.lease_id] = replace(
             history,
             released_at=released_at,
@@ -1435,7 +1462,8 @@ class MemoryTx(StoreTx):
             end_reason=end_reason,
             **_merge_counters(history, counters),
         )
-        if not shared and end_reason in UNCLEAN_LEASE_ENDS:
+        exclusive = current.exclusive if current is not None else lease.exclusive
+        if exclusive and end_reason in UNCLEAN_LEASE_ENDS:
             self._record_throttle_recovery_end(lease.identity_id, released_at)
         return "expired" if expired else "released"
 
@@ -1476,24 +1504,15 @@ class MemoryTx(StoreTx):
     async def check_fence(self, fence: LeaseFence, *, lock: bool = True) -> None:
         identity = self._own(fence.identity_id)
         if identity is not None and identity.fencing_seq == fence.fencing:
-            if fence.shared:
-                history = self.state.history.get(fence.lease_id)
-                if (
-                    history is not None
-                    and self.state.history_tokens.get(fence.lease_id) == fence.token
-                    and history.identity_id == fence.identity_id
-                    and history.released_at is None
-                ):
-                    return
-            else:
-                live = self.state.leases.get(fence.identity_id)
-                if (
-                    live is not None
-                    and live.lease_id == fence.lease_id
-                    and live.token == fence.token
-                    and live.expires_at > self._now
-                ):
-                    return
+            # владение — только строка аренды; открытая история его не подтверждает (D-355)
+            live = self.state.leases.get(fence.lease_id)
+            if (
+                live is not None
+                and live.identity_id == fence.identity_id
+                and live.token == fence.token
+                and live.expires_at > self._now
+            ):
+                return
         raise LeaseOwnershipLost(
             fence.lease_id, "fence", identity_id=fence.identity_id, fencing=fence.fencing
         )
@@ -1514,22 +1533,26 @@ class MemoryTx(StoreTx):
         row = self._own(identity_id)
         return row.fencing_seq if row else None
 
-    async def revoke_lease(self, identity_id: UUID) -> LeaseRow | None:
-        lease = self.state.leases.get(identity_id)
-        if lease is None or lease.expires_at <= self._now or self._own(identity_id) is None:
-            return None
-        await close_lease_use(self, lease, shared=False)
-        self.state.leases.pop(identity_id)
-        identity = self.state.identities[identity_id]
-        self.state.identities[identity_id] = replace(
-            identity, fencing_seq=identity.fencing_seq + 1, updated_at=self._now
-        )
-        history = self.state.history[lease.lease_id]
-        self.state.history[lease.lease_id] = replace(
-            history, released_at=self._now, duration=self._now - history.acquired_at, end_reason="revoked"
-        )
-        self._record_throttle_recovery_end(identity_id, self._now)
-        return lease
+    async def revoke_leases(self, identity_id: UUID, *, lease_id: UUID | None = None) -> list[LeaseRow]:
+        if self._own(identity_id) is None:
+            return []
+        revoked = [row for row in self._live(identity_id) if lease_id is None or row.lease_id == lease_id]
+        for lease in revoked:
+            await close_lease_use(self, lease)
+            self.state.leases.pop(lease.lease_id)
+            history = self.state.history[lease.lease_id]
+            self.state.history[lease.lease_id] = replace(
+                history, released_at=self._now, duration=self._now - history.acquired_at, end_reason="revoked"
+            )
+            if lease.exclusive:
+                self._record_throttle_recovery_end(identity_id, self._now)
+        if any(lease.exclusive for lease in revoked):
+            # отзыв неэксклюзивной аренды номер не трогает: он выбил бы остальных держателей (D-355)
+            identity = self.state.identities[identity_id]
+            self.state.identities[identity_id] = replace(
+                identity, fencing_seq=identity.fencing_seq + 1, updated_at=self._now
+            )
+        return revoked
 
     async def charge_quotas(
         self,
@@ -1859,8 +1882,7 @@ class MemoryTx(StoreTx):
             row = self.state.history.get(candidate.lease_id)
             if row is None or row.released_at is not None or row.proxy_allocation_id is None:
                 continue
-            lease = self.state.leases.get(row.identity_id)
-            if lease is not None and lease.lease_id == row.lease_id:
+            if row.lease_id in self.state.leases:
                 continue
             changed = replace(
                 row,
@@ -1952,35 +1974,34 @@ class MemoryTx(StoreTx):
         allocation = await self.proxy_allocation(allocation_id)
         if allocation is None:
             return False
-        row = self.state.leases.get(allocation.identity_id)
-        return (
-            row is not None
-            and (row.proxy_allocation_id == allocation_id or row.lease_id == allocation.owner_lease_id)
+        if self._own(allocation.identity_id) is None:
+            return False
+        return any(
+            (row.proxy_allocation_id == allocation_id or row.lease_id == allocation.owner_lease_id)
             and row.lease_id != excluding_lease_id
-            and row.expires_at > self._now
-            and self._own(row.identity_id) is not None
+            for row in self._live(allocation.identity_id)
         )
 
-    async def proxy_use_lease(self, allocation: ProxyAllocationRow) -> LeaseRow | None:
+    async def proxy_use_leases(self, allocation: ProxyAllocationRow) -> list[LeaseRow]:
         if allocation.space_id != self.space.id or self._own(allocation.identity_id) is None:
-            return None
-        row = self.state.leases.get(allocation.identity_id)
-        if row and (row.proxy_allocation_id == allocation.id or row.lease_id == allocation.owner_lease_id):
-            return row
-        return None
+            return []
+        return sorted(
+            (
+                row
+                for row in _leases_of(self.state, allocation.identity_id)
+                if row.proxy_allocation_id == allocation.id or row.lease_id == allocation.owner_lease_id
+            ),
+            key=lambda row: (row.expires_at, row.lease_id),
+        )
 
     async def proxy_attach_lease(
         self, fence: LeaseFence, allocation: ProxyAllocationRow, *, request: dict[str, Any] | None = None
     ) -> None:
         await self.check_fence(fence)
-        if (
-            fence.shared
-            or allocation.identity_id != fence.identity_id
-            or allocation.space_id != self.space.id
-        ):
+        if allocation.identity_id != fence.identity_id or allocation.space_id != self.space.id:
             raise ValidationFailed("invalid allocation lease")
-        self.state.leases[fence.identity_id] = replace(
-            self.state.leases[fence.identity_id],
+        self.state.leases[fence.lease_id] = replace(
+            self.state.leases[fence.lease_id],
             proxy_id=allocation.proxy_id,
             proxy_allocation_id=allocation.id,
             proxy_request=deepcopy(request),
@@ -1999,8 +2020,9 @@ class MemoryTx(StoreTx):
                 or history.released_at is not None
             ):
                 continue
-            current = self.state.leases.get(history.identity_id)
-            if current is None or current.lease_id != history.lease_id or current.expires_at > self._now:
+            # открытая история без строки аренды — потерянная запись, а не живая аренда (D-355)
+            current = self.state.leases.get(history.lease_id)
+            if current is not None and current.expires_at > self._now:
                 return True
         return False
 
@@ -2554,8 +2576,7 @@ class MemoryTx(StoreTx):
         haystack = row.search_text.casefold()
         if not all(term.casefold() in haystack for term in flt.terms):
             return False
-        lease = self.state.leases.get(row.id)
-        is_leased = lease is not None and lease.expires_at > self._now
+        is_leased = bool(self._live(row.id))
         if flt.leased is not None and is_leased != flt.leased:
             return False
         has_open_challenge = any(
@@ -2759,8 +2780,7 @@ class MemoryTx(StoreTx):
                 )
             )
         if flt.sort_by == "leased":
-            lease = self.state.leases.get(row.id)
-            return int(lease is not None and lease.expires_at > self._now)
+            return int(bool(self._live(row.id)))
         if flt.sort_by == "last_leased_at":
             values = [
                 history.acquired_at
@@ -2802,12 +2822,12 @@ class MemoryTx(StoreTx):
                 found[identity_id] = regions
         return found
 
-    async def current_leases_for(self, ids: Sequence[UUID]) -> dict[UUID, LeaseRow]:
-        found: dict[UUID, LeaseRow] = {}
+    async def live_leases_for(self, ids: Sequence[UUID]) -> dict[UUID, list[LeaseRow]]:
+        found: dict[UUID, list[LeaseRow]] = {}
         for identity_id in ids:
-            lease = await self.current_lease(identity_id)
-            if lease is not None:
-                found[identity_id] = lease
+            live = await self.live_leases(identity_id)
+            if live:
+                found[identity_id] = live
         return found
 
     async def bindings_for(self, ids: Sequence[UUID]) -> dict[UUID, ProxyRow]:
@@ -2847,10 +2867,17 @@ class MemoryTx(StoreTx):
         )
 
     async def current_lease(self, identity_id: UUID) -> LeaseRow | None:
-        lease = self.state.leases.get(identity_id)
-        return (
-            lease if lease is not None and lease.expires_at > self._now and self._own(identity_id) else None
-        )
+        live = await self.live_leases(identity_id)
+        return live[0] if live else None
+
+    async def lease_by_id(self, lease_id: UUID) -> LeaseRow | None:
+        row = self.state.leases.get(lease_id)
+        if row is None or row.expires_at <= self._now or self._own(row.identity_id) is None:
+            return None
+        return row
+
+    async def live_leases(self, identity_id: UUID) -> list[LeaseRow]:
+        return self._live(identity_id) if self._own(identity_id) else []
 
     async def data_namespaces(self, identity_id: UUID) -> list[tuple[str, int, int, datetime]]:
         if self._own(identity_id) is None:
@@ -2901,10 +2928,7 @@ class MemoryTx(StoreTx):
                         )
                         for row in owned
                     ),
-                    leased=sum(
-                        (lease := self.state.leases.get(row.id)) is not None and lease.expires_at > self._now
-                        for row in owned
-                    ),
+                    leased=sum(bool(self._live(row.id)) for row in owned),
                     heavy=sum(
                         row.standing in {"frozen", "banned", "deleted"}
                         or row.auth_state == "session_invalid"
@@ -3061,8 +3085,8 @@ class MemoryTx(StoreTx):
 
     def _lease_read_row(self, row: LeaseHistoryRow) -> LeaseReadRow:
         identity = self.state.identities[row.identity_id]
-        live = self.state.leases.get(row.identity_id)
-        own = live is not None and live.lease_id == row.lease_id
+        live = self.state.leases.get(row.lease_id)
+        own = live is not None
         expires_at = live.expires_at if live is not None and own else None
         values = {
             name: value for name, value in asdict(row).items() if name in LeaseReadRow.__dataclass_fields__
@@ -3213,6 +3237,10 @@ class MemoryTx(StoreTx):
     async def get_session(self, identity_id: UUID, slot: str) -> tuple[StoredPayload, str] | None:
         record = self._current_session(identity_id, slot) if self._own(identity_id) else None
         return (record.payload, record.status) if record is not None else None
+
+    async def get_session_record(self, identity_id: UUID, slot: str) -> tuple[StoredPayload, str, int] | None:
+        record = self._current_session(identity_id, slot) if self._own(identity_id) else None
+        return (record.payload, record.status, record.revision) if record is not None else None
 
     async def access_metadata(
         self, identity_id: UUID
@@ -4023,8 +4051,7 @@ class MemoryTx(StoreTx):
         for row in self.state.identities.values():
             if row.space_id != self.space.id or row.auth_state != "logging_in":
                 continue
-            lease = self.state.leases.get(row.id)
-            if lease is not None and lease.expires_at > self._now:
+            if self._live(row.id):
                 continue
             region = self.state.regions.get((row.id, "auth", "default"))
             stuck.append((row.id, region.changed_at if region is not None else row.updated_at))
@@ -4041,8 +4068,8 @@ class MemoryTx(StoreTx):
         )[:limit]
         drafts: list[EventDraft] = []
         for lease in expired:
-            await close_lease_use(self, lease, shared=False)
-            self.state.leases.pop(lease.identity_id, None)
+            await close_lease_use(self, lease)
+            self.state.leases.pop(lease.lease_id, None)
             history = self.state.history[lease.lease_id]
             if history.released_at is None:
                 self.state.history[lease.lease_id] = replace(
@@ -4051,7 +4078,10 @@ class MemoryTx(StoreTx):
                     duration=lease.expires_at - history.acquired_at,
                     end_reason=str(expiry_reason(history.hold_deadline, lease.expires_at)),
                 )
-                self._record_throttle_recovery_end(identity_id=lease.identity_id, ended_at=lease.expires_at)
+                if lease.exclusive:
+                    self._record_throttle_recovery_end(
+                        identity_id=lease.identity_id, ended_at=lease.expires_at
+                    )
                 identity = self.state.identities[lease.identity_id]
                 drafts.append(
                     EventDraft(
@@ -5044,12 +5074,12 @@ class MemoryStore(Store):
             now = self.clock.now()
             wanted = set(tokens)
             renewed: dict[UUID, LeaseRenewal] = {}
-            for identity_id, lease in list(self._state.leases.items()):
+            for lease_id, lease in list(self._state.leases.items()):
                 if lease.token in wanted and lease.expires_at > now:
                     expires_at = max(lease.expires_at, now + timedelta(seconds=ttl_seconds))
                     if lease.hold_deadline is not None:
                         expires_at = min(expires_at, lease.hold_deadline)
-                    self._state.leases[identity_id] = replace(lease, expires_at=expires_at, heartbeat_at=now)
+                    self._state.leases[lease_id] = replace(lease, expires_at=expires_at, heartbeat_at=now)
                     renewed[lease.token] = LeaseRenewal(
                         expires_at, yield_requested=lease.yield_requested_at is not None
                     )

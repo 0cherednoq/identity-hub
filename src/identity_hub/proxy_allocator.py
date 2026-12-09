@@ -139,9 +139,12 @@ async def _transition_events(
     identity = await tx.get_identity(row.identity_id)
     owner = lease_id or row.owner_lease_id or (previous.owner_lease_id if previous else None)
     if owner is None:
-        lease = await tx.current_lease(row.identity_id)
-        if lease is not None and lease.proxy_allocation_id == row.id:
-            owner = lease.lease_id
+        # у аккаунта может быть несколько живых аренд: владелец — та, что использует назначение
+        using = [
+            lease for lease in await tx.live_leases(row.identity_id) if lease.proxy_allocation_id == row.id
+        ]
+        if using:
+            owner = using[0].lease_id
     revision = (row.policy or {}).get("service_revision")
     was_bound = (
         row.state == "bound"
@@ -250,6 +253,16 @@ async def reserve(
             if proxy is None or proxy.pool != group or row.policy_fingerprint != policy_fingerprint:
                 raise ProxyAssignmentConflict("policy_changed", row.id)
             return row
+    for row in active:
+        # D-359: у аккаунта не больше одного незавершённого назначения. Резервом уже пользуется
+        # живая аренда другого держателя — новая присоединяется к нему, ёмкость прокси повторно
+        # не занимается. Захваты одного аккаунта сериализованы его блокировкой, поэтому двух
+        # резервов не возникает. Собственной строки аренды ещё нет: «используется» — значит соседом.
+        if row.state == "reserved" and await tx.proxy_allocation_in_use(row.id):
+            proxy = await tx.get_proxy(row.proxy_id)
+            if proxy is None or proxy.pool != group or row.policy_fingerprint != policy_fingerprint:
+                raise ProxyAssignmentConflict("policy_changed", row.id)
+            return row
     chosen = (
         await tx.get_proxy(proxy_id)
         if proxy_id is not None
@@ -326,10 +339,13 @@ async def attach_use(
         raise NotFound("proxy_allocation", allocation_id)
     await tx.proxy_lock_rows([row.proxy_id])
     if row.state not in {"reserved", "bound"} or (
-        row.state == "reserved" and row.owner_lease_id != fence.lease_id
+        row.state == "reserved"
+        and row.owner_lease_id != fence.lease_id
+        # присоединение (D-359): резерв соседа годится, пока им пользуется живая аренда
+        and not await tx.proxy_allocation_in_use(row.id, excluding_lease_id=fence.lease_id)
     ):
         raise ProxyAssignmentConflict("assignment_changed", row.id)
-    lease = await tx.current_lease(fence.identity_id)
+    lease = await tx.lease_by_id(fence.lease_id)  # аренда вызывающего, а не «аренда аккаунта» (D-359)
     if lease is None or lease.proxy_allocation_id not in {None, allocation_id}:
         raise ProxyAssignmentConflict("assignment_changed", row.id)
     await tx.proxy_attach_lease(fence, row, request=request)
@@ -354,12 +370,16 @@ async def confirm(
             {row.proxy_id, *(binding.proxy_id for binding in bindings), *(other.proxy_id for other in active)}
         )
     )
-    lease = await tx.current_lease(fence.identity_id)
+    lease = await tx.lease_by_id(fence.lease_id)
     if lease is None or lease.proxy_allocation_id != row.id:
         raise ProxyAssignmentConflict("assignment_changed", row.id)
     binding = bindings[0] if bindings else None
     if row.state == "bound" and binding is not None and binding.allocation_id == row.id:
         return row, False
+    if row.state == "reserved" and row.owner_lease_id != fence.lease_id:
+        # D-359: подтверждать может любая аренда, присоединённая к резерву (проверено выше по
+        # `lease.proxy_allocation_id`); владение сначала переходит к ней.
+        row = await _transfer_ownership(tx, row, fence.lease_id)
     if row.state != "reserved" or row.owner_lease_id != fence.lease_id:
         current_pair = (binding.allocation_id, binding.proxy_id) if binding else (None, None)
         if current_pair != (row.expected_binding_id, row.expected_proxy_id):
@@ -432,6 +452,13 @@ async def detach(
     return result
 
 
+async def _transfer_ownership(tx: StoreTx, row: ProxyAllocationRow, lease_id: UUID) -> ProxyAllocationRow:
+    """Резерв переходит к другой живой аренде того же аккаунта; ёмкость и состояние не меняются."""
+    changed = replace(row, owner_lease_id=lease_id, updated_at=await tx.now(), reason="owner_transferred")
+    await tx.proxy_store_allocation(changed)
+    return changed
+
+
 async def close_use(tx: StoreTx, allocation_id: UUID, *, finishing_lease_id: UUID | None = None) -> bool:
     row = await tx.proxy_allocation(allocation_id)
     if row is None:
@@ -442,9 +469,24 @@ async def close_use(tx: StoreTx, allocation_id: UUID, *, finishing_lease_id: UUI
     if row is None or row.state not in {"reserved", "draining"}:
         return False
     if await tx.proxy_allocation_in_use(row.id, excluding_lease_id=finishing_lease_id):
+        if row.state == "reserved":
+            # D-359: назначением ещё пользуются. Если его владелец завершается или уже не жив,
+            # владение переходит к старейшей живой аренде-пользователю: у резерва всегда живой владелец.
+            users = [
+                lease
+                for lease in await tx.live_leases(row.identity_id)
+                if lease.lease_id != finishing_lease_id and lease.proxy_allocation_id == row.id
+            ]
+            if users and all(lease.lease_id != row.owner_lease_id for lease in users):
+                await _transfer_ownership(tx, row, users[0].lease_id)
         return False
     now = await tx.now()
-    lease = await tx.proxy_use_lease(row)
+    # Живых пользователей, кроме завершающей аренды, нет (проверка выше). Причина закрытия —
+    # по завершающей аренде, а без неё по той, чей срок вышел последним.
+    using = await tx.proxy_use_leases(row)
+    lease = next(
+        (item for item in using if item.lease_id == finishing_lease_id), using[-1] if using else None
+    )
     owned = lease is not None
     expired = owned and lease is not None and lease.expires_at <= now
     await _write(
@@ -493,16 +535,14 @@ async def revise_policy(tx: StoreTx, allocation_id: UUID, policy: dict[str, Any]
     return True
 
 
-async def close_lease_use(tx: StoreTx, lease: LeaseRow, *, shared: bool) -> None:
+async def close_lease_use(tx: StoreTx, lease: LeaseRow) -> None:
     """Лишь полный fence разрешает исключить завершающего владельца из live use."""
     rows = await tx.proxy_allocations(identity_id=lease.identity_id)
     if not rows:
         return
     finishing = None
     try:
-        await tx.check_fence(
-            LeaseFence(lease.identity_id, lease.lease_id, lease.token, lease.fencing, shared)
-        )
+        await tx.check_fence(LeaseFence(lease.identity_id, lease.lease_id, lease.token, lease.fencing))
         finishing = lease.lease_id
     except LeaseOwnershipLost:
         pass  # Истёкшие назначения можно закрыть, но живого чужого владельца исключать нельзя.

@@ -91,6 +91,7 @@ from identity_hub.store.base import (
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
+    from identity_hub.auth import SessionAdoptionResult, SessionVerificationResult
     from identity_hub.operation import Operation
     from identity_hub.pool import Pool
     from identity_hub.service import Service
@@ -168,6 +169,8 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
         self._throttle_initial: dict[str, datetime | None] = {}
         self._throttle_taken: dict[str, datetime] = {}
         self._throttle_locks: dict[str, asyncio.Lock] = {}
+        # слот → ревизия записи, которую эта аренда прочитала или записала последней (D-357)
+        self._session_revisions: dict[str, int] = {}
 
     # --------------------------------------------------------- свойства
 
@@ -182,6 +185,14 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
     @property
     def fencing(self) -> int:
         return self._row.fencing
+
+    @property
+    def exclusive(self) -> bool:
+        """Аренда выдана при лимите сервиса 1: других держателей у аккаунта нет (D-354).
+
+        Признак зафиксирован при захвате и не меняется, если лимит сервиса сменили на лету.
+        """
+        return self._row.exclusive
 
     @property
     def expires_at(self) -> datetime:
@@ -497,7 +508,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
         clock = self.pool.space.hub.clock
         started = clock.monotonic()
         # история и счётчики — раз в stats_flush: между ними heartbeat меняет только ih_leases (HOT)
-        flush = self.pool.shared or started - self._last_flush >= self.pool.timing.stats_flush.total_seconds()
+        flush = started - self._last_flush >= self.pool.timing.stats_flush.total_seconds()
         if not flush:
             # продление без истории — пачкой вместе с другими арендами процесса (D-211)
             return await self.pool.space.hub._heartbeats.renew(
@@ -510,7 +521,6 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
                     self._row,
                     self.pool.timing.ttl.total_seconds(),
                     counters,
-                    shared=self.pool.shared,
                     flush=flush,
                 )
         except BaseException:
@@ -532,7 +542,10 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
             self._lost = reason
             logger.warning("аренда %s потеряна: %s", self.lease_id, reason)
         await self._fire_on_lost()
-        if self._owner is not None and not self._owner.done():
+        # Отмена нужна, чтобы прервать тело `async with`. Если тело уже вышло и аренда
+        # освобождается (`_closed`), отменять нечего: отмена попала бы в само освобождение, и
+        # вызывающий получил бы CancelledError вместо LeaseLost.
+        if self._owner is not None and not self._owner.done() and not self._closed:
             self._cancelled_by_us = True
             self._owner.cancel(f"identity_hub: аренда {self.lease_id} потеряна")
 
@@ -589,7 +602,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
         async with lock:
             while True:
                 self.check()
-                if self.pool.shared:
+                if not self.exclusive:  # держателей несколько: общий счётчик в БД
                     async with self.pool.space._tx(own=True) as tx:
                         seconds = await tx.take_shared_throttle(
                             self.identity_id,
@@ -781,16 +794,36 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
         self, slot: str, *, valid_only: bool, schema: type[BaseModel] | None = None
     ) -> BaseModel | None:
         """Сессия слота; `valid_only=False` — и признанная недействительной (для повторного входа)."""
+        return (await self._read_session(slot, valid_only=valid_only, schema=schema))[0]
+
+    async def _read_session(
+        self, slot: str, *, valid_only: bool, schema: type[BaseModel] | None = None
+    ) -> tuple[BaseModel | None, int]:
+        """Значение и ревизия записи слота одним чтением; ревизия запоминается арендой (D-357)."""
         self.check()
         async with self.pool.space._tx(own=True) as tx:
             await self._check_ownership(tx)
-            found = await tx.get_session(self.identity_id, slot)
+            found = await tx.get_session_record(self.identity_id, slot)
+        revision = found[2] if found is not None else 0
+        self._session_revisions[slot] = revision
         if found is None or (valid_only and found[1] != SessionStatus.VALID):
-            return None
+            return None, revision
         aad = associated_data("ih_sessions", self.identity_id, slot)
-        return self.pool.space.hub._open_stored_model(
+        model = self.pool.space.hub._open_stored_model(
             schema or self.pool.service.session_schema(slot), found[0], aad
         )
+        return model, revision
+
+    async def session_with_revision(
+        self, slot: str = DEFAULT_SLOT, *, schema: type[BaseModel] | None = None
+    ) -> tuple[BaseModel | None, int]:
+        """Действующая сессия слота и ревизия её записи — одним чтением.
+
+        Ревизия `0` — записи нет. Значение `None` при ненулевой ревизии — запись есть, но
+        признана недействительной. Пара согласована: `session()` и `session_revision()` двумя
+        вызовами могут вернуть значение одной записи и ревизию другой.
+        """
+        return await self._read_session(slot, valid_only=True, schema=self._session_schema(slot, schema))
 
     async def session_revision(self, slot: str = DEFAULT_SLOT) -> int:
         """Ревизия текущей записи слота; ``0``, если текущей сессии нет."""
@@ -820,9 +853,26 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
 
         `mode="in_place"` обновляет текущую запись слота, `"replace"` создаёт новую и отзывает
         прежнюю — она остаётся в истории (IMP-10, D-219).
+
+        `expected_revision` — записать, только если ревизия записи слота не изменилась; иначе
+        `RevisionConflict`. `0` — «создать, если записи нет». Сравнение выполняется под
+        блокировкой записи (D-357).
+
+        Аренда, у которой могут быть соседи (`exclusive is False`), пишет только условно: без
+        `expected_revision` берётся ревизия, которую она сама прочитала (`session()`,
+        `session_with_revision()`) или записала последней. Слот не читался — `ValidationFailed`:
+        запись вслепую затёрла бы сессию, обновлённую другим держателем. Эксклюзивная аренда
+        без `expected_revision` ревизию не сверяет — соседей у неё нет.
         """
         self.check()
         mode = session_mode(mode)
+        if expected_revision is None and not self.exclusive:
+            if slot not in self._session_revisions:
+                raise ValidationFailed(
+                    f"session {slot!r}: аренда с несколькими держателями пишет слот только после "
+                    "его чтения или с явным expected_revision"
+                )
+            expected_revision = self._session_revisions[slot]
         payload, inferred_expiry, value_fingerprint = self._seal_session_with_expiry(
             session, slot
         )  # до открытия транзакции (T-5)
@@ -830,14 +880,6 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
             expires_at = inferred_expiry
         async with self.pool.space._tx(own=True) as tx:
             await self._check_fencing(tx)
-            actual_revision = await self._session_revision(tx, slot)
-            if expected_revision is not None and expected_revision != actual_revision:
-                raise RevisionConflict(
-                    "session",
-                    f"{self.identity_id}/{slot}",
-                    expected_revision,
-                    actual_revision,
-                )
             await self._write_session(
                 tx,
                 payload,
@@ -845,6 +887,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
                 mode=mode,
                 expires_at=expires_at,
                 value_fingerprint=value_fingerprint,
+                expected_revision=expected_revision,
             )
 
     async def _invalidate_session(self, slot: str, *, expected_revision: int | None = None) -> bool:
@@ -964,8 +1007,13 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
         mode: str,
         expires_at: datetime | None = None,
         value_fingerprint: str | None = None,
+        expected_revision: int | None = None,
     ) -> None:
-        """Запись сессии и событие `session.saved` в транзакции вызывающего (fence уже проверен)."""
+        """Запись сессии и событие `session.saved` в транзакции вызывающего (fence уже проверен).
+
+        Без `expected_revision` запись безусловная: так пишут внутренние сценарии библиотеки
+        (вход, принятие сессии), которые владеют слотом на время своей аренды.
+        """
         written = await tx.put_session(
             self.identity_id,
             slot,
@@ -974,9 +1022,13 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
             expires_at=expires_at,
             mode=mode,
             value_fingerprint=value_fingerprint,
+            expected_revision=expected_revision,
         )
         if written is None:
             raise StaleFencing(self.identity_id, self.fencing)
+        # Ревизия собственной записи — основа следующей. Запоминается до commit: при откате
+        # транзакции следующая запись получит RevisionConflict и перечитает слот.
+        self._session_revisions[slot] = written.revision
         await self.pool.space._emit(
             tx,
             EventDraft(
@@ -988,6 +1040,31 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
                 data=session_event_data(slot, mode, written),
             ),
         )
+
+    async def adopt_session(
+        self, slot: str = DEFAULT_SLOT, *, activate: bool = False, actor: str | None = None
+    ) -> SessionAdoptionResult:
+        """Проверить slot и атомарно принять его как canonical `default` — под этой арендой.
+
+        То же, что `space.auth.adopt_session`, но без собственного захвата: несколько слотов
+        проверяются подряд под одной арендой, и цепочка работает при любом лимите держателей.
+        `actor` по умолчанию — держатель аренды.
+        """
+        space: Any = self.pool.space
+        result: SessionAdoptionResult = await space._adopt_session_on_lease(
+            self, slot, actor=actor or self.holder, activate=activate
+        )
+        return result
+
+    async def verify_session(
+        self, slot: str = DEFAULT_SLOT, *, actor: str | None = None
+    ) -> SessionVerificationResult:
+        """Сетевой вердикт slot под этой арендой; то же, что `space.auth.verify_session`."""
+        space: Any = self.pool.space
+        result: SessionVerificationResult = await space._verify_session_on_lease(
+            self, slot, actor=actor or self.holder
+        )
+        return result
 
     async def mark_authenticated(self, slot: str = DEFAULT_SLOT) -> None:
         """Вход выполнен пользователем сам (без Authenticator, FR-5.6): auth → authenticated."""
@@ -1022,7 +1099,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
     def fence(self) -> LeaseFence:
         """Кому принадлежит аренда: запись от её имени принимается при полном совпадении (IMP-05)."""
         row = self._row
-        return LeaseFence(row.identity_id, row.lease_id, row.token, row.fencing, shared=self.pool.shared)
+        return LeaseFence(row.identity_id, row.lease_id, row.token, row.fencing)
 
     async def _check_ownership(self, tx: StoreTx) -> None:
         """Чтение секрета: аренда жива и наша (R2-S05), без блокировки строки."""
@@ -1085,7 +1162,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
         }.get(end, "lease.released")
         try:
             async with asyncio.timeout(RELEASE_TIMEOUT), self.pool.space._tx(own=True) as tx:
-                outcome = await tx.release_lease(self._row, str(end), counters, shared=self.pool.shared)
+                outcome = await tx.release_lease(self._row, str(end), counters)
                 if outcome == "expired":
                     event_type, end = "lease.expired", LeaseEndReason.EXPIRED
                 if outcome in ("released", "expired"):
@@ -1206,14 +1283,17 @@ async def lease_scope(
         await lease._release_quietly(_lost_end(lease._lost), f"lost: {lease._lost}")
         raise _lost_error(lease._lost)(lease.lease_id, lease._lost or "heartbeat") from exc
     except LeaseLost:
+        lease._closed = True  # тело вышло: heartbeat, заметивший потерю позже, задачу не отменяет
         await lease._fire_on_lost()
         await lease._release_quietly(_lost_end(lease._lost), f"lost: {lease._lost or 'heartbeat'}")
         raise
     except BaseException as exc:
+        lease._closed = True
         # только имя типа: текст исключения пользователя бывает с URL, ключами и паролем прокси (S-8)
         await lease._release_quietly(LeaseEndReason.FAILED, type(exc).__name__)
         raise
     else:
+        lease._closed = True
         if lease._lost is not None:
             await lease._fire_on_lost()
             await lease._release_quietly(_lost_end(lease._lost), f"lost: {lease._lost}")
@@ -1266,8 +1346,8 @@ async def acquire(
 
     `wait` — ждать освобождения подходящего аккаунта; по истечении — `LeaseUnavailable`.
     Повтор с тем же `idempotency_key`, пока аренда жива, возвращает ту же аренду (FR-6.5) — только
-    тому же пулу, сервису и holder; иначе `IdempotencyConflict`. Ключ действует в пределах пространства.
-    В shared-режиме ключ не поддерживается: живые shared-аренды не хранятся (D-140).
+    тому же пулу, сервису и holder; иначе `IdempotencyConflict`. Ключ действует в пределах пространства
+    и работает при любом лимите держателей: живая аренда всегда хранится строкой (D-354).
     """
     # Resolve at the async boundary so a long-lived Pool observes a runtime
     # definition being disabled or revised by another process.
@@ -1277,13 +1357,13 @@ async def acquire(
             await pool.space.hub.resolve_service(pool.service.name),
         )
     )
-    if idempotency_key is not None and pool.shared:
-        raise ValidationFailed("idempotency_key не поддерживается для shared-аренды")
     from identity_hub.pool import _matching_ids, check_reserve
 
     reserve = pool.reserve if keep_free is None else check_reserve(keep_free)
-    if reserve and pool.shared:
-        raise ValidationFailed("keep_free не поддерживается для SHARED-пула")
+    if reserve and not pool.exclusive:
+        raise ValidationFailed(
+            "keep_free поддерживается только при лимите сервиса в одного держателя (max_holders=1)"
+        )
     # формат проверяется до транзакции
     options = pool.lease_options(purpose=purpose, ref=ref, max_hold=max_hold, priority=priority)
     explicit_query = query
@@ -1304,7 +1384,15 @@ async def acquire(
         )
     elif require_quota:
         raise ValidationFailed("require_quota не сочетается с готовым запросом")
-    query = replace(query, priority=options.priority)
+    # Лимиты берутся из пула и для готовых запросов внутренних сценариев: вход и сверка
+    # объявляют запрос сами, а лимит их пула должен действовать (D-358).
+    query = replace(
+        query,
+        priority=options.priority,
+        max_holders=pool.service.max_holders,
+        pool=pool.name,
+        pool_max_holders=pool.max_holders,
+    )
     if candidate_budget is not None:
         query = replace(query, exclude=query.exclude | candidate_budget.inspected)
     space = pool.space
@@ -1330,8 +1418,6 @@ async def acquire(
                 strict = managed_proxy_group(primary)
                 if policy is not None and policy.binding is not None and not strict:
                     raise ValidationFailed("proxy binding policy requires allocations accounting")
-                if strict and pool.shared:
-                    raise ValidationFailed("allocations accounting requires exclusive leases")
                 key_claim = None
                 if idempotency_key is not None:
                     # Ключ принадлежит одной команде (пул + сервис + holder) и блокируется первым:
@@ -1422,7 +1508,8 @@ async def acquire(
                             holder=pool.holder,
                             ttl_seconds=pool.timing.ttl.total_seconds(),
                             idempotency_key=idempotency_key,
-                            shared=pool.shared,
+                            max_holders=pool.service.max_holders,
+                            pool_max_holders=pool.max_holders,
                             proxy_id=proxy.id if proxy else None,
                             options=options,
                             lease_id=lease_id,
@@ -1464,30 +1551,28 @@ async def acquire(
                                     )
                                 )
                         issuance.allocation = allocation
-                        refreshed = await tx.current_lease(candidate.id)
+                        refreshed = await tx.lease_by_id(row.lease_id)
                         assert refreshed is not None
                         row = refreshed
-                    if reclaimed is not None:
-                        drafts.append(
-                            _lease_event(
-                                "lease.expired",
-                                pool,
-                                reclaimed,
-                                {
-                                    "expired_at": reclaimed.expires_at,
-                                    "reason": str(
-                                        expiry_reason(reclaimed.hold_deadline, reclaimed.expires_at)
-                                    ),
-                                },
-                            )
+                    drafts.extend(
+                        _lease_event(
+                            "lease.expired",
+                            pool,
+                            old,
+                            {
+                                "expired_at": old.expires_at,
+                                "reason": str(expiry_reason(old.hold_deadline, old.expires_at)),
+                            },
                         )
-                    drafts.append(_lease_event("lease.acquired", pool, row, {"shared": pool.shared}))
+                        for old in reclaimed
+                    )
+                    drafts.append(_lease_event("lease.acquired", pool, row, {"exclusive": row.exclusive}))
                     await space._emit(tx, *drafts)
                     if idempotency_key is not None:
                         await _complete_lease_key(tx, idempotency_key, row)
                     _observe_acquisition(pool, started, wait_seconds, "acquired")
                     return Lease(pool, row, candidate, proxy, issuance.allocation)
-                if not pool.shared:
+                if pool.exclusive:
                     result = await tx.request_yield(
                         requested,
                         options.priority,

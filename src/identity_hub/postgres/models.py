@@ -830,10 +830,11 @@ class ChallengeRecord(IdentityHubBase):
 
 
 class LeaseRecord(IdentityHubBase):
-    """Эксклюзивная аренда. PK = identity_id: у аккаунта не больше одной строки.
+    """Живая аренда. PK = lease_id: строка на держателя (D-354, миграция 0049).
 
-    Строка с истёкшим expires_at считается свободной и перезаписывается
-    следующим арендатором с новым fencing.
+    Сколько строк допускает аккаунт, задаёт лимит сервиса; класс аренды фиксируется в
+    `exclusive` при захвате. Строка с истёкшим expires_at места не занимает: её удаляет
+    следующий захват этого аккаунта или фоновая уборка.
     """
 
     __tablename__ = "ih_leases"
@@ -842,10 +843,12 @@ class LeaseRecord(IdentityHubBase):
     proxy_allocation_id: Mapped[UUID | None]
     proxy_request: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
 
-    identity_id: Mapped[UUID] = mapped_column(primary_key=True)
+    identity_id: Mapped[UUID]
     space_id: Mapped[UUID]
 
-    lease_id: Mapped[UUID] = mapped_column(unique=True)  # публичный id = ih_lease_history.lease_id
+    lease_id: Mapped[UUID] = mapped_column(primary_key=True)  # публичный id = ih_lease_history.lease_id
+    # выдана при лимите сервиса 1: не сосуществует ни с одной живой арендой аккаунта (D-355)
+    exclusive: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
     token: Mapped[UUID] = mapped_column(unique=True, default=uuid4)  # приватный: только для extend/release
     fencing: Mapped[int] = mapped_column(BigInteger)
     pool: Mapped[str] = mapped_column(String(128))  # для админки: кто и зачем держит
@@ -866,6 +869,9 @@ class LeaseRecord(IdentityHubBase):
     # индекса на expires_at/heartbeat_at нет и место на странице оставлено: heartbeat — HOT (0021)
     __table_args__ = (
         _identity_fk(),
+        # подсчёт держателей аккаунта при захвате и каскад удаления аккаунта
+        Index("ix_ih_leases_identity", "identity_id"),
+        Index("uq_ih_leases_exclusive", "identity_id", unique=True, postgresql_where=text("exclusive")),
         # поиск живой аренды по ключу в пределах пространства; единственность даёт ih_operation_keys
         Index(
             "ix_ih_leases_idempotency",

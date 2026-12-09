@@ -42,8 +42,13 @@ class Pools(Namespace):
         reserve_strict: bool = False,
         priority: int = 0,
         yield_grace: timedelta | None = None,
+        max_holders: int | None = None,
     ) -> Pool[TCreds, TSession]:
         """Объявить пул: фильтры отбора и политики аренды. В БД не хранится, создаётся дёшево.
+
+        `max_holders` — сколько живых аренд этого пула допускает один аккаунт; не больше лимита
+        сервиса. Аренды других пулов не считаются: пул с `max_holders=1` даёт «одну проверку на
+        аккаунт» и не мешает остальным держателям. Отказ по лимиту — `LeaseUnavailable(BUSY)`.
 
         `purpose` — назначение аренд пула по умолчанию: метка вида работы для истории и сводок.
         `max_hold` — потолок удержания аренды: зависшая задача не держит аккаунт дольше.
@@ -70,11 +75,20 @@ class Pools(Namespace):
             reserve_strict=reserve_strict,
             priority=priority,
             yield_grace=yield_grace,
+            max_holders=max_holders,
         )
 
     async def revoke(self, identity_id: UUID, *, reason: str, actor: str) -> bool:
-        """Отозвать живую аренду identity: воркер потеряет её на ближайшем heartbeat.
+        """Отозвать все живые аренды identity: воркеры потеряют их на ближайшем heartbeat.
 
-        `False` — живой аренды не было.
+        `False` — живых аренд не было.
         """
         return await self._space._revoke_lease(identity_id, reason=reason, actor=actor)
+
+    async def revoke_lease(self, lease_id: UUID, *, reason: str, actor: str) -> bool:
+        """Отозвать одну аренду по её id; остальные держатели аккаунта продолжают работу.
+
+        Отзыв неэксклюзивной аренды не меняет fencing аккаунта (`D-355`). `False` — аренды
+        с таким id нет или она уже завершена.
+        """
+        return await self._space._revoke_lease(None, reason=reason, actor=actor, lease_id=lease_id)

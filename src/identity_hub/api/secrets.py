@@ -121,12 +121,17 @@ class Secrets(Namespace):
         expected_revision: int | None = None,
         idempotency_key: str | None = None,
         mode: str = "in_place",
+        expected_session_revision: int | None = None,
     ) -> None:
         """Заменить сессию слота вне аренды на текущей границе fencing; под арендой — `lease.save_session`.
 
         `mode="replace"` создаёт новую запись и отзывает прежнюю — она остаётся в истории (D-219).
 
         `idempotency_key` — как у `replace_credentials` (D-208).
+
+        `expected_session_revision` — ревизия записи **слота** (не аккаунта): запись проходит,
+        только если она не изменилась, иначе `RevisionConflict`; `0` — «создать, если записи нет»
+        (D-357). `expected_revision` по-прежнему сверяет ревизию аккаунта.
         """
         await self._at(identity_id, expected_revision)._update_session(
             identity_id,
@@ -136,6 +141,7 @@ class Secrets(Namespace):
             expires_at=expires_at,
             idempotency_key=idempotency_key,
             mode=mode,
+            expected_session_revision=expected_session_revision,
         )
 
     # ------------------------------------------------------------------ несколько credentials (IMP-09)

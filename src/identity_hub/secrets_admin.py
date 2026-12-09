@@ -109,6 +109,7 @@ class SecretsAdminMixin(SpaceBase):
         expires_at: datetime | None = None,
         idempotency_key: str | None = None,
         mode: str = "in_place",
+        expected_session_revision: int | None = None,
     ) -> None:
         """Replace one session slot at the current fencing boundary."""
         mode = session_mode(mode)
@@ -124,6 +125,8 @@ class SecretsAdminMixin(SpaceBase):
         payload = self.hub._seal_stored_model(model, associated_data("ih_sessions", identity_id, slot))
         value_fingerprint = self.hub._value_fingerprint(model)
         command = {"identity_id": identity_id, "slot": slot, "expires_at": expires_at, "mode": mode}
+        if expected_session_revision is not None:  # без условия отпечаток команды прежний
+            command["expected_session_revision"] = expected_session_revision
         async with self._tx(checked=idempotency_key is None) as tx:
             if not await self._claim_secret_command(tx, idempotency_key, "replace_session", command, model):
                 return
@@ -138,6 +141,7 @@ class SecretsAdminMixin(SpaceBase):
                     expires_at=expires_at,
                     mode=mode,
                     value_fingerprint=value_fingerprint,
+                    expected_revision=expected_session_revision,
                 )
                 if fencing is not None
                 else None

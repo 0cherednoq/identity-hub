@@ -16,7 +16,7 @@ pytestmark = pytest.mark.conformance
 async def _lose_current(hub, leases, sessions):
     if sessions is None:
         for lease in leases:
-            hub._store._state.leases.pop(lease.identity_id)
+            hub._store._state.leases.pop(lease.lease_id)
     else:
         async with sessions.begin() as session:
             await session.execute(

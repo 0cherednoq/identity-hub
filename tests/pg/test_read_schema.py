@@ -53,6 +53,7 @@ EXPECTED_COLUMNS = {
     "leases": {
         "identity_id", "space_id", "lease_id", "pool", "holder", "acquired_at", "heartbeat_at",
         "expires_at", "purpose", "ref", "hold_deadline", "proxy_id", "proxy_allocation_id",
+        "exclusive",
     },
     "lease_history": {
         "lease_id", "space_id", "identity_id", "pool", "holder", "proxy_id", "acquired_at",
@@ -305,7 +306,7 @@ async def test_identity_links_support_public_anti_join(hub: IdentityHub, db: Asy
 
 def test_column_allowlist_and_version() -> None:
     read = ReadSchema()
-    assert READ_SCHEMA_VERSION == 6 and read.version == READ_SCHEMA_VERSION
+    assert READ_SCHEMA_VERSION == 7 and read.version == READ_SCHEMA_VERSION
     assert set(READ_TABLES) == set(EXPECTED_COLUMNS)
     for name, expected in EXPECTED_COLUMNS.items():
         table = getattr(read, name)

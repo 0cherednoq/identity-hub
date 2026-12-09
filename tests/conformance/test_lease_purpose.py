@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from tests.fixtures.services import FAKE_TG
 
-from identity_hub import IdentityCreate, IdentityHub, LeaseMode, SpaceHandle, ValidationFailed
+from identity_hub import IdentityCreate, IdentityHub, SpaceHandle, ValidationFailed
 from identity_hub.read.events import EventFilters
 
 pytestmark = [pytest.mark.conformance]
@@ -132,7 +132,7 @@ async def test_idempotent_replay_keeps_original_values(space: SpaceHandle) -> No
 
 
 async def test_shared_lease_keeps_fields_in_history(hub_under_test: IdentityHub, space: SpaceHandle) -> None:
-    hub_under_test.register_service(replace(FAKE_TG, name="fake_shared", lease_mode=LeaseMode.SHARED))
+    hub_under_test.register_service(replace(FAKE_TG, name="fake_shared", max_holders=None))
     await hub_under_test.start()  # строка сервиса в БД
     await _ready(space, service="fake_shared")
 

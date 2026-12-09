@@ -7,7 +7,6 @@ import pytest
 
 from identity_hub import AllOf, AnyOf, ProxyBindingPolicy, ProxyPolicy, RegionIn, Service, ValidationFailed
 from identity_hub.proxy_assignment import compose_proxy_policy, predicate_from_dict
-from identity_hub.service import LeaseMode
 
 pytestmark = pytest.mark.unit
 
@@ -88,7 +87,7 @@ def test_proxy_policy_defaults_preserve_legacy_and_deferred_requires_sticky() ->
         ProxyBindingPolicy(mode="immediate", bind_when=RegionIn("standing", states={"good"}))
 
 
-def test_service_validates_declared_factors_slots_and_exclusive_mode() -> None:
+def test_service_validates_declared_factors_and_slots() -> None:
     for rule in (
         RegionIn("verification", key="unknown", states={"verified"}),
         RegionIn("auth", key="unknown", states={"authenticated"}),
@@ -102,8 +101,8 @@ def test_service_validates_declared_factors_slots_and_exclusive_mode() -> None:
     service = Service(
         name="site", title="Site", proxy_policy=ProxyPolicy(group="g", binding=ProxyBindingPolicy())
     )
-    with pytest.raises(ValidationFailed):
-        replace(service, lease_mode=LeaseMode.SHARED)
+    # LH4.3: политика привязки совместима с любым лимитом держателей (D-359)
+    assert replace(service, max_holders=None).proxy_policy == service.proxy_policy
 
 
 def test_pool_override_cannot_weaken_service_rules() -> None:

@@ -90,7 +90,8 @@ class ServiceCapabilities:
     importer_count: int
     normalizers: tuple[str, ...]
     profile_encrypted: bool
-    lease_mode: str
+    # лимит держателей аккаунта: 1, N или None — без лимита (D-354)
+    max_holders: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,7 +224,7 @@ def _descriptor(service: Service, counts: Mapping[str, int]) -> ServiceDescripto
             importer_count=len(service.importers),
             normalizers=tuple(sorted(service.normalizers)),
             profile_encrypted=service.profile_encrypted,
-            lease_mode=service.lease_mode.value,
+            max_holders=service.max_holders,
         ),
     )
 

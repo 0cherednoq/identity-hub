@@ -97,7 +97,7 @@ classDiagram
         operations: OperationRule
         verifications, tiers
         authenticator, probes, error_classifier
-        lease_mode, proxy_policy
+        max_holders, proxy_policy
     }
     class Space {
         slug

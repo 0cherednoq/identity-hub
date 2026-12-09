@@ -207,7 +207,7 @@ class SyncMixin(SpaceBase):
     # --------------------------------------------------------- внутреннее
 
     def _probe_pool(self, service: Service) -> Pool:
-        pool: Pool = self._pool(SYNC_POOL, service=service)  # type: ignore[attr-defined]
+        pool: Pool = self._pool(SYNC_POOL, service=service, max_holders=1)  # type: ignore[attr-defined]
         return pool
 
     @staticmethod

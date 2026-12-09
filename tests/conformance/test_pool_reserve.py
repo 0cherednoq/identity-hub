@@ -9,7 +9,6 @@ from tests.fixtures.services import FAKE_TG
 
 from identity_hub import (
     IdentityCreate,
-    LeaseMode,
     LeaseUnavailable,
     LeaseUnavailableReason,
     Pool,
@@ -80,10 +79,10 @@ async def test_reserve_validation(space: SpaceHandle) -> None:
     pool = space.pools.define("ok", service="fake_tg")
     with pytest.raises(ValidationFailed):
         await pool.acquire(keep_free=True)  # type: ignore[arg-type]
-    with pytest.raises(ValidationFailed, match="SHARED"):
+    with pytest.raises(ValidationFailed, match="max_holders=1"):
         Pool(
             space=space,
             name="shared",
-            service=replace(FAKE_TG, lease_mode=LeaseMode.SHARED),
+            service=replace(FAKE_TG, max_holders=None),
             reserve=1,
         )

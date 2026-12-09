@@ -137,13 +137,13 @@ async def test_failed_revoke_rolls_back_allocation_and_history(space: SpaceHandl
     proxy, identity, _, lease = await _setup(space)
     async with space._tx() as tx:
         backend = type(tx)
-    original = backend.revoke_lease
+    original = backend.revoke_leases
 
-    async def fail(self, identity_id):
-        await original(self, identity_id)
+    async def fail(self, identity_id, **kwargs):
+        await original(self, identity_id, **kwargs)
         raise RuntimeError("after revoke")
 
-    monkeypatch.setattr(backend, "revoke_lease", fail)
+    monkeypatch.setattr(backend, "revoke_leases", fail)
     with pytest.raises(RuntimeError, match="after revoke"):
         await space.pools.revoke(identity, actor="admin", reason="stop")
     async with space._tx() as tx:

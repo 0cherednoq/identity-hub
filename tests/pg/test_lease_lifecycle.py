@@ -60,9 +60,9 @@ async def test_heartbeat_extends_and_release_closes(
     assert history.operations == {"read": 2}
     assert (history.succeeded, history.failed, history.last_error) == (1, 1, "boom")
     async with sessionmaker() as s:
-        row = (await s.execute(select(LeaseRecord))).scalar_one()
+        rows = list((await s.execute(select(LeaseRecord))).scalars())
         types = list((await s.execute(select(EventRecord.type).order_by(EventRecord.id))).scalars())
-    assert row.idempotency_key is None
+    assert rows == []  # завершение удаляет строку аренды (D-355)
     assert types == ["lease.acquired", "lease.released"]
     again = await pool.acquire()  # аккаунт снова свободен сразу после release
     assert again.fencing == lease.fencing + 1
@@ -189,3 +189,22 @@ async def test_on_lost_fires_when_check_detects_loss_first(
             await asyncio.sleep(1.1)  # дедлайн TTL − safety_margin = 1.0 с
             lease.check()
     assert calls == ["lost"]
+
+
+async def test_loss_seen_by_body_and_heartbeat_at_once_is_lease_lost(space: SpaceHandle) -> None:
+    """Тело уже вышло с LeaseLost, а heartbeat в этот момент тоже замечает потерю: наружу — LeaseLost.
+
+    Раньше heartbeat отменял задачу во время освобождения, и вызывающий получал CancelledError.
+    """
+    await make_identity(space)
+    seen: list[Any] = []
+
+    async def on_lost() -> None:
+        await seen[0]._mark_lost("expired")  # heartbeat обнаружил потерю, пока идёт обработчик
+
+    with pytest.raises(LeaseLost):
+        async with fast_pool(space).lease(on_lost=on_lost) as lease:
+            seen.append(lease)
+            lease._lost = "expired"
+            lease.check()
+    assert asyncio.current_task().cancelling() == 0  # type: ignore[union-attr]

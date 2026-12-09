@@ -45,7 +45,6 @@ from identity_hub.proxy_assignment import ProxyBindingPolicy, predicate_regions
 __all__ = [
     "PROBE_OPERATION",
     "EmptyModel",
-    "LeaseMode",
     "OperationRule",
     "Pacing",
     "ProxyDownPolicy",
@@ -103,11 +102,6 @@ _EPOCH = datetime(2000, 1, 3, tzinfo=UTC)  # понедельник: недел�
 
 class EmptyModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
-
-
-class LeaseMode(StrEnum):
-    EXCLUSIVE = "exclusive"
-    SHARED = "shared"  # FR-6.6: аренда видна, но не блокирует (почта по IMAP)
 
 
 class ProxyDownPolicy(StrEnum):
@@ -256,7 +250,9 @@ class Service(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unp
     probe_timeout: timedelta = timedelta(seconds=60)  # предел одного вызова пробы
     # объект с `classify(exc)` или словарь «тип исключения → Fault»
     error_classifier: ErrorClassifier | Mapping[type[BaseException], Fault] | None = None
-    lease_mode: LeaseMode = LeaseMode.EXCLUSIVE
+    # Сколько живых аренд аккаунт допускает одновременно (D-354): 1 — аренда эксклюзивная,
+    # N > 1 — не больше N держателей, None — без лимита.
+    max_holders: int | None = 1
     proxy_policy: ProxyPolicy | None = None
     profile_encrypted: bool = False  # D-003
     importers: tuple[FileImporter, ...] = ()
@@ -282,8 +278,6 @@ class Service(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unp
         """Проверить ссылки правил на факторы/слоты именно этого сервиса."""
         if policy is None or policy.binding is None:
             return
-        if self.lease_mode is LeaseMode.SHARED:
-            raise ValidationFailed("proxy binding policy требует эксклюзивную аренду")
         for rule in (policy.binding.bind_when, policy.binding.unbind_when):
             if rule is None:
                 continue
@@ -334,6 +328,9 @@ class Service(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unp
         return kind, name
 
     def __post_init__(self) -> None:
+        limit = self.max_holders
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValidationFailed("max_holders: целое число от 1 или None (без лимита)")
         if self.url is not None:
             object.__setattr__(self, "url", _normalize_service_url(self.url))
         errors = self._validate()

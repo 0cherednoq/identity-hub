@@ -103,7 +103,7 @@ class StoreConformanceSuite:
                 stored = await transaction.get_identity(kept.id)
                 assert stored is not None
                 lease, _ = await transaction.acquire_lease(
-                    stored, pool="p", holder="h", ttl_seconds=30, idempotency_key=None, shared=False
+                    stored, pool="p", holder="h", ttl_seconds=30, idempotency_key=None
                 )
                 assert lease.fencing == 1
                 raise RuntimeError("rollback")
@@ -142,11 +142,11 @@ class StoreConformanceSuite:
             candidate = await transaction.pick_candidate(query)
             assert candidate is not None
             lease, _ = await transaction.acquire_lease(
-                candidate, pool="p", holder="h", ttl_seconds=30, idempotency_key=None, shared=False
+                candidate, pool="p", holder="h", ttl_seconds=30, idempotency_key=None
             )
         async with _tx(store_under_test, conformance_space) as transaction:
             assert await transaction.pick_candidate(query) is None  # единственный аккаунт занят
-            released = await transaction.release_lease(lease, "released", LeaseCounters.empty(), shared=False)
+            released = await transaction.release_lease(lease, "released", LeaseCounters.empty())
             assert released == "released"
         async with _tx(store_under_test, conformance_space) as transaction:
             assert await transaction.pick_candidate(query) is not None
@@ -161,15 +161,15 @@ class StoreConformanceSuite:
             stored = await transaction.get_identity(row.id)
             assert stored is not None
             lease, _ = await transaction.acquire_lease(
-                stored, pool="p", holder="h", ttl_seconds=30, idempotency_key=None, shared=False
+                stored, pool="p", holder="h", ttl_seconds=30, idempotency_key=None
             )
-            renewal = await transaction.extend_lease(lease, 30, LeaseCounters.empty(), shared=False)
+            renewal = await transaction.extend_lease(lease, 30, LeaseCounters.empty())
             assert renewal.expires_at is not None
             assert await transaction.put_session(row.id, "default", payload, fencing=lease.fencing)
-            revoked = await transaction.revoke_lease(row.id)
-            assert revoked is not None and revoked.lease_id == lease.lease_id
+            revoked = await transaction.revoke_leases(row.id)
+            assert [item.lease_id for item in revoked] == [lease.lease_id]
             assert await transaction.current_fencing(row.id) == lease.fencing + 1
-            renewal = await transaction.extend_lease(lease, 30, LeaseCounters.empty(), shared=False)
+            renewal = await transaction.extend_lease(lease, 30, LeaseCounters.empty())
             assert renewal.expires_at is None
             # запись с fencing отозванной аренды отклоняется: новая сессия записана более новой арендой
             assert await transaction.put_session(row.id, "default", payload, fencing=lease.fencing + 1)
@@ -211,13 +211,12 @@ class StoreConformanceSuite:
                 holder="worker-1",
                 ttl_seconds=30,
                 idempotency_key="lease-1",
-                shared=False,
             )
-            assert reclaimed is None and lease.fencing == 1
+            assert reclaimed == () and lease.fencing == 1
             assert await transaction.find_live_lease("lease-1") == lease
             assert await transaction.current_fencing(row.id) == 1
-            first = await transaction.release_lease(lease, "released", LeaseCounters.empty(), shared=False)
-            again = await transaction.release_lease(lease, "released", LeaseCounters.empty(), shared=False)
+            first = await transaction.release_lease(lease, "released", LeaseCounters.empty())
+            again = await transaction.release_lease(lease, "released", LeaseCounters.empty())
             assert (first, again) == ("released", "closed")  # повтор — no-op (D-213)
 
     async def test_quota_charge_is_atomic_and_idempotent(

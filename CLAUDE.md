@@ -39,12 +39,20 @@ Python-библиотека управления парком аккаунтов
    `I`, `N` и `C`. Незакоммиченный хотфикс графа `auth` в рабочем дереве — стартовая точка `AR0.1`,
    а не мусор: не откатывать его до этой задачи.
 
+7. **Аренда с лимитом держателей** (очередь `LH`, решение `D-353`): план
+   `docs/plan/LEASE-HOLDERS-PLAN.md`, прогресс `docs/plan/LEASE-HOLDERS-PROGRESS.md`, источник
+   требований — сам план (инварианты `LH-I1`–`LH-I10`,
+   гонки `LH-R01`–`LH-R16`). Идентификаторы задач — `LH<фаза>.<номер>`, коммит закрытия —
+   `fix(<ID>): <кратко>` для `LH0.*`, `feat(<ID>): <кратко>` для остальных. Очередь `LH` активна
+   сразу, раньше оставшихся задач очередей `I`, `N` и `C`.
+
 Пока в `RELEASE-FIXES-PROGRESS.md` есть `in_progress` или `todo`, активна очередь `F`. Когда она
 закрыта полностью — очередь `I`. Когда закрыта и она — очередь `N`, за ней — очередь `C`. Исключение —
 очередь `S` (`D-310`): она активна, как только закрыта `I4.3`, и пока в `SERVER-ADMINS-PROGRESS.md`
 есть `todo` или `in_progress`, остальные задачи `I` ждут. Очередь `AR` (`D-335`) приоритетнее
 остальных задач `I`, `N`, `C`: пока в `AUTH-REVALIDATION-PROGRESS.md` есть `todo` или `in_progress`,
-берётся она. Исходный план и его история остаются в `PLAN.md` и `PROGRESS.md`;
+берётся она. Затем — очередь `LH` (`D-353`), пока в `LEASE-HOLDERS-PROGRESS.md` есть `todo` или
+`in_progress`. Исходный план и его история остаются в `PLAN.md` и `PROGRESS.md`;
 к ним возвращаться только при появлении новых незавершённых задач.
 
 Каждая сессия (в том числе запуск через `/loop`) выполняет цикл для активного плана:
@@ -98,6 +106,7 @@ Python-библиотека управления парком аккаунтов
 - Доработки по запросам пульта: `python docs/plan/console_progress_tool.py start|check|note|done|status|show ...`.
 - Исправления по ишью server-admins: `python docs/plan/server_admins_progress_tool.py start|check|note|done|status|show ...`.
 - Перепроверка аккаунта: `python docs/plan/auth_revalidation_progress_tool.py start|check|note|done|status|show ...`.
+- Аренда с лимитом держателей: `python docs/plan/lease_holders_progress_tool.py start|check|note|done|status|show ...`.
 
 Шаги 3, 4 и 6 делать утилитой активного плана, чтобы формат таблицы не ломался.
 

@@ -61,6 +61,8 @@ class LeaseInfo:
     acquired_at: datetime
     expires_at: datetime
     heartbeat_at: datetime | None
+    # выдана при лимите сервиса 1: других держателей у аккаунта нет (D-354)
+    exclusive: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +185,9 @@ class IdentityCard:
     revision: int
     eligible: bool
     blockers: tuple[str, ...]
+    # Все живые аренды аккаунта, старейшая первой (D-354). `lease` — первая из них: у сервиса
+    # с одним держателем это единственная аренда, как раньше.
+    leases: tuple[LeaseInfo, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,7 +246,7 @@ class CardsMixin(SpaceBase):
         async with self._tx(own=True) as tx:
             identity = await self._identity(tx, identity_id)
             regions = await tx.list_regions(identity_id)
-            lease = await tx.current_lease(identity_id)
+            live = await tx.live_leases(identity_id)
             proxy = await tx.get_binding(identity_id)
             quotas = self._with_limits(identity.service, await tx.quota_usage(identity_id))
             namespaces = await tx.data_namespaces(identity_id)
@@ -303,12 +308,8 @@ class CardsMixin(SpaceBase):
         ]
         base = self.hub.admin_base_url
         blockers = _blockers(identity, now)
-        return IdentityCard(
-            identity=identity,
-            regions=column_regions + [_region_info(r, k, s) for r, k, s in regions if r != "verification"],
-            verifications=verifications,
-            links=links,
-            lease=LeaseInfo(
+        leases = tuple(
+            LeaseInfo(
                 lease.lease_id,
                 lease.pool,
                 lease.holder,
@@ -316,9 +317,17 @@ class CardsMixin(SpaceBase):
                 lease.acquired_at,
                 lease.expires_at,
                 lease.heartbeat_at,
+                lease.exclusive,
             )
-            if lease
-            else None,
+            for lease in live
+        )
+        return IdentityCard(
+            identity=identity,
+            regions=column_regions + [_region_info(r, k, s) for r, k, s in regions if r != "verification"],
+            verifications=verifications,
+            links=links,
+            lease=leases[0] if leases else None,
+            leases=leases,
             proxy=ProxyInfo(proxy.id, proxy.pool, proxy.scheme, proxy.host, proxy.port, proxy.status)
             if proxy
             else None,

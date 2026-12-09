@@ -20,7 +20,7 @@ from identity_hub.errors import ValidationFailed
 from identity_hub.events import EventDraft
 from identity_hub.metrics import record_metric
 from identity_hub.protocols import TCreds, TSession
-from identity_hub.service import LeaseMode, Pacing, ProxyDownPolicy, ProxyPolicy, Service
+from identity_hub.service import Pacing, ProxyDownPolicy, ProxyPolicy, Service
 from identity_hub.store.base import CandidateQuery, IdentityRow, LeaseOptions, QuotaCharge
 
 if TYPE_CHECKING:
@@ -150,6 +150,9 @@ class Pool(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpara
     reserve_strict: bool = False
     priority: int = 0
     yield_grace: timedelta | None = None
+    # Сколько живых аренд ЭТОГО пула допускает один аккаунт (D-358); None — только лимит сервиса.
+    # Аренды других пулов не считаются: «одна проверка на аккаунт» не мешает парсингу.
+    max_holders: int | None = None
     _capacity_state: str = field(default="ok", init=False, repr=False)
     _proxy_override: ProxyPolicy | None = field(default=None, init=False, repr=False)
     _proxy_composed: ProxyPolicy | None = field(default=None, init=False, repr=False)
@@ -168,16 +171,30 @@ class Pool(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpara
             check_max_hold(self.max_hold, self.timing)
         self.reserve = check_reserve(self.reserve)
         self.priority = check_priority(self.priority)
+        limit = self.max_holders
+        if limit is not None:
+            if type(limit) is not int or limit < 1:
+                raise ValidationFailed("max_holders пула: целое число от 1 или None")
+            service_limit = self.service.max_holders
+            if service_limit is not None and limit > service_limit:
+                raise ValidationFailed("max_holders пула не может превышать лимит сервиса")
         if self.yield_grace is not None and (
             not isinstance(self.yield_grace, timedelta) or self.yield_grace <= timedelta(0)
         ):
             raise ValidationFailed("yield_grace должен быть положительным timedelta")
-        if self.reserve and self.shared:
-            raise ValidationFailed("reserve не поддерживается для SHARED-пула")
-        if self.priority and self.shared:
-            raise ValidationFailed("priority не поддерживается для SHARED-пула")
-        if self.yield_grace is not None and self.shared:
-            raise ValidationFailed("yield_grace не поддерживается для SHARED-пула")
+        # резерв, приоритет и уступка — конкуренция за единственное место на аккаунте (D-354)
+        if self.reserve and not self.exclusive:
+            raise ValidationFailed(
+                "reserve поддерживается только при лимите сервиса в одного держателя (max_holders=1)"
+            )
+        if self.priority and not self.exclusive:
+            raise ValidationFailed(
+                "priority поддерживается только при лимите сервиса в одного держателя (max_holders=1)"
+            )
+        if self.yield_grace is not None and not self.exclusive:
+            raise ValidationFailed(
+                "yield_grace поддерживается только при лимите сервиса в одного держателя (max_holders=1)"
+            )
         _check_profile_filter(self.service, self.profile)
         from identity_hub.proxy_assignment import compose_proxy_policy
 
@@ -201,8 +218,9 @@ class Pool(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpara
         return snapshot
 
     @property
-    def shared(self) -> bool:
-        return self.service.lease_mode is LeaseMode.SHARED
+    def exclusive(self) -> bool:
+        """Лимит сервиса — один держатель на аккаунт (D-354)."""
+        return self.service.max_holders == 1
 
     def candidate_query(
         self,
@@ -256,7 +274,9 @@ class Pool(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpara
             profile=_expand_profile_filter(merged_profile) or None,
             among=among,
             exclude=frozenset(exclude),
-            shared=self.shared,
+            max_holders=self.service.max_holders,
+            pool=self.name,
+            pool_max_holders=self.max_holders,
             proxy_wait=bool(
                 self.proxy_policy
                 and self.proxy_policy.sticky
@@ -389,8 +409,10 @@ class Pool(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpara
     ) -> LeaseOptions:
         """Свойства новой аренды: значения вызова поверх значений пула, проверенные и очищенные."""
         hold = check_max_hold(max_hold, self.timing) if max_hold is not None else self.max_hold
-        if priority is not None and self.shared:
-            raise ValidationFailed("priority не поддерживается для SHARED-пула")
+        if priority is not None and not self.exclusive:
+            raise ValidationFailed(
+                "priority поддерживается только при лимите сервиса в одного держателя (max_holders=1)"
+            )
         return LeaseOptions(
             purpose=check_purpose(purpose) if purpose is not None else self.purpose,
             ref=check_ref(ref) if ref is not None else None,
@@ -454,7 +476,7 @@ class Pool(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpara
     async def _effective_reserve(self, tx: Any, query: CandidateQuery, reserve: int) -> int:
         if reserve == 0 or self.reserve_strict:
             return reserve
-        total = await tx.count_candidates(replace(query, shared=True), reserve + 1)
+        total = await tx.count_candidates(replace(query, any_lease=True), reserve + 1)
         return 0 if total <= reserve else reserve
 
     async def _check_capacity(self) -> int:
@@ -561,31 +583,51 @@ def _expand_profile_filter(profile: Mapping[str, Any]) -> dict[str, Any]:
 
 
 class PoolsMixin:
-    async def _revoke_lease(self: Any, identity_id: UUID, *, reason: str, actor: str) -> bool:
-        """Отозвать аренду из админки (FR-6.9): воркер теряет её на ближайшем heartbeat,
-        а его записи отклоняются по fencing. False — живой аренды не было."""
+    async def _revoke_lease(
+        self: Any,
+        identity_id: UUID | None,
+        *,
+        reason: str,
+        actor: str,
+        lease_id: UUID | None = None,
+    ) -> bool:
+        """Отозвать аренды аккаунта или одну аренду по `lease_id` (FR-6.9, D-355).
+
+        Воркер теряет аренду на ближайшем heartbeat. Записи отозванной эксклюзивной аренды
+        отклоняются по fencing, неэксклюзивной — по отсутствию её строки. False — живой аренды не было.
+        """
         if not reason:
             raise ValidationFailed("отзыв аренды требует причину")
         async with self._tx(own=True) as tx:
+            if identity_id is None:
+                assert lease_id is not None
+                target = await tx.lease_by_id(lease_id)
+                if target is None:
+                    return False
+                identity_id = target.identity_id
             row = await self._identity(tx, identity_id)
-            revoked = await tx.revoke_lease(identity_id)
-            if revoked is None:
+            revoked = await tx.revoke_leases(identity_id, lease_id=lease_id)
+            if not revoked:
                 return False
             await self._emit(
                 tx,
-                EventDraft(
-                    "lease.revoked",
-                    actor=actor,
-                    service=row.service,
-                    identity_id=identity_id,
-                    lease_id=revoked.lease_id,
-                    data={"pool": revoked.pool, "holder": revoked.holder, "reason": reason},
+                *(
+                    EventDraft(
+                        "lease.revoked",
+                        actor=actor,
+                        service=row.service,
+                        identity_id=identity_id,
+                        lease_id=lease.lease_id,
+                        data={"pool": lease.pool, "holder": lease.holder, "reason": reason},
+                    )
+                    for lease in revoked
                 ),
             )
-        # после коммита: аренда этого процесса узнаёт об отзыве сразу, а не на следующем heartbeat
-        live = self.hub._live_leases.get(revoked.lease_id)
-        if live is not None:
-            live._revoked_elsewhere()
+        # после коммита: аренды этого процесса узнают об отзыве сразу, а не на следующем heartbeat
+        for lease in revoked:
+            live = self.hub._live_leases.get(lease.lease_id)
+            if live is not None:
+                live._revoked_elsewhere()
         return True
 
     def _pool(
@@ -610,6 +652,7 @@ class PoolsMixin:
         reserve_strict: bool = False,
         priority: int = 0,
         yield_grace: timedelta | None = None,
+        max_holders: int | None = None,
     ) -> Pool[TCreds, TSession]:
         defaults = LeaseTiming()
         timing = LeaseTiming(
@@ -636,4 +679,5 @@ class PoolsMixin:
             reserve_strict=reserve_strict,
             priority=priority,
             yield_grace=yield_grace,
+            max_holders=max_holders,
         )

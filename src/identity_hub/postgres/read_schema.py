@@ -27,7 +27,7 @@ from identity_hub.postgres.models import IdentityHubBase
 __all__ = ["READ_SCHEMA_VERSION", "READ_TABLES", "ReadSchema"]
 
 # Меняется только при несовместимом изменении набора, имён или типов публичных колонок.
-READ_SCHEMA_VERSION = 6
+READ_SCHEMA_VERSION = 7
 
 # Публичное имя таблицы → (физическая таблица, {публичная колонка: физическая колонка}).
 READ_TABLES: Mapping[str, tuple[str, Mapping[str, str]]] = {
@@ -70,6 +70,7 @@ READ_TABLES: Mapping[str, tuple[str, Mapping[str, str]]] = {
             "identity_id": "identity_id",
             "space_id": "space_id",
             "lease_id": "lease_id",
+            "exclusive": "exclusive",
             "pool": "pool",
             "holder": "holder",
             "purpose": "purpose",

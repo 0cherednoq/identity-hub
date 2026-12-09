@@ -29,7 +29,7 @@ from identity_hub.errors import AlreadyExists, NotFound, ValidationFailed
 from identity_hub.events import EventDraft
 from identity_hub.service import Service
 from identity_hub.state import DEFAULT_SLOT, apply_region_change
-from identity_hub.store.base import IdentityRow, NewIdentity, SearchFilter
+from identity_hub.store.base import IdentityRow, LeaseRow, NewIdentity, SearchFilter
 
 __all__ = ["IdentitiesMixin", "PreparedIdentity", "RegisterResult"]
 
@@ -604,7 +604,7 @@ class IdentitiesMixin(SpaceBase):
         Аккаунт с живой арендой не удаляется: воркер продолжал бы работать с ним, а история аренды
         осталась бы открытой. `revoke=True` отзывает аренду в той же транзакции.
         """
-        from identity_hub.proxy_allocator import prepare_identity_delete
+        from identity_hub.proxy_allocator import lock_identity_proxy_rows, prepare_identity_delete
 
         async with self._tx() as tx:
             await tx.lock_identities([identity_id])  # новая аренда не появится до конца транзакции
@@ -613,32 +613,38 @@ class IdentitiesMixin(SpaceBase):
             if incoming:
                 refs = [f"{dependent} ({role})" for dependent, role in incoming]
                 raise ValidationFailed("на аккаунт ссылаются связи — сначала удалите их", refs)
-            lease = await tx.current_lease(identity_id)
-            if lease is not None and not revoke:
+            live = await tx.live_leases(identity_id)
+            if live and not revoke:
                 raise ValidationFailed(
                     "у аккаунта живая аренда — дождитесь её освобождения или удалите с revoke=True"
                 )
-            await prepare_identity_delete(
-                tx, identity_id, finishing_lease_id=lease.lease_id if lease else None
-            )
-            if lease is not None:
-                revoked = await tx.revoke_lease(identity_id)
-                if revoked is not None:
-                    await self._emit(
-                        tx,
-                        EventDraft(
-                            "lease.revoked",
-                            actor=actor,
-                            service=row.service,
-                            identity_id=identity_id,
-                            lease_id=revoked.lease_id,
-                            data={
-                                "pool": revoked.pool,
-                                "holder": revoked.holder,
-                                "reason": "identity deleted",
-                            },
-                        ),
+            revoked: list[LeaseRow] = []
+            if len(live) > 1:
+                # Держатели делят одно назначение прокси, оно закрывается с последним из них (D-359):
+                # аренды отзываются до завершения назначений. Прокси блокируются первыми, как всегда.
+                await lock_identity_proxy_rows(tx, [identity_id])
+                revoked = await tx.revoke_leases(identity_id)
+                await prepare_identity_delete(tx, identity_id)
+            else:
+                await prepare_identity_delete(
+                    tx, identity_id, finishing_lease_id=live[0].lease_id if live else None
+                )
+                if live:
+                    revoked = await tx.revoke_leases(identity_id)
+            await self._emit(
+                tx,
+                *(
+                    EventDraft(
+                        "lease.revoked",
+                        actor=actor,
+                        service=row.service,
+                        identity_id=identity_id,
+                        lease_id=lease.lease_id,
+                        data={"pool": lease.pool, "holder": lease.holder, "reason": "identity deleted"},
                     )
+                    for lease in revoked
+                ),
+            )
             await self._emit(
                 tx,
                 EventDraft(

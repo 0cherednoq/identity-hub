@@ -8,7 +8,7 @@ from uuid import UUID
 import pytest
 from tests.fixtures.services import FAKE_TG
 
-from identity_hub import IdentityCreate, IdentityHub, LeaseMode, SpaceHandle
+from identity_hub import IdentityCreate, IdentityHub, SpaceHandle
 
 pytestmark = [pytest.mark.conformance]
 
@@ -56,7 +56,7 @@ async def test_exclusive_and_shared_leases_stamp_last_leased_at(
     assert lease.identity_id == first and await _last_leased(space, first) is not None
     await lease.release()
 
-    hub_under_test.register_service(replace(FAKE_TG, name="fake_shared", lease_mode=LeaseMode.SHARED))
+    hub_under_test.register_service(replace(FAKE_TG, name="fake_shared", max_holders=None))
     await hub_under_test.start()  # строка сервиса в БД
     created = await space.identities.create(
         IdentityCreate(

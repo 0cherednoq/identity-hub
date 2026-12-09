@@ -237,7 +237,6 @@ async def test_reservation_can_precede_owner_creation_in_one_transaction(space: 
             holder="test",
             ttl_seconds=60,
             idempotency_key=None,
-            shared=False,
             proxy_id=allocation.proxy_id,
             lease_id=prospective,
         )
@@ -247,7 +246,7 @@ async def test_reservation_can_precede_owner_creation_in_one_transaction(space: 
     async with space._tx() as tx:
         assert (await tx.current_lease(identity)).proxy_allocation_id == allocation.id
         assert await close_use(tx, allocation.id, finishing_lease_id=row.lease_id)
-        await tx.release_lease(row, "released", LeaseCounters(operations={}), shared=False)
+        await tx.release_lease(row, "released", LeaseCounters(operations={}))
 
 
 async def test_missing_deferred_owner_rolls_back_at_commit(space: SpaceHandle) -> None:
