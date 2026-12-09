@@ -43,7 +43,7 @@ async def test_revoke_committed_first_makes_release_raise(
 
     async def revoker() -> None:
         async with space._tx(own=True) as tx:
-            assert await tx.revoke_lease(lease.identity_id) is not None
+            assert await tx.revoke_leases(lease.identity_id)
             held.set()
             await go.wait()
 
@@ -70,7 +70,6 @@ async def test_release_committed_first_makes_revoke_noop(
                 lease._row,
                 "released",
                 LeaseCounters.empty(),
-                shared=False,
             )
             assert outcome == "released"
             held.set()

@@ -476,7 +476,16 @@ class CandidateQuery:
     profile: dict[str, Any] | None = None
     among: Any = None  # список id или подзапрос домена (Select) — FR-6.1
     exclude: frozenset[UUID] = frozenset()
-    shared: bool = False  # FR-6.6: живая аренда не исключает аккаунт
+    # Лимит держателей сервиса (D-354). 1 — живая аренда исключает аккаунт. None — исключает
+    # только живая эксклюзивная (переходный случай при смене лимита). N — ещё и число живых
+    # аренд должно быть меньше N.
+    max_holders: int | None = 1
+    # занятость не учитывается: подсчёт допустимых аккаунтов, выбор жертвы уступки
+    any_lease: bool = False
+    # Лимит держателей аккаунта в пределах пула (D-358): считаются только аренды пула `pool`.
+    # При лимите сервиса 1 избыточен и в условия не входит.
+    pool: str | None = None
+    pool_max_holders: int | None = None
     proxy_wait: bool = False  # FR-8.3 on_proxy_down=wait: аккаунт с прокси не в alive недоступен
     # sticky-пул: аккаунт, привязанный к выключенному прокси, недоступен при любой политике (D-224)
     proxy_enabled: bool = False
@@ -495,7 +504,7 @@ class CandidateQuery:
 
 @dataclass(frozen=True, slots=True)
 class LeaseRow:
-    """Живая аренда (ih_leases) или, в shared-режиме, только строка истории."""
+    """Живая аренда: строка `ih_leases` — одна на держателя, при любом лимите сервиса (D-354)."""
 
     lease_id: UUID
     token: UUID = field(repr=False)  # приватный: в repr и логах не появляется (FR-6.4)
@@ -516,6 +525,8 @@ class LeaseRow:
     yield_requested_priority: int | None = None
     proxy_allocation_id: UUID | None = None
     proxy_request: dict[str, Any] | None = None
+    # выдана при лимите сервиса 1: не сосуществует с другими живыми арендами аккаунта (D-355)
+    exclusive: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -607,7 +618,6 @@ class LeaseFence:
     lease_id: UUID
     token: UUID = field(repr=False)
     fencing: int
-    shared: bool = False
 
 
 @dataclass(slots=True)
@@ -1514,11 +1524,16 @@ class StoreTx(ABC):
         expires_at: datetime | None = None,
         mode: str = "in_place",
         value_fingerprint: str | None = None,
+        expected_revision: int | None = None,
     ) -> SessionWrite | None:
         """Записать сессию слота (G-1.4, IMP-10, D-218). `None` — запись более новой аренды не перезаписать.
 
         `in_place` обновляет не отозванную запись слота (revision + 1) или создаёт её; `replace`
         отзывает её и вставляет новую с revision + 1 — история слота сохраняется.
+
+        `expected_revision` — условная запись (D-357): ревизия текущей записи слота сравнивается
+        под блокировкой этой записи, расхождение — `RevisionConflict`. `0` — «записи ещё нет»:
+        если её успел создать конкурент, это тоже `RevisionConflict`, а не перезапись.
         """
 
     @abstractmethod
@@ -1589,8 +1604,11 @@ class StoreTx(ABC):
         ...
 
     @abstractmethod
-    async def current_leases_for(self, ids: Sequence[UUID]) -> dict[UUID, LeaseRow]:
-        """Живые аренды нескольких аккаунтов одним запросом (`I6.2`)."""
+    async def live_leases_for(self, ids: Sequence[UUID]) -> dict[UUID, list[LeaseRow]]:
+        """Живые аренды нескольких аккаунтов одним запросом (`I6.2`), старейшая первой (D-354).
+
+        Аккаунт без живых аренд в словарь не входит.
+        """
         ...
 
     @abstractmethod
@@ -1668,15 +1686,22 @@ class StoreTx(ABC):
         holder: str,
         ttl_seconds: float,
         idempotency_key: str | None,
-        shared: bool,
+        max_holders: int | None = 1,
+        pool_max_holders: int | None = None,
         proxy_id: UUID | None = None,
         options: LeaseOptions = NO_LEASE_OPTIONS,
         lease_id: UUID | None = None,
-    ) -> tuple[LeaseRow, LeaseRow | None]:
-        """Захватить аренду заблокированного кандидата: fencing + 1, ih_leases, строка истории (G-4.2).
+    ) -> tuple[LeaseRow, tuple[LeaseRow, ...]]:
+        """Захватить аренду заблокированного кандидата: строка `ih_leases` и строка истории (G-4.2).
 
-        Истёкшая аренда перезаписывается, её история закрывается как `expired` временем `expires_at`
-        (FR-6.8). Возвращает (новая аренда, перезахваченная истёкшая или None).
+        `max_holders` — лимит сервиса: сколько живых аренд аккаунт допускает одновременно
+        (`None` — без лимита). При лимите 1 аренда эксклюзивная и получает `fencing + 1`; иначе
+        берёт текущий номер аккаунта (D-355). Места нет, или у аккаунта живая эксклюзивная аренда, —
+        `LeaseUnavailable(BUSY)`. `pool_max_holders` — лимит в пределах пула `pool`: считаются
+        только живые аренды этого пула, аренды других пулов не мешают (D-358).
+
+        Просроченные строки аккаунта удаляются здесь же, их история закрывается как `expired`
+        временем `expires_at` (FR-6.8). Возвращает (новая аренда, перехваченные просроченные).
         `lease_id` позволяет создать резерв перед владельцем в этой же транзакции (PA2.1).
         """
 
@@ -1687,20 +1712,19 @@ class StoreTx(ABC):
         ttl_seconds: float,
         counters: LeaseCounters,
         *,
-        shared: bool,
         flush: bool = True,
     ) -> LeaseRenewal:
         """Heartbeat: продлить живую аренду по token. Аренды больше нет — ответ без `expires_at`.
 
-        `flush` — записать в историю время heartbeat и `counters`; без него эксклюзивная аренда
-        обновляет только `ih_leases` (HOT, D-210). Разделяемая пишет историю всегда.
+        `flush` — записать в историю время heartbeat и `counters`; без него обновляется только
+        `ih_leases` (HOT, D-210). Путь один для любого лимита держателей.
         """
 
     @abstractmethod
-    async def release_lease(
-        self, lease: LeaseRow, reason: str, counters: LeaseCounters, *, shared: bool
-    ) -> str:
-        """Освободить аренду по token и закрыть историю (G-4.2, D-213). Исход — `RELEASE_OUTCOMES`.
+    async def release_lease(self, lease: LeaseRow, reason: str, counters: LeaseCounters) -> str:
+        """Освободить аренду по token: удалить строку и закрыть историю (G-4.2, D-213, D-355).
+
+        Исход — `RELEASE_OUTCOMES`.
 
         `released` — своя живая аренда закрыта с `reason`; `expired` — срок вышел, аккаунт никто не
         взял: история закрыта как `expired` на момент `expires_at`; `closed` — история уже закрыта
@@ -1757,8 +1781,13 @@ class StoreTx(ABC):
         """Текущий fencing_seq аккаунта; `lock=True` — FOR SHARE до конца транзакции."""
 
     @abstractmethod
-    async def revoke_lease(self, identity_id: UUID) -> LeaseRow | None:
-        """Отозвать живую аренду: fencing + 1, строка ih_leases освобождена, история закрыта как revoked."""
+    async def revoke_leases(self, identity_id: UUID, *, lease_id: UUID | None = None) -> list[LeaseRow]:
+        """Отозвать живые аренды аккаунта — все или одну по `lease_id`.
+
+        Строки удаляются, история закрывается как `revoked`. `fencing + 1` — только если среди
+        отозванных есть эксклюзивная: отзыв неэксклюзивной не должен выбивать остальных
+        держателей (D-355). Возвращает отозванные аренды; пусто — живых не было.
+        """
 
     # --------------------------------------------------------- квоты (P4.1)
 
@@ -1910,8 +1939,12 @@ class StoreTx(ABC):
     ) -> bool: ...
 
     @abstractmethod
-    async def proxy_use_lease(self, allocation: ProxyAllocationRow) -> LeaseRow | None:
-        """Canonical use этой генерации, включая истёкший; только для диагностики expiry."""
+    async def proxy_use_leases(self, allocation: ProxyAllocationRow) -> list[LeaseRow]:
+        """Строки аренд, использующих эту генерацию назначения, включая истёкшие (D-359).
+
+        Упорядочены по сроку: последняя — та, что завершается или истекла позже всех. Только
+        для диагностики причины закрытия.
+        """
 
     @abstractmethod
     async def proxy_attach_lease(
@@ -2120,7 +2153,18 @@ class StoreTx(ABC):
 
     @abstractmethod
     async def current_lease(self, identity_id: UUID) -> LeaseRow | None:
-        """Живая аренда аккаунта (без показа token наружу — это забота вызывающего)."""
+        """Живая аренда аккаунта; при нескольких держателях — старейшая (`live_leases()[0]`).
+
+        Без показа token наружу — это забота вызывающего.
+        """
+
+    @abstractmethod
+    async def live_leases(self, identity_id: UUID) -> list[LeaseRow]:
+        """Все живые аренды аккаунта, старейшая первой (D-354)."""
+
+    @abstractmethod
+    async def lease_by_id(self, lease_id: UUID) -> LeaseRow | None:
+        """Живая аренда по публичному id; `None` — нет, истекла или чужого пространства."""
 
     @abstractmethod
     async def data_namespaces(self, identity_id: UUID) -> list[tuple[str, int, int, datetime]]:
@@ -2212,6 +2256,14 @@ class StoreTx(ABC):
     @abstractmethod
     async def get_session(self, identity_id: UUID, slot: str) -> tuple[StoredPayload, str] | None:
         """(payload, status) сессии слота."""
+
+    @abstractmethod
+    async def get_session_record(self, identity_id: UUID, slot: str) -> tuple[StoredPayload, str, int] | None:
+        """(payload, status, revision) текущей записи слота одним чтением (D-357).
+
+        Значение и ревизия из разных запросов могут принадлежать разным записям: между ними
+        слот успевает переписать другой держатель.
+        """
 
     @abstractmethod
     async def access_metadata(

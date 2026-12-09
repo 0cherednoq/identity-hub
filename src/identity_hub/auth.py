@@ -314,14 +314,14 @@ class _LoginContext:
         link = links.linked(role)
         if link is None:
             return None
-        pool: Pool = self._space._pool(LOGIN_POOL, service=link.service)  # type: ignore[attr-defined]
+        pool: Pool = self._space._pool(LOGIN_POOL, service=link.service, max_holders=1)  # type: ignore[attr-defined]
         query = CandidateQuery(
             service=link.service,
             standing=frozenset(Standing),
             needs_auth=False,
             among=[link.identity_id],
             lifecycles=ALL_LIFECYCLES,
-            shared=pool.shared,
+            max_holders=pool.service.max_holders,
         )
         # занятый связанный аккаунт ждём не дольше остатка основной аренды (R2-F22)
         clock = self._space.hub.clock
@@ -393,6 +393,34 @@ class LoginMixin(SpaceBase):
         actor: str,
     ) -> SessionVerificationResult:
         """Проверить slot без adoption; invalid `default` переводит глобальный auth в invalid."""
+        service, current_auth, early = await self._verify_session_preflight(identity_id, slot, actor)
+        if early is not None:
+            return early
+        sync: Any = self
+        lease = await sync._probe_pool(service).acquire(
+            query=sync._probe_query(service, [identity_id]), wait=30
+        )
+        try:
+            return await self._verify_session_under(
+                lease, service, slot, actor=actor, current_auth=current_auth
+            )
+        finally:
+            await lease.release()
+
+    async def _verify_session_on_lease(
+        self, lease: Lease, slot: str, *, actor: str
+    ) -> SessionVerificationResult:
+        """Та же проверка slot под арендой вызывающего (LH2.2); аренда не отпускается."""
+        lease.check()
+        service, current_auth, early = await self._verify_session_preflight(lease.identity_id, slot, actor)
+        if early is not None:
+            return early
+        return await self._verify_session_under(lease, service, slot, actor=actor, current_auth=current_auth)
+
+    async def _verify_session_preflight(
+        self, identity_id: UUID, slot: str, actor: str
+    ) -> tuple[Service, AuthState, SessionVerificationResult | None]:
+        """Проверки до сети: схема слота, жизненный цикл, наличие пробы и активной записи слота."""
         if not isinstance(actor, str) or not actor.strip():
             raise ValidationFailed("actor должен быть непустой строкой")
         async with self._tx(own=True) as tx:
@@ -413,6 +441,38 @@ class LoginMixin(SpaceBase):
             or metadata.status != "active"
             or (metadata.expires_at is not None and metadata.expires_at <= now)
         ):
+            return (
+                service,
+                current_auth,
+                SessionVerificationResult(
+                    identity_id,
+                    slot,
+                    SessionVerificationOutcome.INVALID,
+                    AuthState.SESSION_INVALID,
+                    code="session_unavailable",
+                ),
+            )
+
+        return service, current_auth, None
+
+    async def _verify_session_under(
+        self,
+        lease: Lease,
+        service: Service,
+        slot: str,
+        *,
+        actor: str,
+        current_auth: AuthState,
+    ) -> SessionVerificationResult:
+        """Сетевая проверка slot и запись вердикта под живой арендой `lease`."""
+        identity_id = lease.identity_id
+        sync: Any = self
+        # Ожидавший lease конкурент мог изменить агрегат до нашего захвата. Повторяем
+        # expected_revision до provider call, чтобы stale batch не делал лишний сетевой вызов.
+        async with self._tx(own=True):
+            pass
+        source_revision = await lease.session_revision(slot)
+        if source_revision == 0:
             return SessionVerificationResult(
                 identity_id,
                 slot,
@@ -420,136 +480,115 @@ class LoginMixin(SpaceBase):
                 AuthState.SESSION_INVALID,
                 code="session_unavailable",
             )
-
-        sync: Any = self
-        lease = await sync._probe_pool(service).acquire(
-            query=sync._probe_query(service, [identity_id]), wait=30
-        )
-        try:
-            # Ожидавший lease конкурент мог изменить агрегат до нашего захвата. Повторяем
-            # expected_revision до provider call, чтобы stale batch не делал лишний сетевой вызов.
-            async with self._tx(own=True):
-                pass
-            source_revision = await lease.session_revision(slot)
-            if source_revision == 0:
-                return SessionVerificationResult(
-                    identity_id,
-                    slot,
-                    SessionVerificationOutcome.INVALID,
-                    AuthState.SESSION_INVALID,
-                    code="session_unavailable",
-                )
-            call = await self._targeted_session_probe(lease, service, slot)
-            claim = call.claim
-            if call.error_code is not None:
-                return SessionVerificationResult(
-                    identity_id,
-                    slot,
-                    SessionVerificationOutcome.FAILED,
-                    current_auth,
-                    code=call.error_code,
-                    retryable=True,
-                )
-            result = call.result
-
-            try:
-                state = None if result is None or result.state is None else AuthState(result.state)
-            except ValueError:
-                state = None
-            if state is AuthState.AUTHENTICATED:
-                outcome = SessionVerificationOutcome.VALID
-            elif state in {AuthState.NO_SESSION, AuthState.SESSION_INVALID}:
-                outcome = SessionVerificationOutcome.INVALID
-            elif state is AuthState.CHALLENGE:
-                outcome = SessionVerificationOutcome.CHALLENGED
-            else:
-                outcome = SessionVerificationOutcome.FAILED
-            result_code: str | None = None if result is None else result.code
-            async with (
-                sync._projection_guard(lease, claim, str(outcome)),
-                self._tx(own=True) as tx,
-            ):
-                await lease._check_fencing(tx)
-                await prepare_proxy(tx, identity_id)
-                auth_decision = None
-                actual_revision = await lease._session_revision(tx, slot)
-                if actual_revision != source_revision:
-                    raise ConcurrentModification(
-                        "session", f"{identity_id}/{slot}", source_revision, actual_revision
-                    )
-                if outcome in {
-                    SessionVerificationOutcome.VALID,
-                    SessionVerificationOutcome.INVALID,
-                }:
-                    rejected = outcome is SessionVerificationOutcome.INVALID
-                    await tx.mark_session_validity(
-                        identity_id,
-                        slot,
-                        rejected=rejected,
-                        code="session_invalid" if rejected else None,
-                    )
-                    await self._emit(
-                        tx,
-                        EventDraft(
-                            "identity.session.updated",
-                            actor=actor,
-                            service=service.name,
-                            identity_id=identity_id,
-                            lease_id=lease.lease_id,
-                            data={"slot": slot, "mode": "reject" if rejected else "verify"},
-                        ),
-                    )
-                    if rejected and slot == DEFAULT_SLOT:
-                        auth_decision = await apply_region_change(
-                            self,
-                            tx,
-                            identity_id,
-                            "auth",
-                            DEFAULT_SLOT,
-                            # AR0.1, D-335: вердикт провайдера — внешний факт, а не наша команда
-                            Observation(
-                                AuthState.SESSION_INVALID,
-                                observed_at=await tx.now(),
-                                source=ChangeSource.PROBE,
-                                code="session_invalid",
-                                actor=actor,
-                                retryable=False,
-                            ),
-                            lease_id=lease.lease_id,
-                        )
-                assignment = await finalize_proxy(
-                    self,
-                    tx,
-                    identity_id,
-                    lease=lease,
-                    actor=actor,
-                    reason="session_verification",
-                    proof={("auth", slot): str(AuthState.AUTHENTICATED)}
-                    if outcome is SessionVerificationOutcome.VALID
-                    else projection_proof("auth", DEFAULT_SLOT, auth_decision),
-                    state_accepted=(
-                        outcome in {SessionVerificationOutcome.VALID, SessionVerificationOutcome.INVALID}
-                        and (auth_decision is None or proxy_accepted(auth_decision))
-                    ),
-                    allow_bind=True,
-                )
-                await sync._apply_operation(
-                    tx,
-                    lease,
-                    claim,
-                    "succeeded",
-                    result=with_assignment({"outcome": str(outcome)}, assignment),
-                )
+        call = await self._targeted_session_probe(lease, service, slot)
+        claim = call.claim
+        if call.error_code is not None:
             return SessionVerificationResult(
                 identity_id,
                 slot,
-                outcome,
-                state or current_auth,
-                code=result_code,
-                retryable=outcome is SessionVerificationOutcome.FAILED,
+                SessionVerificationOutcome.FAILED,
+                current_auth,
+                code=call.error_code,
+                retryable=True,
             )
-        finally:
-            await lease.release()
+        result = call.result
+
+        try:
+            state = None if result is None or result.state is None else AuthState(result.state)
+        except ValueError:
+            state = None
+        if state is AuthState.AUTHENTICATED:
+            outcome = SessionVerificationOutcome.VALID
+        elif state in {AuthState.NO_SESSION, AuthState.SESSION_INVALID}:
+            outcome = SessionVerificationOutcome.INVALID
+        elif state is AuthState.CHALLENGE:
+            outcome = SessionVerificationOutcome.CHALLENGED
+        else:
+            outcome = SessionVerificationOutcome.FAILED
+        result_code: str | None = None if result is None else result.code
+        async with (
+            sync._projection_guard(lease, claim, str(outcome)),
+            self._tx(own=True) as tx,
+        ):
+            await lease._check_fencing(tx)
+            await prepare_proxy(tx, identity_id)
+            auth_decision = None
+            actual_revision = await lease._session_revision(tx, slot)
+            if actual_revision != source_revision:
+                raise ConcurrentModification(
+                    "session", f"{identity_id}/{slot}", source_revision, actual_revision
+                )
+            if outcome in {
+                SessionVerificationOutcome.VALID,
+                SessionVerificationOutcome.INVALID,
+            }:
+                rejected = outcome is SessionVerificationOutcome.INVALID
+                await tx.mark_session_validity(
+                    identity_id,
+                    slot,
+                    rejected=rejected,
+                    code="session_invalid" if rejected else None,
+                )
+                await self._emit(
+                    tx,
+                    EventDraft(
+                        "identity.session.updated",
+                        actor=actor,
+                        service=service.name,
+                        identity_id=identity_id,
+                        lease_id=lease.lease_id,
+                        data={"slot": slot, "mode": "reject" if rejected else "verify"},
+                    ),
+                )
+                if rejected and slot == DEFAULT_SLOT:
+                    auth_decision = await apply_region_change(
+                        self,
+                        tx,
+                        identity_id,
+                        "auth",
+                        DEFAULT_SLOT,
+                        # AR0.1, D-335: вердикт провайдера — внешний факт, а не наша команда
+                        Observation(
+                            AuthState.SESSION_INVALID,
+                            observed_at=await tx.now(),
+                            source=ChangeSource.PROBE,
+                            code="session_invalid",
+                            actor=actor,
+                            retryable=False,
+                        ),
+                        lease_id=lease.lease_id,
+                    )
+            assignment = await finalize_proxy(
+                self,
+                tx,
+                identity_id,
+                lease=lease,
+                actor=actor,
+                reason="session_verification",
+                proof={("auth", slot): str(AuthState.AUTHENTICATED)}
+                if outcome is SessionVerificationOutcome.VALID
+                else projection_proof("auth", DEFAULT_SLOT, auth_decision),
+                state_accepted=(
+                    outcome in {SessionVerificationOutcome.VALID, SessionVerificationOutcome.INVALID}
+                    and (auth_decision is None or proxy_accepted(auth_decision))
+                ),
+                allow_bind=True,
+            )
+            await sync._apply_operation(
+                tx,
+                lease,
+                claim,
+                "succeeded",
+                result=with_assignment({"outcome": str(outcome)}, assignment),
+            )
+        return SessionVerificationResult(
+            identity_id,
+            slot,
+            outcome,
+            state or current_auth,
+            code=result_code,
+            retryable=outcome is SessionVerificationOutcome.FAILED,
+        )
 
     async def _adopt_session(
         self,
@@ -560,6 +599,56 @@ class LoginMixin(SpaceBase):
         activate: bool,
     ) -> SessionAdoptionResult:
         """Проверить slot и атомарно сделать его canonical `default` с глобальным auth."""
+        service, current_auth, current_lifecycle, early = await self._adopt_session_preflight(
+            identity_id, slot, actor
+        )
+        if early is not None:
+            return early
+        sync: Any = self
+        lease = await sync._probe_pool(service).acquire(
+            query=sync._probe_query(service, [identity_id]), wait=30
+        )
+        try:
+            return await self._adopt_session_under(
+                lease,
+                service,
+                slot,
+                actor=actor,
+                activate=activate,
+                current_auth=current_auth,
+                current_lifecycle=current_lifecycle,
+            )
+        finally:
+            await lease.release()
+
+    async def _adopt_session_on_lease(
+        self, lease: Lease, slot: str, *, actor: str, activate: bool
+    ) -> SessionAdoptionResult:
+        """Та же проверка и принятие slot под арендой вызывающего (LH2.2); аренда не отпускается.
+
+        Цепочка «принять один из слотов, затем сверить» идёт под одной арендой и поэтому
+        работает при любом лимите держателей: вложенного захвата нет.
+        """
+        lease.check()
+        service, current_auth, current_lifecycle, early = await self._adopt_session_preflight(
+            lease.identity_id, slot, actor
+        )
+        if early is not None:
+            return early
+        return await self._adopt_session_under(
+            lease,
+            service,
+            slot,
+            actor=actor,
+            activate=activate,
+            current_auth=current_auth,
+            current_lifecycle=current_lifecycle,
+        )
+
+    async def _adopt_session_preflight(
+        self, identity_id: UUID, slot: str, actor: str
+    ) -> tuple[Service, AuthState, Lifecycle, SessionAdoptionResult | None]:
+        """Проверки до сети: схема слота, жизненный цикл, наличие пробы и активной записи слота."""
         if not isinstance(actor, str) or not actor.strip():
             raise ValidationFailed("actor должен быть непустой строкой")
         async with self._tx(own=True) as tx:
@@ -581,6 +670,44 @@ class LoginMixin(SpaceBase):
             or metadata.status != "active"
             or (metadata.expires_at is not None and metadata.expires_at <= now)
         ):
+            return (
+                service,
+                current_auth,
+                current_lifecycle,
+                SessionAdoptionResult(
+                    identity_id,
+                    slot,
+                    DEFAULT_SLOT,
+                    SessionAdoptionOutcome.INVALID,
+                    current_auth,
+                    current_lifecycle,
+                    code="session_unavailable",
+                ),
+            )
+
+        return service, current_auth, current_lifecycle, None
+
+    async def _adopt_session_under(
+        self,
+        lease: Lease,
+        service: Service,
+        slot: str,
+        *,
+        actor: str,
+        activate: bool,
+        current_auth: AuthState,
+        current_lifecycle: Lifecycle,
+    ) -> SessionAdoptionResult:
+        """Сетевая проверка slot и атомарное принятие под живой арендой `lease`."""
+        identity_id = lease.identity_id
+        sync: Any = self
+        # То же optimistic предусловие, что в финальной транзакции, но до сети: второй
+        # ожидавший worker получает RevisionConflict без повторной проверки provider-а.
+        async with self._tx(own=True):
+            pass
+        source_revision = await lease.session_revision(slot)
+        source_session = await lease.session(slot)
+        if source_revision == 0 or source_session is None:
             return SessionAdoptionResult(
                 identity_id,
                 slot,
@@ -590,195 +717,171 @@ class LoginMixin(SpaceBase):
                 current_lifecycle,
                 code="session_unavailable",
             )
+        call = await self._targeted_session_probe(lease, service, slot)
+        claim = call.claim
+        if call.error_code is not None:
+            return SessionAdoptionResult(
+                identity_id,
+                slot,
+                DEFAULT_SLOT,
+                SessionAdoptionOutcome.FAILED,
+                current_auth,
+                current_lifecycle,
+                code=call.error_code,
+                retryable=True,
+            )
+        result = call.result
 
-        sync: Any = self
-        lease = await sync._probe_pool(service).acquire(
-            query=sync._probe_query(service, [identity_id]), wait=30
-        )
         try:
-            # То же optimistic предусловие, что в финальной транзакции, но до сети: второй
-            # ожидавший worker получает RevisionConflict без повторной проверки provider-а.
-            async with self._tx(own=True):
-                pass
-            source_revision = await lease.session_revision(slot)
-            source_session = await lease.session(slot)
-            if source_revision == 0 or source_session is None:
-                return SessionAdoptionResult(
-                    identity_id,
-                    slot,
-                    DEFAULT_SLOT,
-                    SessionAdoptionOutcome.INVALID,
-                    current_auth,
-                    current_lifecycle,
-                    code="session_unavailable",
-                )
-            call = await self._targeted_session_probe(lease, service, slot)
-            claim = call.claim
-            if call.error_code is not None:
-                return SessionAdoptionResult(
-                    identity_id,
-                    slot,
-                    DEFAULT_SLOT,
-                    SessionAdoptionOutcome.FAILED,
-                    current_auth,
-                    current_lifecycle,
-                    code=call.error_code,
-                    retryable=True,
-                )
-            result = call.result
+            state = None if result is None or result.state is None else AuthState(result.state)
+        except ValueError:
+            state = None
+        result_code: str | None = None if result is None else result.code
+        if state is AuthState.AUTHENTICATED:
+            outcome = SessionAdoptionOutcome.ADOPTED
+        elif state in {AuthState.NO_SESSION, AuthState.SESSION_INVALID}:
+            outcome = SessionAdoptionOutcome.INVALID
+        elif state is AuthState.CHALLENGE:
+            outcome = SessionAdoptionOutcome.CHALLENGED
+        else:
+            outcome = SessionAdoptionOutcome.FAILED
 
-            try:
-                state = None if result is None or result.state is None else AuthState(result.state)
-            except ValueError:
-                state = None
-            result_code: str | None = None if result is None else result.code
-            if state is AuthState.AUTHENTICATED:
-                outcome = SessionAdoptionOutcome.ADOPTED
-            elif state in {AuthState.NO_SESSION, AuthState.SESSION_INVALID}:
-                outcome = SessionAdoptionOutcome.INVALID
-            elif state is AuthState.CHALLENGE:
-                outcome = SessionAdoptionOutcome.CHALLENGED
-            else:
-                outcome = SessionAdoptionOutcome.FAILED
+        default_payload: Any = None
+        default_expires_at: datetime | None = None
+        default_fingerprint: str | None = None
+        if outcome is SessionAdoptionOutcome.ADOPTED and slot != DEFAULT_SLOT:
+            default_payload, default_expires_at, default_fingerprint = lease._seal_session_with_expiry(
+                source_session, DEFAULT_SLOT
+            )
 
-            default_payload: Any = None
-            default_expires_at: datetime | None = None
-            default_fingerprint: str | None = None
-            if outcome is SessionAdoptionOutcome.ADOPTED and slot != DEFAULT_SLOT:
-                default_payload, default_expires_at, default_fingerprint = lease._seal_session_with_expiry(
-                    source_session, DEFAULT_SLOT
+        final_auth = current_auth
+        final_lifecycle = current_lifecycle
+        async with (
+            sync._projection_guard(lease, claim, str(outcome)),
+            self._tx(own=True) as tx,
+        ):
+            await lease._check_fencing(tx)
+            await prepare_proxy(tx, identity_id)
+            auth_decision = None
+            lifecycle_decision = None
+            actual_revision = await lease._session_revision(tx, slot)
+            if actual_revision != source_revision:
+                raise ConcurrentModification(
+                    "session", f"{identity_id}/{slot}", source_revision, actual_revision
                 )
-
-            final_auth = current_auth
-            final_lifecycle = current_lifecycle
-            async with (
-                sync._projection_guard(lease, claim, str(outcome)),
-                self._tx(own=True) as tx,
-            ):
-                await lease._check_fencing(tx)
-                await prepare_proxy(tx, identity_id)
-                auth_decision = None
-                lifecycle_decision = None
-                actual_revision = await lease._session_revision(tx, slot)
-                if actual_revision != source_revision:
-                    raise ConcurrentModification(
-                        "session", f"{identity_id}/{slot}", source_revision, actual_revision
-                    )
-                if outcome is SessionAdoptionOutcome.INVALID:
-                    await tx.mark_session_validity(identity_id, slot, rejected=True, code="session_invalid")
-                    if slot == DEFAULT_SLOT:
-                        auth_decision = await apply_region_change(
-                            self,
-                            tx,
-                            identity_id,
-                            "auth",
-                            DEFAULT_SLOT,
-                            # AR0.1, D-335: вердикт провайдера — внешний факт, а не наша команда
-                            Observation(
-                                AuthState.SESSION_INVALID,
-                                observed_at=await tx.now(),
-                                source=ChangeSource.PROBE,
-                                code="session_invalid",
-                                actor=actor,
-                                retryable=False,
-                            ),
-                            lease_id=lease.lease_id,
-                        )
-                        final_auth = AuthState.SESSION_INVALID
-                elif outcome is SessionAdoptionOutcome.ADOPTED:
-                    await tx.mark_session_validity(identity_id, slot, rejected=False)
-                    if slot != DEFAULT_SLOT:
-                        default_history = await tx.session_history(identity_id, DEFAULT_SLOT)
-                        current_default = next(
-                            (row for row in reversed(default_history) if row.status != "revoked"),
-                            None,
-                        )
-                        if (
-                            current_default is None
-                            or current_default.status != "active"
-                            or current_default.value_fingerprint != default_fingerprint
-                        ):
-                            await lease._write_session(
-                                tx,
-                                default_payload,
-                                DEFAULT_SLOT,
-                                mode="replace",
-                                expires_at=default_expires_at,
-                                value_fingerprint=default_fingerprint,
-                            )
-                        await tx.mark_session_validity(identity_id, DEFAULT_SLOT, rejected=False)
+            if outcome is SessionAdoptionOutcome.INVALID:
+                await tx.mark_session_validity(identity_id, slot, rejected=True, code="session_invalid")
+                if slot == DEFAULT_SLOT:
                     auth_decision = await apply_region_change(
                         self,
                         tx,
                         identity_id,
                         "auth",
                         DEFAULT_SLOT,
-                        Command(AuthState.AUTHENTICATED, actor=actor),
+                        # AR0.1, D-335: вердикт провайдера — внешний факт, а не наша команда
+                        Observation(
+                            AuthState.SESSION_INVALID,
+                            observed_at=await tx.now(),
+                            source=ChangeSource.PROBE,
+                            code="session_invalid",
+                            actor=actor,
+                            retryable=False,
+                        ),
                         lease_id=lease.lease_id,
                     )
-                    final_auth = AuthState.AUTHENTICATED
-                    if activate:
-                        lifecycle_decision = await apply_region_change(
-                            self,
-                            tx,
-                            identity_id,
-                            "lifecycle",
-                            "",
-                            Command(Lifecycle.READY, actor=actor),
-                            lease_id=lease.lease_id,
-                        )
-                        final_lifecycle = Lifecycle.READY
-                if outcome in {SessionAdoptionOutcome.INVALID, SessionAdoptionOutcome.ADOPTED}:
-                    await self._emit(
-                        tx,
-                        EventDraft(
-                            "identity.session.updated",
-                            actor=actor,
-                            service=service.name,
-                            identity_id=identity_id,
-                            lease_id=lease.lease_id,
-                            data={
-                                "slot": slot,
-                                "mode": ("verify" if outcome is SessionAdoptionOutcome.ADOPTED else "reject"),
-                            },
-                        ),
+                    final_auth = AuthState.SESSION_INVALID
+            elif outcome is SessionAdoptionOutcome.ADOPTED:
+                await tx.mark_session_validity(identity_id, slot, rejected=False)
+                if slot != DEFAULT_SLOT:
+                    default_history = await tx.session_history(identity_id, DEFAULT_SLOT)
+                    current_default = next(
+                        (row for row in reversed(default_history) if row.status != "revoked"),
+                        None,
                     )
-                assignment = await finalize_proxy(
+                    if (
+                        current_default is None
+                        or current_default.status != "active"
+                        or current_default.value_fingerprint != default_fingerprint
+                    ):
+                        await lease._write_session(
+                            tx,
+                            default_payload,
+                            DEFAULT_SLOT,
+                            mode="replace",
+                            expires_at=default_expires_at,
+                            value_fingerprint=default_fingerprint,
+                        )
+                    await tx.mark_session_validity(identity_id, DEFAULT_SLOT, rejected=False)
+                auth_decision = await apply_region_change(
                     self,
                     tx,
                     identity_id,
-                    lease=lease,
-                    actor=actor,
-                    reason="session_adoption",
-                    proof={
-                        **projection_proof("auth", DEFAULT_SLOT, auth_decision),
-                        **projection_proof("lifecycle", "", lifecycle_decision),
-                    },
-                    state_accepted=(
-                        outcome in {SessionAdoptionOutcome.INVALID, SessionAdoptionOutcome.ADOPTED}
-                        and (auth_decision is None or proxy_accepted(auth_decision))
-                    ),
-                    allow_bind=True,
+                    "auth",
+                    DEFAULT_SLOT,
+                    Command(AuthState.AUTHENTICATED, actor=actor),
+                    lease_id=lease.lease_id,
                 )
-                await sync._apply_operation(
+                final_auth = AuthState.AUTHENTICATED
+                if activate:
+                    lifecycle_decision = await apply_region_change(
+                        self,
+                        tx,
+                        identity_id,
+                        "lifecycle",
+                        "",
+                        Command(Lifecycle.READY, actor=actor),
+                        lease_id=lease.lease_id,
+                    )
+                    final_lifecycle = Lifecycle.READY
+            if outcome in {SessionAdoptionOutcome.INVALID, SessionAdoptionOutcome.ADOPTED}:
+                await self._emit(
                     tx,
-                    lease,
-                    claim,
-                    "succeeded",
-                    result=with_assignment({"outcome": str(outcome)}, assignment),
+                    EventDraft(
+                        "identity.session.updated",
+                        actor=actor,
+                        service=service.name,
+                        identity_id=identity_id,
+                        lease_id=lease.lease_id,
+                        data={
+                            "slot": slot,
+                            "mode": ("verify" if outcome is SessionAdoptionOutcome.ADOPTED else "reject"),
+                        },
+                    ),
                 )
-            return SessionAdoptionResult(
+            assignment = await finalize_proxy(
+                self,
+                tx,
                 identity_id,
-                slot,
-                DEFAULT_SLOT,
-                outcome,
-                final_auth,
-                final_lifecycle,
-                code=result_code,
-                retryable=outcome is SessionAdoptionOutcome.FAILED,
+                lease=lease,
+                actor=actor,
+                reason="session_adoption",
+                proof={
+                    **projection_proof("auth", DEFAULT_SLOT, auth_decision),
+                    **projection_proof("lifecycle", "", lifecycle_decision),
+                },
+                state_accepted=(
+                    outcome in {SessionAdoptionOutcome.INVALID, SessionAdoptionOutcome.ADOPTED}
+                    and (auth_decision is None or proxy_accepted(auth_decision))
+                ),
+                allow_bind=True,
             )
-        finally:
-            await lease.release()
+            await sync._apply_operation(
+                tx,
+                lease,
+                claim,
+                "succeeded",
+                result=with_assignment({"outcome": str(outcome)}, assignment),
+            )
+        return SessionAdoptionResult(
+            identity_id,
+            slot,
+            DEFAULT_SLOT,
+            outcome,
+            final_auth,
+            final_lifecycle,
+            code=result_code,
+            retryable=outcome is SessionAdoptionOutcome.FAILED,
+        )
 
     async def _run_login(
         self, identity_id: UUID, *, credential: tuple[str, str] | None = None
@@ -796,7 +899,7 @@ class LoginMixin(SpaceBase):
             )
         if identity.auth_state not in LOGIN_AUTH_STATES:
             raise ValidationFailed(f"вход недоступен из состояния auth={identity.auth_state}")
-        pool: Pool = self._pool(LOGIN_POOL, service=service)  # type: ignore[attr-defined]
+        pool: Pool = self._pool(LOGIN_POOL, service=service, max_holders=1)  # type: ignore[attr-defined]
         query = replace(
             pool.candidate_query(for_operation="probe"),
             standing=LOGIN_STANDING,
@@ -821,7 +924,7 @@ class LoginMixin(SpaceBase):
                 if service is not None:
                     raise ValidationFailed(f"у сервиса {svc.name} нет Authenticator")
                 continue
-            pool: Pool = self._pool(LOGIN_POOL, service=svc)  # type: ignore[attr-defined]
+            pool: Pool = self._pool(LOGIN_POOL, service=svc, max_holders=1)  # type: ignore[attr-defined]
             query = replace(
                 pool.candidate_query(for_operation="probe"),
                 standing=LOGIN_STANDING,
@@ -887,7 +990,7 @@ class LoginMixin(SpaceBase):
         if svc.authenticator is None:
             raise ValidationFailed(f"у сервиса {svc.name} нет Authenticator")
         context = self.hub._open_stored_json(challenge.context, aad)
-        pool: Pool = self._pool(LOGIN_POOL, service=svc)  # type: ignore[attr-defined]
+        pool: Pool = self._pool(LOGIN_POOL, service=svc, max_holders=1)  # type: ignore[attr-defined]
         query = CandidateQuery(
             service=svc.name,
             standing=LOGIN_STANDING,
@@ -895,7 +998,7 @@ class LoginMixin(SpaceBase):
             among=[identity.id],
             lifecycles=ALL_LIFECYCLES,
             auth_states=frozenset({AuthState.CHALLENGE}),
-            shared=pool.shared,
+            max_holders=pool.service.max_holders,
         )
         lease = await pool.acquire(query=query, wait=pool.timing.ttl)
         outcome, _ = await self._login(lease, svc, challenge, answer, context or None)

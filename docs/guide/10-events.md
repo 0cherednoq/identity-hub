@@ -177,7 +177,7 @@ for worker in hub.workers:                       # dispatch, maintenance, reconc
 | `identity.unlinked` | `linked_identity_id`, `reason`, `role` |
 | `identity.updated` | `fields`, `labels`, `tags` |
 | `identity.verification.changed` | `actor`, `attempts`, `code`, `from`, `key`, `raw_status`, `reason`, `region`, `source`, `to`, `until` |
-| `lease.acquired` | `fencing`, `holder`, `pool`, `purpose`, `ref`, `shared` |
+| `lease.acquired` | `exclusive`, `fencing`, `holder`, `pool`, `purpose`, `ref` |
 | `lease.expired` | `error`, `expired_at`, `fencing`, `holder`, `pool`, `purpose`, `reason`, `ref` |
 | `lease.failed` | `error`, `pool`, `purpose`, `reason`, `ref` |
 | `lease.lost` | `error`, `pool`, `purpose`, `reason`, `ref` |

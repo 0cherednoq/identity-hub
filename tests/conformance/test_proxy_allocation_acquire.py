@@ -10,13 +10,11 @@ from tests.fixtures.services import FAKE_TG
 
 from identity_hub import (
     IdempotencyConflict,
-    LeaseMode,
     LeaseRevoked,
     LeaseUnavailable,
     ProxyBindingPolicy,
     ProxyPolicy,
     SpaceHandle,
-    ValidationFailed,
 )
 from identity_hub.store.base import LeaseCounters
 
@@ -175,7 +173,7 @@ async def test_wrong_release_token_cannot_free_current_reservation(space: SpaceH
     lease = await _pool(space, binding=ProxyBindingPolicy()).acquire(among=[identity])
     async with space._tx() as tx:
         outcome = await tx.release_lease(
-            replace(lease._row, token=uuid4()), "released", LeaseCounters.empty(), shared=False
+            replace(lease._row, token=uuid4()), "released", LeaseCounters.empty()
         )
         assert outcome == "closed"
         assert (await tx.get_proxy(proxies[0].id)).reserved_count == 1
@@ -188,7 +186,7 @@ async def test_ended_owner_can_be_replaced_without_double_free(space: SpaceHandl
     pool = _pool(space, binding=ProxyBindingPolicy())
     old = await pool.acquire(among=[identity])
     async with space._tx() as tx:
-        await tx.revoke_lease(identity)
+        await tx.revoke_leases(identity)
     fresh = await pool.acquire(among=[identity])
     assert fresh.proxy_id == old.proxy_id and fresh.proxy_allocation_id != old.proxy_allocation_id
     with pytest.raises(LeaseRevoked):
@@ -216,9 +214,10 @@ async def test_public_competitors_for_last_slot_have_one_winner(space: SpaceHand
             await result.release()
 
 
-async def test_shared_strict_issuance_is_rejected_before_lease_or_reservation(space: SpaceHandle) -> None:
+async def test_many_holders_service_gets_strict_issuance(space: SpaceHandle) -> None:
+    """LH4.3: строгий учёт работает при любом лимите держателей (раньше — отказ для SHARED)."""
     proxies, _ = await _setup(space, count=1)
-    service = replace(FAKE_TG, name="shared_proxy", lease_mode=LeaseMode.SHARED)
+    service = replace(FAKE_TG, name="shared_proxy", max_holders=None)
     space.hub.register_service(service)
     await space.hub.start()
     identity = (
@@ -227,12 +226,16 @@ async def test_shared_strict_issuance_is_rejected_before_lease_or_reservation(sp
         )
     ).identity_id
     pool = space.pools.define("shared", service=service.name, proxy_policy=ProxyPolicy(group="g"))
-    with pytest.raises(ValidationFailed, match="exclusive"):
-        await pool.acquire(among=[identity])
+    first, second = await pool.acquire(among=[identity]), await pool.acquire(among=[identity])
+    assert first.proxy_allocation_id is not None
+    assert first.proxy_allocation_id == second.proxy_allocation_id
     async with space._tx() as tx:
-        assert await tx.current_lease(identity) is None
-        assert await tx.proxy_allocations(identity_id=identity) == []
-        assert (await tx.get_proxy(proxies[0].id)).reserved_count == 0
+        (allocation,) = await tx.proxy_allocations(identity_id=identity)
+        row = await tx.get_proxy(proxies[0].id)
+        assert row.bound_count + row.reserved_count == 1  # место занято один раз
+    assert allocation.id == first.proxy_allocation_id
+    await first.release()
+    await second.release()
 
 
 async def test_foreign_space_cannot_release_owner_or_allocation(space: SpaceHandle) -> None:
@@ -240,7 +243,7 @@ async def test_foreign_space_cannot_release_owner_or_allocation(space: SpaceHand
     lease = await _pool(space, binding=ProxyBindingPolicy()).acquire(among=[identity])
     foreign = space.hub.space("foreign-release", create=True)
     async with foreign._tx() as tx:
-        assert await tx.release_lease(lease._row, "released", LeaseCounters.empty(), shared=False) == "closed"
+        assert await tx.release_lease(lease._row, "released", LeaseCounters.empty()) == "closed"
     async with space._tx() as tx:
         await tx.check_fence(lease.fence)
         assert (await tx.get_proxy(proxies[0].id)).reserved_count == 1

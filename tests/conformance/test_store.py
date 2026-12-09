@@ -59,7 +59,6 @@ async def test_memory_clock_drives_expiry() -> None:
             holder="worker",
             ttl_seconds=5,
             idempotency_key=None,
-            shared=False,
         )
     clock.advance(timedelta(seconds=5))
     async with store.transaction(space) as transaction:

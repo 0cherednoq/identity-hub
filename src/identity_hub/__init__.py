@@ -166,7 +166,6 @@ from identity_hub.revalidation import (
     SessionVerdict,
 )
 from identity_hub.service import (
-    LeaseMode,
     OperationRule,
     Pacing,
     ProxyDownPolicy,
@@ -186,7 +185,7 @@ from identity_hub.store.base import LeaseFence
 from identity_hub.sync import ReconcileReport
 from identity_hub.verifications import Verification
 
-__version__ = "1.0.0a11"
+__version__ = "1.0.0a12"
 
 __all__ = [
     "AcceptPolicy",
@@ -251,7 +250,6 @@ __all__ = [
     "LeaseFence",
     "LeaseLogPolicy",
     "LeaseLost",
-    "LeaseMode",
     "LeaseOwnershipLost",
     "LeaseRevoked",
     "LeaseTiming",

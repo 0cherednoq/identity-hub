@@ -86,7 +86,7 @@ const service = {
     importer_count: 0,
     normalizers: [],
     profile_encrypted: false,
-    lease_mode: "exclusive",
+    max_holders: 1,
   },
 };
 

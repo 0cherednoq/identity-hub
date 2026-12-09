@@ -13,7 +13,6 @@ from tests.fixtures.services import FAKE_TG
 from identity_hub import (
     IdentityCreate,
     IdentityHub,
-    LeaseMode,
     LeaseUnavailable,
     LeaseUnavailableReason,
     QuotaExhausted,
@@ -174,7 +173,7 @@ async def test_lease_scope_accepts_the_flag(hub_under_test: IdentityHub, space: 
 
 
 async def test_shared_pool_filters_too(hub_under_test: IdentityHub, space: SpaceHandle) -> None:
-    shared = replace(QUOTA_TG, name="quota_shared", lease_mode=LeaseMode.SHARED)
+    shared = replace(QUOTA_TG, name="quota_shared", max_holders=None)
     exhausted, free = await _space(hub_under_test, space, 2, shared)
     pool = space.pools.define("read", service="quota_shared", holder="r")
     await _exhaust(pool, exhausted)

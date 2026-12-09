@@ -89,7 +89,7 @@ async def test_acquire_sees_identity_only_after_release_commits(
 
     async def revoking() -> None:
         async with space._tx(own=True) as tx:
-            await tx.revoke_lease(identity_id)
+            await tx.revoke_leases(identity_id)
             held.set()
             await go.wait()
 
@@ -112,7 +112,7 @@ async def test_renew_after_revoke_does_not_resurrect_lease(space: SpaceHandle) -
     lease = await pool.acquire()
 
     async with space._tx(own=True) as tx:
-        assert await tx.revoke_lease(identity_id) is not None
+        assert await tx.revoke_leases(identity_id)
 
     with pytest.raises(Exception) as failure:
         await lease.renew()

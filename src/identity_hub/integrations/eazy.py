@@ -66,13 +66,13 @@ class HubSessionStore(Generic[TValue]):
     async def load(self, key: Any) -> Any | None:
         _key, SessionRevision, _error, StoredSession = _types()
         slot = self._slot(key)
-        stored = await self.lease.session(slot)
+        # одно чтение: значение и ревизия из разных запросов могут принадлежать разным записям (D-357)
+        stored, revision = await self.lease.session_with_revision(slot)
         if stored is None:
             return None
         if not isinstance(stored, EazySession):
             raise ValidationFailed("схема session слота eazy должна быть EazySession[T]")
         cookies = None if stored.cookies is None else stored.cookies.dump.eazy_state()
-        revision = await self.lease.session_revision(slot)
         return StoredSession(stored.value, SessionRevision(revision), cookies)
 
     async def save(
@@ -84,10 +84,12 @@ class HubSessionStore(Generic[TValue]):
     ) -> None:
         _key, _revision, SessionRevisionError, _stored = _types()
         slot = self._slot(key)
-        current = await self.lease.session_revision(slot)
         target = getattr(revision, "value", None)
-        if not isinstance(target, int) or target != current + 1:
-            raise SessionRevisionError(f"session revision must advance from {current} to {current + 1}")
+        if not isinstance(target, int) or target < 1:
+            raise SessionRevisionError("session revision must be a positive integer")
+        # Базовая ревизия — та, от которой вызывающий считал новую; хранилище сравнит её с
+        # записью слота под блокировкой, без отдельного чтения (D-357).
+        current = target - 1
         browser = None if cookies is None else BrowserSession.load.eazy_state(cookies)
         schema = self.lease.pool.service.session_schema(slot)
         model = schema.model_validate({"value": value, "cookies": browser})

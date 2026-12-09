@@ -255,9 +255,12 @@ class OverviewMixin(SpaceBase):
         query = pool.candidate_query()
         unlimited = 2_147_483_647
         async with self._tx(own=True) as tx:
-            eligible = await tx.count_candidates(replace(query, shared=True), unlimited)
+            eligible = await tx.count_candidates(replace(query, any_lease=True), unlimited)
             leased = await tx.count_live_candidates(query, unlimited)
-        free = eligible if pool.shared else max(eligible - leased, 0)
+            # При нескольких держателях свободен аккаунт, который ещё допускает аренду этого пула:
+            # условия выбора кандидата уже учитывают лимит сервиса и лимит пула (D-354, D-358).
+            admitting = eligible if pool.exclusive else await tx.count_candidates(query, unlimited)
+        free = max(eligible - leased, 0) if pool.exclusive else admitting
         threshold = pool.capacity_low
         state = "empty" if free == 0 else ("low" if threshold is not None and free <= threshold else "ok")
         return PoolCapacity(pool.name, pool.service.name, eligible, leased, free, threshold, state)

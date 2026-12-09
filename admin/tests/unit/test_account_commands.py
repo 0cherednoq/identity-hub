@@ -413,7 +413,6 @@ async def _seed_resource_commands(hub: IdentityHub) -> tuple[UUID, UUID]:
             holder="test:worker",
             ttl_seconds=300,
             idempotency_key=None,
-            shared=False,
             proxy_id=None,
         )
     return proxy_id, foreign_proxy_id

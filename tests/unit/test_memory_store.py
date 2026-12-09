@@ -31,8 +31,8 @@ from tests.fixtures.api import add_proxy, register
 from tests.fixtures.services import FAKE_EXCHANGE, FAKE_TG, KycEvidence, TgCredentials
 from tests.fixtures.shared_lease import (
     SHARED_TG,
+    check_idempotency_key_among_many_holders,
     check_parallel_shared_leases_keep_writing,
-    check_shared_rejects_idempotency_key,
     check_shared_rotates_least_recently_leased,
 )
 
@@ -664,5 +664,5 @@ async def test_shared_rotates_least_recently_leased(shared_memory_hub: IdentityH
     await check_shared_rotates_least_recently_leased(shared_memory_hub)
 
 
-async def test_shared_rejects_idempotency_key(shared_memory_hub: IdentityHub) -> None:
-    await check_shared_rejects_idempotency_key(shared_memory_hub)
+async def test_idempotency_key_among_many_holders(shared_memory_hub: IdentityHub) -> None:
+    await check_idempotency_key_among_many_holders(shared_memory_hub)

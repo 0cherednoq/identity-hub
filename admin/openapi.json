@@ -5831,8 +5831,15 @@
           "importers": {
             "type": "boolean"
           },
-          "lease_mode": {
-            "type": "string"
+          "max_holders": {
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "normalizers": {
             "items": {
@@ -5852,7 +5859,7 @@
           "error_classifier",
           "importer_count",
           "importers",
-          "lease_mode",
+          "max_holders",
           "normalizers",
           "probes",
           "profile_encrypted"

@@ -14,12 +14,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from identity_hub.errors import LeaseUnavailable
 from identity_hub.hub import IdentityHub, SpaceHandle
 from identity_hub.postgres.models import EventRecord, IdentityRecord, LeaseHistoryRecord, LeaseRecord
-from identity_hub.service import LeaseMode
 from tests.fixtures.services import FAKE_TG
 from tests.fixtures.shared_lease import (
     SHARED_TG,
+    check_idempotency_key_among_many_holders,
     check_parallel_shared_leases_keep_writing,
-    check_shared_rejects_idempotency_key,
     check_shared_rotates_least_recently_leased,
 )
 from tests.pg.helpers import make_identity
@@ -133,7 +132,7 @@ async def test_wait_for_free_identity(
 async def test_shared_mode_does_not_block(
     hub: IdentityHub, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
-    hub.register_service(replace(FAKE_TG, name="imap", lease_mode=LeaseMode.SHARED))
+    hub.register_service(replace(FAKE_TG, name="imap", max_holders=None))
     await hub.start()
     space = hub.space("s", create=True)
     await make_identity(space, service="imap")
@@ -141,7 +140,9 @@ async def test_shared_mode_does_not_block(
     a, b = await pool.acquire(), await pool.acquire()
     assert a.identity_id == b.identity_id
     assert a.lease_id != b.lease_id
-    assert await _all(sessionmaker, LeaseRecord) == []
+    rows = await _all(sessionmaker, LeaseRecord)
+    assert {row.lease_id for row in rows} == {a.lease_id, b.lease_id}  # строка на держателя (D-354)
+    assert not any(row.exclusive for row in rows)
     assert len(await _all(sessionmaker, LeaseHistoryRecord)) == 2
 
 
@@ -157,7 +158,7 @@ async def test_shared_rotates_least_recently_leased(hub: IdentityHub) -> None:
     await check_shared_rotates_least_recently_leased(hub)
 
 
-async def test_shared_rejects_idempotency_key(hub: IdentityHub) -> None:
+async def test_idempotency_key_among_many_holders(hub: IdentityHub) -> None:
     hub.register_service(SHARED_TG)
     await hub.start()
-    await check_shared_rejects_idempotency_key(hub)
+    await check_idempotency_key_among_many_holders(hub)

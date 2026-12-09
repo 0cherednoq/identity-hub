@@ -12,7 +12,7 @@ import pytest
 from tests.fixtures.lease_resilience import patch_heartbeat
 from tests.fixtures.services import FAKE_TG
 
-from identity_hub import IdentityCreate, IdentityHub, LeaseExpired, LeaseMode, LeaseRevoked, SpaceHandle
+from identity_hub import IdentityCreate, IdentityHub, LeaseExpired, LeaseRevoked, SpaceHandle
 from identity_hub.clock import FakeClock
 from identity_hub.enums import LeaseEndReason, LeaseUnavailableReason
 from identity_hub.errors import LeaseUnavailable
@@ -53,7 +53,7 @@ async def _both_paths(
     """Ответ пакетного и одиночного продления одной аренды."""
     batch = (await hub._store.renew_leases([lease._row.token], 60.0))[lease._row.token]
     async with space._tx(own=True) as tx:
-        single = await tx.extend_lease(lease._row, 60.0, LeaseCounters.empty(), shared=False)
+        single = await tx.extend_lease(lease._row, 60.0, LeaseCounters.empty())
     return batch, single
 
 
@@ -108,7 +108,7 @@ async def test_unknown_token_has_no_reason(hub_under_test: IdentityHub) -> None:
 
 
 async def test_shared_lease_reports_end_reason(hub_under_test: IdentityHub, space: SpaceHandle) -> None:
-    hub_under_test.register_service(replace(FAKE_TG, name="fake_shared", lease_mode=LeaseMode.SHARED))
+    hub_under_test.register_service(replace(FAKE_TG, name="fake_shared", max_holders=None))
     await hub_under_test.start()  # строка сервиса в БД
     await space.identities.create(
         IdentityCreate(
@@ -119,12 +119,12 @@ async def test_shared_lease_reports_end_reason(hub_under_test: IdentityHub, spac
     lease = await space.pools.define("work", service="fake_shared", holder="w").acquire()
 
     async with space._tx(own=True) as tx:
-        live = await tx.extend_lease(lease._row, 60.0, LeaseCounters.empty(), shared=True)
+        live = await tx.extend_lease(lease._row, 60.0, LeaseCounters.empty())
     assert live.expires_at is not None and live.end_reason is None
 
     await lease.release()
     async with space._tx(own=True) as tx:
-        gone = await tx.extend_lease(lease._row, 60.0, LeaseCounters.empty(), shared=True)
+        gone = await tx.extend_lease(lease._row, 60.0, LeaseCounters.empty())
     assert gone == LeaseRenewal(None, LeaseEndReason.RELEASED)
 
 

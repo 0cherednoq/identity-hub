@@ -82,7 +82,7 @@ class ServiceCapabilitiesResponse(ContractModel):
     importer_count: int
     normalizers: list[str]
     profile_encrypted: bool
-    lease_mode: str
+    max_holders: int | None
 
 
 class ServiceSpaceCountResponse(ContractModel):

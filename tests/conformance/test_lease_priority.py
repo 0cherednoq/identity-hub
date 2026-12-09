@@ -9,7 +9,6 @@ from tests.fixtures.services import FAKE_TG
 
 from identity_hub import (
     IdentityCreate,
-    LeaseMode,
     LeaseUnavailable,
     Pool,
     SpaceHandle,
@@ -86,7 +85,7 @@ async def test_priority_validation_and_shared_rejection(space: SpaceHandle) -> N
     shared = Pool(
         space=space,
         name="shared",
-        service=replace(FAKE_TG, lease_mode=LeaseMode.SHARED),
+        service=replace(FAKE_TG, max_holders=None),
     )
-    with pytest.raises(ValidationFailed, match="SHARED"):
+    with pytest.raises(ValidationFailed, match="max_holders=1"):
         shared.lease_options(purpose=None, ref=None, priority=0)

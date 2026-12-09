@@ -1691,7 +1691,7 @@ export type ServiceCapabilitiesResponse = {
   error_classifier: boolean;
   importer_count: number;
   importers: boolean;
-  lease_mode: string;
+  max_holders: number | null;
   normalizers: Array<string>;
   probes: boolean;
   profile_encrypted: boolean;

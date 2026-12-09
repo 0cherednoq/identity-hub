@@ -40,12 +40,11 @@ class _LiveLeaseTx(MemoryTx):
 
 
 class _RevokeTx(MemoryTx):
-    async def revoke_lease(self, identity_id: UUID) -> Any:
-        lease = self.state.leases.get(identity_id)
-        return lease
+    async def revoke_leases(self, identity_id: UUID, *, lease_id: UUID | None = None) -> Any:
+        return self._live(identity_id)
 
     async def extend_lease(
-        self, lease: Any, ttl_seconds: float, counters: Any, *, shared: bool
+        self, lease: Any, ttl_seconds: float, counters: Any, *, flush: bool = True
     ) -> LeaseRenewal:
         return LeaseRenewal(self._now)
 

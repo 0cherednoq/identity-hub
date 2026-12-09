@@ -41,7 +41,7 @@ space = await hub.spaces.ensure("production", "Production")  # простран�
 | `space.identities` | identity | `get`, `find`, `get_by_ref`, `card`, `search`, `list`, `count`, `create`, `ensure`, `create_many`, `update`, `update_many`, `replace_*`, `add_tags`, `remove_tags`, `set_tags`, `set_note`, `delete`, `activate`, `retire`, `set_lifecycle`, `restore_standing`, `ban`, `freeze`, `cool_down`, `observe`, `override`, `unpin` | [Аккаунты](03-accounts.md), [Состояния](04-states.md) |
 | `space.imports` | импорт | `run`, `run_files`, `stage`, `get`, `cancel` | [Аккаунты](03-accounts.md#импорт) |
 | `space.secrets` | credentials, сессии | `describe`, `reveal`, `replace_credentials`, `replace_session`, `verify_credential`, `reject_credential`, `verify_session`, `reject_session` | [Аккаунты](03-accounts.md#секреты) |
-| `space.pools` | пул и аренда | `define` → `Pool.lease()` / `Pool.acquire()`; `revoke` | [Аренда](07-leases.md) |
+| `space.pools` | пул и аренда | `define` → `Pool.lease()` / `Pool.acquire()`; `revoke`, `revoke_lease` | [Аренда](07-leases.md) |
 | `space.proxies` | прокси | `get`, `list`, `url`, `create`, `ensure`, `create_many`, `replace_credentials`, `move`, `delete`, `report_failure`, `report_success`, `recheck`, `recheck_group`, `recheck_due`, `override`, `rebind` | [Прокси](09-proxies.md) |
 | `space.auth` | вход и сетевой verdict сессии | `verify_session`, `adopt_session`, `login`, `login_many`, `answer_challenge` | [Вход](05-login.md) |
 | `space.sync` | сверка с платформой | `refresh`, `refresh_many` | [Состояния](04-states.md#синхронизация-статусов-с-платформой) |
@@ -346,6 +346,7 @@ async with pool.lease(for_operation="send_message", wait=30) as lease:
     async with lease.operation("send_message", key=f"send:{job.id}"):
         await client.send(...)
 await space.pools.revoke(identity_id, reason="зависший воркер", actor="admin")
+await space.pools.revoke_lease(lease_id, reason="зависший воркер", actor="admin")  # одна аренда из нескольких
 ```
 
 Метод `eligible_count` класса `Pool` возвращает полную пригодную ёмкость пула, включая аккаунты

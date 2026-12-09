@@ -54,8 +54,8 @@ async def confirm_assignment(
 ) -> ProxyAllocationRow:
     """Вызывающий владеет commit; precondition failure не меняет назначение."""
     await tx.check_fence(fence)
-    current = await tx.current_lease(fence.identity_id)
-    if fence.shared or current is None or current.proxy_allocation_id != allocation_id:
+    current = await tx.lease_by_id(fence.lease_id)
+    if current is None or current.proxy_allocation_id != allocation_id:
         raise ProxyAssignmentConflict("assignment_changed", allocation_id)
     identity = await tx.get_identity(fence.identity_id)
     assert identity is not None
