@@ -185,7 +185,7 @@ from identity_hub.store.base import LeaseFence
 from identity_hub.sync import ReconcileReport
 from identity_hub.verifications import Verification
 
-__version__ = "1.0.0a12"
+__version__ = "1.0.0a13"
 
 __all__ = [
     "AcceptPolicy",

@@ -6934,7 +6934,8 @@ class PgStore(Store):
             if locked is None:
                 return None  # пачку этого потребителя обрабатывает другой экземпляр (G-5.5)
             e = EVENTS.c
-            oldest_conditions = [e.external.is_(True)] if external_only else []
+            # ровно предикат ix_ih_events_cursor: `external IS TRUE` индекс не использует
+            oldest_conditions = [e.external] if external_only else []
             oldest = (
                 await _execute(
                     session,
@@ -6956,22 +6957,18 @@ class PgStore(Store):
                         f"{cursor_position[0]}:{cursor_position[1]}",
                         f"{oldest_position[0]}:{oldest_position[1]}",
                     )
-            cursor = (
-                select(CURSORS.c.last_tx_id, CURSORS.c.last_id)
-                .where(CURSORS.c.consumer == consumer)
-                .subquery()
-            )
             horizon = func.pg_snapshot_xmin(func.pg_current_snapshot())
-            conditions = [e.tx_id < horizon]
+            # позиция курсора — константами: через JOIN она не ограничивает поиск по индексу
+            after = tuple_(sa_cast(literal(str(locked.last_tx_id)), XID8()), literal(locked.last_id))
+            conditions = [e.tx_id < horizon, tuple_(e.tx_id, e.id) > after]
             if external_only:
-                conditions.append(e.external.is_(True))
+                conditions.append(e.external)
             stmt = (
                 select(
                     *e,
                     func.coalesce(SPACES.c.slug, literal("__global__")).label("slug"),
                 )
                 .outerjoin(SPACES, SPACES.c.id == e.space_id)
-                .join(cursor, tuple_(e.tx_id, e.id) > tuple_(cursor.c.last_tx_id, cursor.c.last_id))
                 .where(*conditions)
                 .order_by(e.tx_id, e.id)
                 .limit(limit)
@@ -8613,7 +8610,7 @@ class PgStore(Store):
                     select(func.count())
                     .select_from(EVENTS)
                     .where(
-                        EVENTS.c.external.is_(True),
+                        EVENTS.c.external,
                         *(
                             [EVENTS.c.space_id.in_(select(SPACES.c.id).where(SPACES.c.slug.in_(slugs)))]
                             if slugs is not None
