@@ -31,7 +31,7 @@ from identity_hub.domain.profile_query import (
 )
 from identity_hub.domain.query import SearchQuery, parse_query
 from identity_hub.enums import ProxyStatus
-from identity_hub.errors import ValidationFailed
+from identity_hub.errors import NotFound, ValidationFailed
 from identity_hub.service import Service
 from identity_hub.store.base import VERIFIED_BUCKETS, IdentityRow, SearchFilter
 from identity_hub.store.facets import REGION_COLUMNS, FacetFilters
@@ -429,101 +429,103 @@ class SearchMixin(SpaceBase):
             history_by_id = await tx.last_lease_for(page_ids)
             usage_by_id = await tx.quota_usage_for(page_ids) if options.quota_kind is not None else {}
             now = await tx.now()
-            services = {service.name: service for service in self.hub.services}
-            items: list[AccountListItem] = []
-            for row in page_rows:
-                regions = regions_by_id.get(row.id, [])
-                live = leases_by_id.get(row.id, [])
-                lease = live[0] if live else None
-                proxy = proxies_by_id.get(row.id)
-                last_lease = history_by_id.get(row.id)
-                blockers = _account_blockers(row, now)
-                service = services.get(row.service)
-                tier = _highest_tier(service, frozenset(row.verified_factors)) if service else None
-                tiers = service.tiers if service else ()
-                tier_rank = next(
-                    (index for index, candidate in enumerate(tiers) if candidate.name == tier), None
-                )
-                synced_values = [state.synced_at for _, _, state in regions if state.synced_at is not None]
-                outgoing, incoming, _ = link_counts.get(row.id, (0, 0, []))
-                quota_items: list[AccountQuotaInfo] = []
-                rule = service.operations.get(options.quota_kind) if service and options.quota_kind else None
-                if rule is not None:
-                    usage = usage_by_id.get(row.id, [])
-                    used_by_window = {
-                        (item.kind, item.window_seconds, item.window_start): item.used for item in usage
-                    }
-                    for quota in rule.quotas:
-                        window_start = quota.window_start(now)
-                        quota_items.append(
-                            AccountQuotaInfo(
-                                options.quota_kind or "",
-                                quota.window_seconds,
-                                used_by_window.get(
-                                    (options.quota_kind or "", quota.window_seconds, window_start), 0
-                                ),
-                                quota.limit,
-                                window_start + quota.per,
-                            )
+        services: dict[str, Service[Any, Any] | None] = {}
+        for name in dict.fromkeys(row.service for row in page_rows):
+            try:
+                services[name] = await self.hub._resolve_service(name, include_disabled=True)
+            except NotFound:
+                services[name] = None
+        items: list[AccountListItem] = []
+        for row in page_rows:
+            regions = regions_by_id.get(row.id, [])
+            live = leases_by_id.get(row.id, [])
+            lease = live[0] if live else None
+            proxy = proxies_by_id.get(row.id)
+            last_lease = history_by_id.get(row.id)
+            blockers = _account_blockers(row, now)
+            service = services[row.service]
+            tier = _highest_tier(service, frozenset(row.verified_factors)) if service else None
+            tiers = service.tiers if service else ()
+            tier_rank = next((index for index, candidate in enumerate(tiers) if candidate.name == tier), None)
+            synced_values = [state.synced_at for _, _, state in regions if state.synced_at is not None]
+            outgoing, incoming, _ = link_counts.get(row.id, (0, 0, []))
+            quota_items: list[AccountQuotaInfo] = []
+            rule = service.operations.get(options.quota_kind) if service and options.quota_kind else None
+            if rule is not None:
+                usage = usage_by_id.get(row.id, [])
+                used_by_window = {
+                    (item.kind, item.window_seconds, item.window_start): item.used for item in usage
+                }
+                for quota in rule.quotas:
+                    window_start = quota.window_start(now)
+                    quota_items.append(
+                        AccountQuotaInfo(
+                            options.quota_kind or "",
+                            quota.window_seconds,
+                            used_by_window.get(
+                                (options.quota_kind or "", quota.window_seconds, window_start), 0
+                            ),
+                            quota.limit,
+                            window_start + quota.per,
                         )
-                items.append(
-                    AccountListItem(
-                        id=row.id,
-                        service=row.service,
-                        external_ref=row.external_ref,
-                        lifecycle=row.lifecycle,
-                        standing=row.standing,
-                        auth=row.auth_state,
-                        availability=row.availability,
-                        eligible=not blockers,
-                        blockers=blockers,
-                        lease=(
-                            AccountLeaseInfo(
-                                lease.pool,
-                                lease.holder,
-                                lease.acquired_at,
-                                lease.expires_at,
-                                len(live),
-                            )
-                            if lease is not None
-                            else None
-                        ),
-                        proxy=(
-                            AccountProxyInfo(proxy.id, proxy.host, proxy.port, proxy.status)
-                            if proxy is not None
-                            else None
-                        ),
-                        verification_tier=tier,
-                        verification_tier_rank=tier_rank,
-                        requirements=tuple(
-                            sorted(
-                                {
-                                    str(item["code"])
-                                    for item in row.requirements
-                                    if isinstance(item, dict) and isinstance(item.get("code"), str)
-                                }
-                            )
-                        ),
-                        tags=tuple(row.tags),
-                        labels=dict(row.labels),
-                        profile=dict(row.profile),
-                        has_override=any(
-                            state.pinned_until is not None and state.pinned_until > now
-                            for _, _, state in regions
-                        ),
-                        last_leased_at=last_lease.acquired_at if last_lease is not None else None,
-                        last_synced_at=max(synced_values, default=None),
-                        error_score=row.error_score,
-                        outgoing_links=outgoing,
-                        incoming_links=incoming,
-                        quotas=tuple(quota_items),
-                        created_at=row.created_at,
-                        updated_at=row.updated_at,
-                        revision=row.revision,
-                        attributes=dict(row.attributes),
-                        note=row.note,
                     )
+            items.append(
+                AccountListItem(
+                    id=row.id,
+                    service=row.service,
+                    external_ref=row.external_ref,
+                    lifecycle=row.lifecycle,
+                    standing=row.standing,
+                    auth=row.auth_state,
+                    availability=row.availability,
+                    eligible=not blockers,
+                    blockers=blockers,
+                    lease=(
+                        AccountLeaseInfo(
+                            lease.pool,
+                            lease.holder,
+                            lease.acquired_at,
+                            lease.expires_at,
+                            len(live),
+                        )
+                        if lease is not None
+                        else None
+                    ),
+                    proxy=(
+                        AccountProxyInfo(proxy.id, proxy.host, proxy.port, proxy.status)
+                        if proxy is not None
+                        else None
+                    ),
+                    verification_tier=tier,
+                    verification_tier_rank=tier_rank,
+                    requirements=tuple(
+                        sorted(
+                            {
+                                str(item["code"])
+                                for item in row.requirements
+                                if isinstance(item, dict) and isinstance(item.get("code"), str)
+                            }
+                        )
+                    ),
+                    tags=tuple(row.tags),
+                    labels=dict(row.labels),
+                    profile=dict(row.profile),
+                    has_override=any(
+                        state.pinned_until is not None and state.pinned_until > now for _, _, state in regions
+                    ),
+                    last_leased_at=last_lease.acquired_at if last_lease is not None else None,
+                    last_synced_at=max(synced_values, default=None),
+                    error_score=row.error_score,
+                    outgoing_links=outgoing,
+                    incoming_links=incoming,
+                    quotas=tuple(quota_items),
+                    created_at=row.created_at,
+                    updated_at=row.updated_at,
+                    revision=row.revision,
+                    attributes=dict(row.attributes),
+                    note=row.note,
                 )
+            )
         next_cursor = (
             _encode_account_cursor(
                 flt.sort_by,
