@@ -28,9 +28,10 @@ from identity_hub.domain.profile_query import (
     profile_filter_value,
 )
 from identity_hub.domain.query import SearchQuery, parse_query
+from identity_hub.enums import ProxyStatus
 from identity_hub.errors import ValidationFailed
 from identity_hub.service import Service
-from identity_hub.store.base import IdentityRow, SearchFilter
+from identity_hub.store.base import VERIFIED_BUCKETS, IdentityRow, SearchFilter
 
 __all__ = [
     "COUNT_LIMIT",
@@ -114,6 +115,12 @@ class AccountSearchOptions:
     standing_changed_to: datetime | None = None
     sort_by: str = "created_at"
     sort_desc: bool = True
+    has_proxy: bool | None = None
+    proxy_status: frozenset[str] = frozenset()
+    credentials_rejected: bool | None = None
+    verified: frozenset[str] = frozenset()
+    auth_lost_from: datetime | None = None
+    auth_lost_to: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -507,6 +514,12 @@ class SearchMixin(SpaceBase):
         self, q: SearchQuery, options: AccountSearchOptions | None = None
     ) -> SearchFilter:
         options = options or AccountSearchOptions()
+        for name, values, allowed in (
+            ("proxy_status", options.proxy_status, frozenset(ProxyStatus)),
+            ("verified", options.verified, VERIFIED_BUCKETS),
+        ):
+            if unknown := values - allowed:
+                raise ValidationFailed(f"неизвестные значения {name}: {', '.join(sorted(unknown))}")
         profile_key = options.sort_by.partition(":")[2] if options.sort_by.startswith("profile:") else None
         available = (
             await self.hub._active_services()
@@ -575,6 +588,12 @@ class SearchMixin(SpaceBase):
             tier_factors=tier_factors,
             sort_tiers=sort_tiers,
             proxy=options.proxy,
+            has_proxy=options.has_proxy,
+            proxy_status=options.proxy_status,
+            credentials_rejected=options.credentials_rejected,
+            verified=options.verified,
+            auth_lost_from=options.auth_lost_from,
+            auth_lost_to=options.auth_lost_to,
             linked=options.linked,
             credential_unverified=options.credential_unverified,
             session_unverified=options.session_unverified,

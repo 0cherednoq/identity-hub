@@ -11,6 +11,7 @@
 - Каталог полей сервисов в `Service.fields`, `space.fields.catalog()` и `ServiceDescriptor.fields`.
   Объявленные в `Service.data` схемы и их версии проверяются в `space.data.save()` и `load()`.
 - `space.secrets.access_page` и `space.secrets.access` — доступы для списка и карточки аккаунта.
+- Фильтры аккаунтов по назначенному прокси, отклонённым доступам, давности проверки и дате потери входа.
 
 ### Changed
 

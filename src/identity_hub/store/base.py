@@ -999,6 +999,9 @@ class SessionMetadataRow:
     reject_code: str | None = None
 
 
+VERIFIED_BUCKETS = frozenset({"day", "week", "older", "never"})
+
+
 @dataclass(frozen=True, slots=True)
 class SearchFilter:
     """Разрешённый поисковый запрос (FR-11.1–11.4). Внутри списков — ИЛИ, между полями — И."""
@@ -1036,6 +1039,12 @@ class SearchFilter:
     synced_to: datetime | None = None
     standing_changed_from: datetime | None = None
     standing_changed_to: datetime | None = None
+    has_proxy: bool | None = None
+    proxy_status: frozenset[str] = frozenset()
+    credentials_rejected: bool | None = None
+    verified: frozenset[str] = frozenset()
+    auth_lost_from: datetime | None = None
+    auth_lost_to: datetime | None = None
     sort_by: str = "created_at"
     sort_desc: bool = True
     profile_sort: ProfileSort | None = None

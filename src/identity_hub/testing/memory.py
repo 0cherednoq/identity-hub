@@ -15,12 +15,13 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
+from itertools import chain
 from typing import Any
 from uuid import UUID, uuid4
 
 from identity_hub._ids import new_id
 from identity_hub.clock import Clock, SystemClock
-from identity_hub.domain.credentials import is_login_candidate
+from identity_hub.domain.credentials import access_state, is_login_candidate
 from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEGACY_FINGERPRINT_VERSION
 from identity_hub.domain.profile_query import ProfileEquality
 from identity_hub.domain.provider_operations import CLAIMABLE as CLAIMABLE_OPERATIONS
@@ -2653,6 +2654,23 @@ class MemoryTx(StoreTx):
             )
             if waiting != flt.credential_unverified:
                 return False
+        if flt.credentials_rejected is not None:
+            rejected = any(
+                access_state(
+                    record.lifecycle,
+                    record.expires_at,
+                    record.last_verified_at,
+                    record.last_rejected_at,
+                    self._now,
+                )
+                == "rejected"
+                for (owner, _, _), (_, record) in self.state.credentials.items()
+                if owner == row.id
+            )
+            if rejected != flt.credentials_rejected:
+                return False
+        if flt.verified and self._verification_bucket(row.id) not in flt.verified:
+            return False
         if flt.session_unverified is not None:
             pending = any(
                 record.identity_id == row.id
@@ -2680,14 +2698,17 @@ class MemoryTx(StoreTx):
             tier_factors = flt.tier_factors.get(row.service)
             if tier_factors is None or not tier_factors.issubset(row.verified_factors):
                 return False
-        if flt.proxy is not None:
-            proxy_id = self.state.bindings.get(row.id)
+        proxy_id = self.state.bindings.get(row.id)
+        if flt.has_proxy is not None and (proxy_id is not None) != flt.has_proxy:
+            return False
+        if flt.proxy is not None or flt.proxy_status:
             proxy = self.state.proxies.get(proxy_id) if proxy_id is not None else None
-            wanted = flt.proxy.casefold()
-            if proxy is None or not (
-                wanted in proxy.host.casefold() or str(proxy.id).casefold().startswith(wanted)
-            ):
+            if proxy is None or (flt.proxy_status and proxy.status not in flt.proxy_status):
                 return False
+            if flt.proxy is not None:
+                wanted = flt.proxy.casefold()
+                if wanted not in proxy.host.casefold() and not str(proxy.id).casefold().startswith(wanted):
+                    return False
         is_linked = any(
             identity_id == row.id or linked_id == row.id
             for (identity_id, _), linked_id in self.state.links.items()
@@ -2720,12 +2741,41 @@ class MemoryTx(StoreTx):
             for _, _, state in regions
         ):
             return False
-        return not (flt.standing_changed_from is not None or flt.standing_changed_to is not None) or any(
+        if (flt.standing_changed_from is not None or flt.standing_changed_to is not None) and not any(
             region == "standing"
             and (flt.standing_changed_from is None or state.changed_at >= flt.standing_changed_from)
             and (flt.standing_changed_to is None or state.changed_at < flt.standing_changed_to)
             for region, _, state in regions
+        ):
+            return False
+        if flt.auth_lost_from is not None or flt.auth_lost_to is not None:
+            auth = self.state.regions.get((row.id, "auth", "default"))
+            return (
+                row.auth_state != AuthState.AUTHENTICATED
+                and auth is not None
+                and (flt.auth_lost_from is None or auth.changed_at >= flt.auth_lost_from)
+                and (flt.auth_lost_to is None or auth.changed_at < flt.auth_lost_to)
+            )
+        return True
+
+    def _verification_bucket(self, identity_id: UUID) -> str:
+        credentials = (
+            record.last_verified_at
+            for (owner, _, _), (_, record) in self.state.credentials.items()
+            if owner == identity_id and record.lifecycle != "revoked"
         )
+        sessions = (
+            record.last_verified_at
+            for record in self.state.sessions.values()
+            if record.identity_id == identity_id and record.status != SessionStatus.REVOKED
+        )
+        latest = max((value for value in chain(credentials, sessions) if value is not None), default=None)
+        if latest is None:
+            return "never"
+        age = self._now - latest
+        if age <= timedelta(days=1):
+            return "day"
+        return "week" if age <= timedelta(days=7) else "older"
 
     def _is_target_of(self, identity_id: UUID, predicate: tuple[str, str | None]) -> bool:
         role, from_service = predicate

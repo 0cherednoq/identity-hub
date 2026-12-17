@@ -4374,6 +4374,16 @@ class PgTx(StoreTx):
                 .exists()
             )
             conditions.append(proxy_match)
+        if flt.has_proxy is not None:
+            assigned = select(literal(1)).where(BINDINGS.c.identity_id == i.id).exists()
+            conditions.append(assigned if flt.has_proxy else ~assigned)
+        if flt.proxy_status:
+            conditions.append(
+                select(literal(1))
+                .select_from(BINDINGS.join(PROXIES, BINDINGS.c.proxy_id == PROXIES.c.id))
+                .where(BINDINGS.c.identity_id == i.id, PROXIES.c.status.in_(sorted(flt.proxy_status)))
+                .exists()
+            )
         if flt.linked is not None:
             linked = (
                 select(literal(1))
@@ -4398,6 +4408,48 @@ class PgTx(StoreTx):
                 .exists()
             )
             conditions.append(waiting if flt.credential_unverified else ~waiting)
+        if flt.credentials_rejected is not None:
+            # Приоритет состояний совпадает с domain.credentials.access_state.
+            rejected = (
+                select(literal(1))
+                .where(
+                    CREDENTIALS.c.identity_id == i.id,
+                    CREDENTIALS.c.space_id == self.space.id,
+                    CREDENTIALS.c.lifecycle.not_in(("disabled", "revoked", "invalidated")),
+                    or_(CREDENTIALS.c.expires_at.is_(None), CREDENTIALS.c.expires_at > now),
+                    CREDENTIALS.c.last_rejected_at.is_not(None),
+                )
+                .exists()
+            )
+            conditions.append(rejected if flt.credentials_rejected else ~rejected)
+        if flt.verified:
+            credential_verified = (
+                select(func.max(CREDENTIALS.c.last_verified_at))
+                .where(
+                    CREDENTIALS.c.identity_id == i.id,
+                    CREDENTIALS.c.space_id == self.space.id,
+                    CREDENTIALS.c.lifecycle != "revoked",
+                )
+                .scalar_subquery()
+            )
+            session_verified = (
+                select(func.max(SESSIONS.c.last_verified_at))
+                .where(
+                    SESSIONS.c.identity_id == i.id,
+                    SESSIONS.c.space_id == self.space.id,
+                    SESSIONS.c.status != SessionStatus.REVOKED,
+                )
+                .scalar_subquery()
+            )
+            latest = func.greatest(credential_verified, session_verified)
+            day, week = now - timedelta(days=1), now - timedelta(days=7)
+            buckets = {
+                "day": latest >= day,
+                "week": and_(latest < day, latest >= week),
+                "older": latest < week,
+                "never": latest.is_(None),
+            }
+            conditions.append(or_(*(buckets[value] for value in sorted(flt.verified))))
         if flt.session_unverified is not None:
             pending = (
                 select(literal(1))
@@ -4457,6 +4509,17 @@ class PgTx(StoreTx):
                     REGION_STATES.c.changed_at < flt.standing_changed_to
                 )
             conditions.append(standing_changed.exists())
+        if flt.auth_lost_from is not None or flt.auth_lost_to is not None:
+            auth_changed = select(literal(1)).where(
+                REGION_STATES.c.identity_id == i.id,
+                REGION_STATES.c.region == "auth",
+                REGION_STATES.c.key == "default",
+            )
+            if flt.auth_lost_from is not None:
+                auth_changed = auth_changed.where(REGION_STATES.c.changed_at >= flt.auth_lost_from)
+            if flt.auth_lost_to is not None:
+                auth_changed = auth_changed.where(REGION_STATES.c.changed_at < flt.auth_lost_to)
+            conditions.extend((i.auth_state != AuthState.AUTHENTICATED, auth_changed.exists()))
         # строки сравниваются по кодам символов (COLLATE "C"): порядок не зависит от локали базы
         # и совпадает с MemoryStore (R2-P16)
         direct_sort = {
