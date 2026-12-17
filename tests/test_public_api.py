@@ -290,6 +290,17 @@ def test_access_exports_are_allowlisted_and_documented() -> None:
     assert all(f"`{name}`" in guide for name in names)
 
 
+def test_field_aggregate_types_are_public_and_documented() -> None:
+    from identity_hub.api.fields import Fields
+
+    names = {"AggregateGroup", "FieldAggregate", "Measure", "MeasureResult"}
+    assert names <= set(identity_hub.__all__)
+    assert callable(Fields.aggregate)
+    guide = (ROOT / "docs" / "guide" / "api.md").read_text(encoding="utf-8")
+    assert all(f"`{name}`" in guide for name in names)
+    assert "`space.fields.aggregate(" in guide
+
+
 def test_account_facets_api_is_public_and_documented() -> None:
     from identity_hub.api.admin import Admin
     from identity_hub.read.search import AccountFacets
