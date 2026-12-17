@@ -40,6 +40,8 @@ CATALOG_PATHS = {
         ({"include": set()}, False),
         ({"exclude": {"catalog"}}, False),
         ({"exclude": set()}, True),
+        ({"exclude": {"imports"}}, True),
+        ({"include": {"imports"}}, False),
     ],
 )
 async def test_catalog_sections(api_client, options, enabled):
@@ -69,7 +71,22 @@ async def test_catalog_sections(api_client, options, enabled):
         if "include" not in options
         else set()
     )
-    expected = {"/v1/me"} | account_paths | (CATALOG_PATHS if enabled else set())
+    import_paths = (
+        {
+            "/v1/spaces/{space}/services/{service}/sources",
+            "/v1/spaces/{space}/services/{service}/sources/{index}/read",
+            "/v1/spaces/{space}/imports/check",
+            "/v1/spaces/{space}/imports/run",
+            "/v1/spaces/{space}/imports/stage",
+            "/v1/spaces/{space}/imports/runs",
+            "/v1/spaces/{space}/imports/runs/{id}",
+            "/v1/spaces/{space}/imports/runs/{id}/cancel",
+        }
+        if ("include" not in options or "imports" in options["include"])
+        and "imports" not in options.get("exclude", set())
+        else set()
+    )
+    expected = {"/v1/me"} | account_paths | import_paths | (CATALOG_PATHS if enabled else set())
     assert set(schema["paths"]) == expected
     if enabled:
         models = schema["components"]["schemas"]

@@ -387,6 +387,7 @@ class ImportingMixin(SpaceBase):
         records: Iterable[ImportRecord],
         source: str,
         on_existing: OnExisting | str = OnExisting.SKIP,
+        merge_sessions: Literal["keep", "replace"] = "keep",
         verify_sessions: bool = False,
         labels: Mapping[str, str | int | float | bool] | None = None,
         actor: str = "import",
@@ -398,6 +399,8 @@ class ImportingMixin(SpaceBase):
         actor, proxy_binding_reason = _proxy_binding_options(proxy_binding, actor, proxy_binding_reason)
         svc = await self.hub.resolve_service(service)
         mode = OnExisting(on_existing)
+        if merge_sessions not in {"keep", "replace"}:
+            raise ValidationFailed("merge_sessions: keep или replace")
         batch_labels = dict(labels or {})
         explicit_ids: set[UUID] = set()
         staged: list[ImportRecord] = []
@@ -438,6 +441,7 @@ class ImportingMixin(SpaceBase):
                         {
                             **_record_payload(record, mode),
                             "_proxy_binding": {"mode": proxy_binding, "reason": proxy_binding_reason},
+                            "_merge_sessions": merge_sessions,
                             **({"_update_existing": True} if record.id in existing_ids else {}),
                         }
                     ),
@@ -1442,15 +1446,18 @@ class ImportRunner:
     async def _process(self, handle: ImportingMixin, run: Any, claimed: list[Any]) -> list[ImportItemResult]:
         records: list[tuple[Any, ImportRecord]] = []
         results: list[ImportItemResult] = []
-        binding_options: set[tuple[str, str | None]] = set()
+        import_options: set[tuple[str, str | None, str]] = set()
         for item in claimed:
             try:
                 raw = item.payload
                 options = raw.get("_proxy_binding", {"mode": "policy", "reason": None})
                 mode, reason = options["mode"], options["reason"]
                 _proxy_binding_options(mode, run.actor, reason)
+                merge_sessions = raw.get("_merge_sessions", "keep")
+                if merge_sessions not in {"keep", "replace"}:
+                    raise ValidationFailed("merge_sessions: keep или replace")
                 records.append((item, _payload_record(raw)))
-                binding_options.add((mode, reason))
+                import_options.add((mode, reason, merge_sessions))
             except Exception as exc:
                 results.append(
                     ImportItemResult(
@@ -1488,14 +1495,15 @@ class ImportRunner:
                     pending.append((item, record))
         if not pending:
             return results
-        if len(binding_options) != 1:
-            raise ValidationFailed("staged import has inconsistent proxy binding options")
-        proxy_binding, proxy_binding_reason = next(iter(binding_options))
+        if len(import_options) != 1:
+            raise ValidationFailed("параметры записей фонового импорта различаются")
+        proxy_binding, proxy_binding_reason, merge_sessions = next(iter(import_options))
         report = await handle._import_many(
             service=run.service,
             records=[record for _, record in pending],
             batch_size=len(pending),
             on_existing=run.on_existing,
+            merge_sessions=merge_sessions,
             verify_sessions=run.verify_sessions,
             actor=run.actor,
             run_id=run.id,

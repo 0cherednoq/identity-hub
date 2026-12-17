@@ -136,7 +136,10 @@ def reveal(value: Any) -> Any:
     return value
 
 
-def json_value(value: Any) -> Any:
+def json_value(value: Any, *, input_model: type[BaseModel] | None = None) -> Any:
+    """Получить JSON, используя схему для двоичных полей во входном словаре."""
+    if input_model is not None and isinstance(value, Mapping):
+        value = _stored_base64(value, input_model, reading=False)
     return pydantic_core.to_jsonable_python(_secret_payload(value))
 
 

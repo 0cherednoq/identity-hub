@@ -209,7 +209,7 @@ class ImportRunRecord(IdentityHubBase):
             name="state_valid",
         ),
         CheckConstraint(
-            "on_existing IN ('skip', 'update_session', 'fail', 'update')", name="on_existing_valid"
+            "on_existing IN ('skip', 'update_session', 'merge', 'fail', 'update')", name="on_existing_valid"
         ),
         CheckConstraint(
             "total >= 0 AND processed >= 0 AND created >= 0 AND updated >= 0 "
