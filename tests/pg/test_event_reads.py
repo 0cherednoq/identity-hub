@@ -16,7 +16,7 @@ from identity_hub.read.events import EventFilters
 pytestmark = pytest.mark.pg
 
 
-async def test_event_journal_catalog_filters_keyset_redaction_and_scope(
+async def test_event_journal_catalog_filters_keyset_and_scope(
     hub: IdentityHub,
     space: SpaceHandle,
     sessionmaker: async_sessionmaker[AsyncSession],
@@ -42,7 +42,7 @@ async def test_event_journal_catalog_filters_keyset_redaction_and_scope(
                     service="fake_tg",
                     identity_id=identity_id,
                     actor="operator@example.test",
-                    data={"status": "ready", "password": "must-not-leak"},
+                    data={"status": "ready", "password": "stored-as-is"},
                     external=True,
                     occurred_at=occurred_at,
                 ),
@@ -102,9 +102,8 @@ async def test_event_journal_catalog_filters_keyset_redaction_and_scope(
         filters=EventFilters(type="identity.login.failed", severity="warning", service="fake_tg")
     )
     assert [item.event_id for item in warning.items] == [external_ids[1]]
-    redacted = await space.admin.event_detail(external_ids[0])
-    assert redacted.data["password"] == "[redacted]"
-    assert "must-not-leak" not in repr(redacted)
+    detail = await space.admin.event_detail(external_ids[0])
+    assert detail.data["password"] == "stored-as-is"  # вырезание только в исходящих сообщениях (D-369)
 
     other = hub.space("event-read-other", "Event read other", create=True)
     await other.ref()
