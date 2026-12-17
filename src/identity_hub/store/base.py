@@ -18,6 +18,7 @@ from uuid import UUID
 
 from identity_hub.clock import Clock
 from identity_hub.domain.credentials import is_login_candidate
+from identity_hub.domain.field_aggregate import AggregateSpec, FieldAggregate
 from identity_hub.domain.profile_query import ProfileCondition, ProfileEquality, ProfileSort
 from identity_hub.domain.regions import RegionState
 from identity_hub.enums import LeaseEndReason
@@ -2106,6 +2107,10 @@ class StoreTx(ABC):
         count_limit: int | Literal["exact"] | None,
     ) -> tuple[list[IdentityRow], int | None]:
         """Страница поиска. Счётчик точный при `exact`, при числовом пределе — до count_limit + 1."""
+
+    @abstractmethod
+    async def aggregate_fields(self, service: str, flt: SearchFilter, spec: AggregateSpec) -> FieldAggregate:
+        """Общий итог и группы по аккаунтам сервиса, подходящим под условия поиска."""
 
     # --------------------------------------------------------- логи аренды (P7.2)
 

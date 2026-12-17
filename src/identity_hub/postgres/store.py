@@ -48,7 +48,7 @@ from sqlalchemy import (
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import column as sa_column
 from sqlalchemy import values as sa_values
-from sqlalchemy.dialects.postgresql import ARRAY, insert
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, insert
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.dialects.postgresql import array as pg_array
 from sqlalchemy.engine import Result, RowMapping
@@ -56,8 +56,19 @@ from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement, Executable, Select
 from sqlalchemy.sql.base import ColumnCollection
+from sqlalchemy.sql.selectable import FromClause
 
 from identity_hub._ids import new_id
+from identity_hub.domain.field_aggregate import (
+    GROUP_LIMIT,
+    SYSTEM_GROUP_COLUMNS,
+    AggregateGroup,
+    AggregateSpec,
+    FieldAggregate,
+    enum_group_choices,
+    measure_result,
+)
+from identity_hub.domain.fields import FieldInfo, FieldKind
 from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEGACY_FINGERPRINT_VERSION
 from identity_hub.domain.profile_query import (
     DATE_PATTERN,
@@ -309,27 +320,35 @@ def _profile_sort_expression(profile: Any, service: Any, sort: ProfileSort) -> C
     expressions = []
     for path, names in services_by_path.items():
         raw = profile[path]
-        value = raw.astext
-        json_type = func.jsonb_typeof(raw)
-        if sort.kind in NUMERIC_KINDS:
-            if sort.kind == "decimal":
-                number = _profile_decimal(value, json_type)
-            else:
-                number = case((json_type == "number", sa_cast(value, Numeric)))
-                if sort.kind == "integer":
-                    number = case((number == func.trunc(number), number))
-            expression = number
-        elif sort.kind == "date":
-            expression = case(
-                (and_(json_type == "string", value.op("~")(DATE_PATTERN)), sa_cast(value, Date))
-            )
-        elif sort.kind == "datetime":
-            expression = _profile_datetime(value, json_type)
-        else:
-            expression = value.collate("C")
+        expression = (
+            _typed_json_scalar(raw, sort.kind) if sort.cursor_kind != "string" else raw.astext.collate("C")
+        )
         expressions.append((service.in_(names), expression))
     result = case(*expressions)
     return result if sort.cursor_kind != "string" else result.collate("C")
+
+
+def _typed_json_scalar(raw: Any, kind: FieldKind) -> ColumnElement[Any]:
+    value, json_type = raw.astext, func.jsonb_typeof(raw)
+    if kind == "decimal":
+        return _profile_decimal(value, json_type)
+    if kind in NUMERIC_KINDS:
+        number = case((json_type == "number", sa_cast(value, Numeric)))
+        return case((number == func.trunc(number), number)) if kind == "integer" else number
+    if kind == "date":
+        return case((and_(json_type == "string", value.op("~")(DATE_PATTERN)), sa_cast(value, Date)))
+    return _profile_datetime(value, json_type)
+
+
+def _aggregate_group_expression(raw: Any, field: FieldInfo) -> ColumnElement[Any]:
+    if field.kind == "enum":
+        choices = [(raw == literal(choice, JSONB), index) for index, choice in enum_group_choices(field)]
+        return case(*choices) if choices else literal(None, Integer)
+    if field.kind == "text":
+        return case((func.jsonb_typeof(raw) == "string", raw.astext)).collate("C")
+    if field.kind == "bool":
+        return case((func.jsonb_typeof(raw) == "boolean", raw.astext == "true"))
+    return _typed_json_scalar(raw, field.kind)
 
 
 def _profile_decimal(value: Any, json_type: Any) -> ColumnElement[Any]:
@@ -356,7 +375,10 @@ def _profile_datetime(value: Any, json_type: Any) -> ColumnElement[Any]:
     local = func.regexp_replace(value, rf"(?:Z$|{OFFSET_PATTERN})", "")
     utc = func.timezone("UTC", sa_cast(local, DateTime) - offset, type_=DateTime(timezone=True))
     parsed = case((and_(json_type == "string", value.op("~")(DATETIME_PATTERN)), utc))
-    return case((parsed.between(datetime.min.replace(tzinfo=UTC), datetime.max.replace(tzinfo=UTC)), parsed))
+    # Драйвер кодирует datetime.min и datetime.max как бесконечности.
+    first = sa_cast(literal("0001-01-01T00:00:00+00:00"), DateTime(timezone=True))
+    last = sa_cast(literal("9999-12-31T23:59:59.999999+00:00"), DateTime(timezone=True))
+    return case((parsed.between(first, last), parsed))
 
 
 def _profile_condition(profile: Any, condition: ProfileCondition) -> ColumnElement[bool]:
@@ -4579,6 +4601,114 @@ class PgTx(StoreTx):
                     .label(f"{name}_{value}")
                 )
         return select().add_columns(*counts).select_from(rows)
+
+    async def aggregate_fields(self, service: str, flt: SearchFilter, spec: AggregateSpec) -> FieldAggregate:
+        i = IDENTITIES.c
+        source: FromClause = IDENTITIES
+        documents = {}
+        for index, namespace in enumerate(spec.namespaces):
+            data = DATA.alias(f"aggregate_data_{index}")
+            source = source.outerjoin(
+                data,
+                and_(
+                    data.c.identity_id == i.id, data.c.space_id == i.space_id, data.c.namespace == namespace
+                ),
+            )
+            documents[namespace] = data.c.data
+
+        def raw_field(field: FieldInfo) -> Any:
+            document = documents[field.namespace] if field.namespace is not None else i[field.source]
+            return document[field.path]
+
+        group_by = spec.group_by
+        if isinstance(group_by, FieldInfo):
+            key = _aggregate_group_expression(raw_field(group_by), group_by)
+        elif group_by is not None:
+            key = i[SYSTEM_GROUP_COLUMNS[group_by]].collate("C")
+        else:
+            key = literal(None, Integer)
+
+        columns = [key.label("group_key")]
+        for index, (field, action) in enumerate(spec.measures):
+            raw = raw_field(field)
+            columns.append(
+                (raw.astext if action == "count" else _typed_json_scalar(raw, field.kind)).label(
+                    f"value_{index}"
+                )
+            )
+            if action != "count":
+                columns.append(raw.astext.is_not(None).label(f"present_{index}"))
+        accounts = (
+            select(*columns)
+            .select_from(source)
+            .where(
+                i.space_id == self.space.id, i.service == service, *self._search_conditions(flt, func.now())
+            )
+            .subquery()
+        )
+        rows = accounts
+        if group_by is not None:
+            sizes = select(
+                *accounts.c, func.count().over(partition_by=accounts.c.group_key).label("group_size")
+            ).subquery()
+            # Пустая группа получает место в пределах лимита, если она присутствует.
+            ranked = select(
+                *sizes.c,
+                func.dense_rank()
+                .over(order_by=(sizes.c.group_key.is_not(None), sizes.c.group_size.desc(), sizes.c.group_key))
+                .label("group_rank"),
+            ).subquery()
+            other = ranked.c.group_rank > GROUP_LIMIT
+            rows = select(
+                *(col for col in ranked.c if col.key != "group_key"),
+                case((~other, ranked.c.group_key)).label("group_key"),
+                other.label("other"),
+            ).subquery()
+
+        counts = func.count().label("accounts")
+        summary = [counts]
+        for index, (_, action) in enumerate(spec.measures):
+            value = rows.c[f"value_{index}"]
+            present = func.count(value)
+            result = (
+                present if action == "count" else getattr(func, "sum" if action == "avg" else action)(value)
+            )
+            summary.extend(
+                (
+                    result.label(f"value_{index}"),
+                    present.label(f"with_value_{index}"),
+                    (
+                        func.count().filter(rows.c[f"present_{index}"], value.is_(None))
+                        if action != "count"
+                        else literal(0)
+                    ).label(f"invalid_{index}"),
+                )
+            )
+
+        stmt = select(*summary).select_from(rows)
+        if group_by is not None:
+            keys = (rows.c.group_key, rows.c.other)
+            is_total = func.grouping(*keys).label("is_total")
+            stmt = (
+                stmt.add_columns(*keys, is_total)
+                .group_by(func.grouping_sets(tuple_(*keys), tuple_()))
+                .order_by(is_total.desc(), rows.c.other, counts.desc(), rows.c.group_key.nulls_last())
+            )
+        groups = [
+            AggregateGroup(
+                key=spec.group_key(row.get("group_key")),
+                accounts=row["accounts"],
+                measures=tuple(
+                    measure_result(
+                        action, row[f"value_{index}"], row[f"with_value_{index}"], row[f"invalid_{index}"]
+                    )
+                    for index, (_, action) in enumerate(spec.measures)
+                ),
+                other=bool(row.get("other")),
+            )
+            for row in (await self.execute(stmt)).mappings()
+        ]
+        return FieldAggregate(groups[0], tuple(groups[1:]))
 
     async def search_identities(
         self,

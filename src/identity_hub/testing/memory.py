@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal, localcontext
 from itertools import chain
 from typing import Any, Literal
 from uuid import UUID, uuid4
@@ -22,8 +23,26 @@ from uuid import UUID, uuid4
 from identity_hub._ids import new_id
 from identity_hub.clock import Clock, SystemClock
 from identity_hub.domain.credentials import access_state, is_login_candidate
+from identity_hub.domain.field_aggregate import (
+    GROUP_LIMIT,
+    SYSTEM_GROUP_COLUMNS,
+    AggregateGroup,
+    AggregateSpec,
+    FieldAggregate,
+    GroupKey,
+    MeasureValue,
+    enum_group_choices,
+    measure_result,
+)
+from identity_hub.domain.fields import FieldInfo
 from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEGACY_FINGERPRINT_VERSION
-from identity_hub.domain.profile_query import ProfileEquality
+from identity_hub.domain.profile_query import (
+    NUMERIC_FRACTION_DIGITS,
+    NUMERIC_INTEGER_DIGITS,
+    ProfileEquality,
+    document_value,
+    typed_scalar,
+)
 from identity_hub.domain.provider_operations import CLAIMABLE as CLAIMABLE_OPERATIONS
 from identity_hub.domain.provider_operations import TERMINAL as TERMINAL_OPERATIONS
 from identity_hub.domain.provider_operations import resolve_outcome, resolve_recovery
@@ -2833,6 +2852,87 @@ class MemoryTx(StoreTx):
                 for tag in row.tags:
                     counts[tag] = counts.get(tag, 0) + 1
         return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:limit]
+
+    async def aggregate_fields(self, service: str, flt: SearchFilter, spec: AggregateSpec) -> FieldAggregate:
+        accounts = [
+            row
+            for row in self.state.identities.values()
+            if row.space_id == self.space.id and row.service == service and self._matches_search(row, flt)
+        ]
+
+        def raw_value(row: IdentityRow, field: FieldInfo) -> Any:
+            if field.namespace is None:
+                document = getattr(row, field.source)
+            else:
+                data = self.state.data.get((row.id, field.namespace))
+                document = data.data if data else {}
+            return document_value(document, field.path)
+
+        def summarize(
+            rows: list[IdentityRow], key: GroupKey = None, *, other: bool = False
+        ) -> AggregateGroup:
+            measures = []
+            for info, action in spec.measures:
+                raw = [value for row in rows if (value := raw_value(row, info)) is not None]
+                if action == "count":
+                    measures.append(measure_result(action, len(raw), len(raw), 0))
+                    continue
+                values = [value for item in raw if (value := typed_scalar(item, info.kind)) is not None]
+                result: MeasureValue | None = None
+                if values:
+                    if action in ("sum", "avg"):
+                        # Сохраняем точность numeric при сложении независимо от контекста приложения.
+                        with localcontext(
+                            prec=NUMERIC_INTEGER_DIGITS + NUMERIC_FRACTION_DIGITS + len(str(len(values)))
+                        ):
+                            result = sum(
+                                (value for value in values if isinstance(value, Decimal)), Decimal(0)
+                            )
+                    else:
+                        result = min(values) if action == "min" else max(values)
+                measures.append(measure_result(action, result, len(values), len(raw) - len(values)))
+            return AggregateGroup(key, len(rows), tuple(measures), other)
+
+        total = summarize(accounts)
+        group_by = spec.group_by
+        if group_by is None:
+            return FieldAggregate(total, ())
+        buckets: dict[GroupKey | Decimal, list[IdentityRow]] = defaultdict(list)
+        if isinstance(group_by, str):
+            for row in accounts:
+                buckets[getattr(row, SYSTEM_GROUP_COLUMNS[group_by])].append(row)
+        else:
+            choices = tuple(enum_group_choices(group_by))
+            for row in accounts:
+                value = raw_value(row, group_by)
+                key: GroupKey | Decimal
+                if group_by.kind == "enum":
+                    key = next(
+                        (
+                            index
+                            for index, choice in choices
+                            if value == choice and isinstance(value, bool) == isinstance(choice, bool)
+                        ),
+                        None,
+                    )
+                elif group_by.kind == "text":
+                    key = value if isinstance(value, str) else None
+                elif group_by.kind == "bool":
+                    key = value if isinstance(value, bool) else None
+                else:
+                    key = typed_scalar(value, group_by.kind)
+                buckets[key].append(row)
+
+        ranked = sorted(buckets, key=lambda key: (-len(buckets[key]), key is None, key))
+        kept, overflow = ranked[:GROUP_LIMIT], ranked[GROUP_LIMIT:]
+        if None in overflow:
+            overflow.remove(None)
+            overflow.append(kept.pop())
+            kept.append(None)
+        groups = [summarize(buckets[key], spec.group_key(key)) for key in kept]
+        if overflow:
+            groups.append(summarize([row for key in overflow for row in buckets[key]], other=True))
+        return FieldAggregate(total, tuple(groups))
 
     async def search_identities(
         self,

@@ -542,7 +542,7 @@ class SearchMixin(SpaceBase):
         return AccountPage(tuple(items), next_cursor, total)
 
     async def _search_filter(
-        self, q: SearchQuery, options: AccountSearchOptions | None = None
+        self, q: SearchQuery, options: AccountSearchOptions | None = None, *, scope: Service | None = None
     ) -> SearchFilter:
         options = options or AccountSearchOptions()
         for name, values, allowed in (
@@ -552,11 +552,13 @@ class SearchMixin(SpaceBase):
             if unknown := values - allowed:
                 raise ValidationFailed(f"неизвестные значения {name}: {', '.join(sorted(unknown))}")
         profile_key = options.sort_by[8:] if options.sort_by.startswith(("profile:", "profile.")) else None
-        available = (
-            await self.hub._active_services()
-            if q.filters or q.profile or profile_key is not None
-            else self.hub.services
-        )
+        available: tuple[Service, ...]
+        if scope is not None:
+            available = (scope,)
+        elif q.filters or q.profile or profile_key is not None:
+            available = await self.hub._active_services()
+        else:
+            available = self.hub.services
         services = [service for service in available if not q.services or service.name in q.services]
         filterable = set().union(*(service.filterable_profile for service in services))
         contains: list[tuple[str, tuple[dict[str, Any], ...]]] = []

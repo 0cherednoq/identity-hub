@@ -20,6 +20,13 @@
 `FieldInfo`, а `to_json()` возвращает список записей, пригодный для передачи как JSON.
 Для полей `bytes` и `Base64Bytes` каталог возвращает `kind="binary"`, `filterable=False` и `sortable=False`.
 
+`space.fields.aggregate(service, measures=..., group_by=None, query="", options=None)`
+считает итоги по всем аккаунтам одного сервиса, подходящим под условия `space.admin.account_page`.
+`Measure` задаёт ключ каталога `field` и операцию `action`. Результат `FieldAggregate` содержит
+`total` и `groups`. Каждый `AggregateGroup` содержит `key`, `accounts`, `other` и кортеж
+`MeasureResult` в порядке запрошенных мер. У меры есть `value`, `with_value` и `invalid`.
+[Операции, ключи групп и пример](02-services.md#итоги-по-полям).
+
 ## Точка входа
 
 ```mermaid

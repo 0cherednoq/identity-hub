@@ -85,8 +85,8 @@ def profile_filter_value(model: type[BaseModel], field: FieldInfo, value: Any) -
         raise ValidationFailed(f"{field.key}: значение не соответствует типу поля") from None
 
 
-def _profile_path_value(profile: Mapping[str, Any], path: tuple[str, ...]) -> Any:
-    value: Any = profile
+def document_value(document: Mapping[str, Any], path: tuple[str, ...]) -> Any:
+    value: Any = document
     for part in path:
         if not isinstance(value, Mapping):
             return None
@@ -112,7 +112,7 @@ class ProfileEquality:
     expected: Decimal | datetime
 
     def matches(self, profile: Mapping[str, Any]) -> bool:
-        value = _profile_path_value(profile, self.path)
+        value = document_value(profile, self.path)
         if isinstance(self.expected, Decimal):
             return numeric_value(value, "decimal") == self.expected
         return _datetime_value(value) == self.expected
@@ -148,20 +148,25 @@ class ProfileSort:
         path = self.paths.get(service)
         if path is None:
             return None
-        value = _profile_path_value(profile, path)
-        if self.kind in NUMERIC_KINDS:
-            return numeric_value(value, self.kind)
-        if self.kind == "date":
-            return (
-                date.fromisoformat(value)
-                if isinstance(value, str) and re.fullmatch(DATE_PATTERN, value)
-                else None
-            )
-        if self.kind == "datetime":
-            return _datetime_value(value)
+        value = document_value(profile, path)
+        if self.kind in NUMERIC_KINDS or self.kind in ("date", "datetime"):
+            return typed_scalar(value, self.kind)
         if value is None or isinstance(value, str):
             return value
         return json.dumps(value, ensure_ascii=False)
+
+
+def typed_scalar(value: Any, kind: FieldKind) -> Decimal | date | None:
+    """Прочитать числовое или календарное значение из хранимого JSON."""
+    if kind == "date":
+        return (
+            date.fromisoformat(value)
+            if isinstance(value, str) and re.fullmatch(DATE_PATTERN, value)
+            else None
+        )
+    if kind == "datetime":
+        return _datetime_value(value)
+    return numeric_value(value, kind)
 
 
 def numeric_value(value: Any, kind: FieldKind) -> Decimal | None:
