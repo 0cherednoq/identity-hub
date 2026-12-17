@@ -1375,7 +1375,15 @@
           },
           "max_identities": {
             "default": 3,
-            "type": "integer"
+            "oneOf": [
+              {
+                "default": 3,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "merge_sessions": {
             "default": "keep",
