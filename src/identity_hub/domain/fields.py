@@ -9,10 +9,9 @@ from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
 from types import MappingProxyType, UnionType
-from typing import Any, Literal, Union, get_args, get_origin
+from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel, SecretBytes, SecretStr
-from pydantic.fields import FieldInfo as ModelField
 from pydantic_core import to_jsonable_python
 
 from identity_hub.enums import AuthState, Availability, Lifecycle, Standing
@@ -133,7 +132,7 @@ def _system_fields() -> Iterator[FieldInfo]:
         ("created_at", "Создан", datetime),
         ("updated_at", "Обновлён", datetime),
         ("last_leased_at", "Последняя аренда", datetime),
-        ("error_score", "Оценка ошибок", int),
+        ("error_score", "Оценка ошибок", float),
     ):
         kind, choices = _kind(annotation)
         yield FieldInfo(
@@ -159,22 +158,17 @@ def _model_fields(
     if model in ancestors:
         return
     for name, field in model.model_fields.items():
-        annotation = field.annotation
-        if get_origin(annotation) in (Union, UnionType):
-            members = tuple(member for member in get_args(annotation) if member is not type(None))
-            if any(_is_secret(member) for member in members):
-                continue
-            if len(members) == 1:
-                annotation = members[0]
+        annotation, annotation_metadata = field_annotation(field.annotation)
         if _is_secret(annotation):
             continue
         item_path = (*path, name)
         prefix = (source,) if namespace is None else (source, namespace)
         key = ".".join((*prefix, *item_path))
         kind, choices = _kind(annotation)
-        metadata = next((item for item in field.metadata if isinstance(item, DataField)), None)
+        all_metadata = (*field.metadata, *annotation_metadata)
+        metadata = next((item for item in all_metadata if isinstance(item, DataField)), None)
         if metadata is not None:
-            _validate_metadata(key, kind, field, metadata)
+            _validate_metadata(key, kind, all_metadata, metadata)
         scalar = kind not in ("list", "object")
         yield FieldInfo(
             key,
@@ -197,7 +191,24 @@ def _model_fields(
             yield from _model_fields(annotation, source, namespace, item_path, (*ancestors, model))
 
 
+def field_annotation(annotation: Any) -> tuple[Any, tuple[Any, ...]]:
+    """Раскрыть Optional и извлечь вложенные метаданные Annotated."""
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        inner, *metadata = get_args(annotation)
+        unwrapped, nested = field_annotation(inner)
+        return unwrapped, (*nested, *metadata)
+    if origin in (Union, UnionType):
+        members = tuple(member for member in get_args(annotation) if member is not type(None))
+        if len(members) == 1:
+            return field_annotation(members[0])
+    return annotation, ()
+
+
 def _is_secret(annotation: Any) -> bool:
+    origin = get_origin(annotation)
+    if origin in (Union, UnionType, Annotated):
+        return any(_is_secret(arg) for arg in get_args(annotation))
     return isinstance(annotation, type) and issubclass(annotation, (SecretStr, SecretBytes))
 
 
@@ -227,7 +238,9 @@ _SCALAR_KINDS: tuple[tuple[type, FieldKind], ...] = (
 )
 
 
-def _validate_metadata(key: str, kind: FieldKind, field: ModelField, metadata: DataField) -> None:
+def _validate_metadata(
+    key: str, kind: FieldKind, field_metadata: tuple[Any, ...], metadata: DataField
+) -> None:
     if kind in ("integer", "number", "decimal"):
         allowed = _NUMERIC_AGGREGATES
     elif kind in ("date", "datetime"):
@@ -242,7 +255,7 @@ def _validate_metadata(key: str, kind: FieldKind, field: ModelField, metadata: D
         raise ValidationFailed(f"{key}: история доступна только для скалярных полей")
     if metadata.history and kind == "text":
         limits = [
-            limit for item in field.metadata if (limit := getattr(item, "max_length", None)) is not None
+            limit for item in field_metadata if (limit := getattr(item, "max_length", None)) is not None
         ]
         if not limits or min(limits) > 256:
             raise ValidationFailed(f"{key}: для истории текста нужен max_length до 256")

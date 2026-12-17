@@ -23,7 +23,7 @@ class Wallet(BaseModel):
     name: Annotated[str, DataField("Имя", history=True), Field(max_length=256, title="Запасная")]
     mode: Mode
     kind: Literal["personal", "shared"]
-    active: bool
+    active: Annotated[bool, DataField("Включён")] | None
     day: date
     changed: datetime
     values: list[int]
@@ -68,6 +68,7 @@ def test_catalog_walks_models_and_serializes_fields() -> None:
         "шт.",
     )
     assert catalog[prefix + "name"].title == "Имя"
+    assert catalog[prefix + "active"].title == "Включён"
     assert catalog[prefix + "ratio"].title == "ratio"
     assert catalog[prefix + "mode"].choices == ("active",)
     assert catalog["lifecycle"].choices
@@ -95,3 +96,8 @@ def test_invalid_field_metadata(annotation, metadata) -> None:
 def test_invalid_namespace() -> None:
     with pytest.raises(ValidationFailed, match="Farm"):
         Service(name="farm", title="Ферма", data={"Farm": Wallet})
+
+
+def test_dotted_namespace_cannot_mask_a_nested_key() -> None:
+    with pytest.raises(ValidationFailed, match=r"data\.farm\.wallet\.coins"):
+        Service(name="farm", title="Ферма", data={"farm": Node, "farm.wallet": Wallet})

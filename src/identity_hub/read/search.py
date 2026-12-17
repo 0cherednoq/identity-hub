@@ -11,12 +11,20 @@ import base64
 import contextlib
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
 from identity_hub._space import SpaceBase
-from identity_hub.domain.query import SearchQuery, parse_query, profile_sort_text
+from identity_hub.domain.fields import FieldInfo
+from identity_hub.domain.profile_query import (
+    ProfileSort,
+    expand_profile_filter,
+    numeric_value,
+    profile_filter_value,
+)
+from identity_hub.domain.query import SearchQuery, parse_query
 from identity_hub.errors import ValidationFailed
 from identity_hub.service import Service
 from identity_hub.store.base import IdentityRow, SearchFilter
@@ -206,7 +214,7 @@ def decode_cursor(cursor: str) -> tuple[datetime, UUID]:
         raise ValidationFailed("некорректный курсор пагинации") from None
 
 
-# тип значения сортировки в курсоре; прочие поля, включая `profile:<key>`, — строки
+# Тип значения сортировки системных полей в курсоре.
 _CURSOR_KINDS = {
     "created_at": "datetime",
     "last_leased_at": "datetime",
@@ -223,8 +231,10 @@ def _encode_account_cursor(sort_by: str, sort_desc: bool, value: Any, identity_i
     encoded: Any
     if isinstance(value, datetime):
         kind, encoded = "datetime", value.isoformat()
-    elif isinstance(value, bool):
-        kind, encoded = "bool", value
+    elif isinstance(value, date):
+        kind, encoded = "date", value.isoformat()
+    elif isinstance(value, Decimal):
+        kind, encoded = "decimal", str(value)
     elif isinstance(value, (int, float)):
         kind, encoded = "number", value
     elif value is None:
@@ -239,7 +249,9 @@ def _encode_account_cursor(sort_by: str, sort_desc: bool, value: Any, identity_i
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-def _decode_account_cursor(cursor: str, expected_sort: str, expected_desc: bool) -> tuple[Any, UUID]:
+def _decode_account_cursor(
+    cursor: str, expected_sort: str, expected_desc: bool, expected_kind: str
+) -> tuple[Any, UUID]:
     try:
         padded = cursor + "=" * (-len(cursor) % 4)
         version, sort_by, sort_desc, kind, encoded, raw_id = json.loads(
@@ -249,12 +261,16 @@ def _decode_account_cursor(cursor: str, expected_sort: str, expected_desc: bool)
             raise ValueError
         # значение должно быть того типа, что и колонка сортировки: иначе сравнение в хранилище
         # падает ошибкой типов вместо отказа на курсоре (R2-D05)
-        if kind not in (_CURSOR_KINDS.get(expected_sort, "string"), "null"):
+        if kind not in (expected_kind, "null"):
             raise ValueError
         if kind == "datetime":
             value: Any = datetime.fromisoformat(encoded)
             if value.tzinfo is None:
                 raise ValueError
+        elif kind == "date" and isinstance(encoded, str):
+            value = date.fromisoformat(encoded)
+        elif kind == "decimal" and (number := numeric_value(encoded, "decimal")) is not None:
+            value = number
         elif kind == "number" and isinstance(encoded, (int, float)) and not isinstance(encoded, bool):
             value = encoded
         elif kind == "null" and encoded is None:
@@ -295,7 +311,7 @@ class SearchMixin(SpaceBase):
         if not 1 <= limit <= 5000:
             raise ValidationFailed("selection limit: от 1 до 5000")
         q = parse_query(query) if isinstance(query, str) else query
-        flt = self._search_filter(q, options or AccountSearchOptions())
+        flt = await self._search_filter(q, options or AccountSearchOptions())
         async with self._tx(own=True) as tx:
             rows, _ = await tx.search_identities(
                 flt,
@@ -329,7 +345,7 @@ class SearchMixin(SpaceBase):
         if not 1 <= limit <= MAX_PAGE:
             raise ValidationFailed(f"limit: от 1 до {MAX_PAGE}")
         q = parse_query(query) if isinstance(query, str) else query
-        flt = self._search_filter(q)
+        flt = await self._search_filter(q)
         cursor = decode_cursor(after) if after else None
         async with self._tx(own=True) as tx:
             rows, total = await tx.search_identities(
@@ -353,8 +369,11 @@ class SearchMixin(SpaceBase):
             raise ValidationFailed(f"limit: от 1 до {MAX_PAGE}")
         q = parse_query(query) if isinstance(query, str) else query
         options = options or AccountSearchOptions()
-        flt = self._search_filter(q, options)
-        cursor = _decode_account_cursor(after, flt.sort_by, flt.sort_desc) if after else None
+        flt = await self._search_filter(q, options)
+        cursor_kind = (
+            flt.profile_sort.cursor_kind if flt.profile_sort else _CURSOR_KINDS.get(flt.sort_by, "string")
+        )
+        cursor = _decode_account_cursor(after, flt.sort_by, flt.sort_desc, cursor_kind) if after else None
         async with self._tx(own=True) as tx:
             rows, total = await tx.search_identities(
                 flt,
@@ -471,7 +490,9 @@ class SearchMixin(SpaceBase):
             _encode_account_cursor(
                 flt.sort_by,
                 flt.sort_desc,
-                _account_sort_value(items[-1], flt.sort_by),
+                page_rows[-1].profile_sort_value
+                if flt.profile_sort
+                else _account_sort_value(items[-1], flt.sort_by),
                 items[-1].id,
             )
             if len(rows) > limit
@@ -479,17 +500,27 @@ class SearchMixin(SpaceBase):
         )
         return AccountPage(tuple(items), next_cursor, total)
 
-    def _search_filter(self, q: SearchQuery, options: AccountSearchOptions | None = None) -> SearchFilter:
+    async def _search_filter(
+        self, q: SearchQuery, options: AccountSearchOptions | None = None
+    ) -> SearchFilter:
         options = options or AccountSearchOptions()
-        services = [s for s in self.hub.services if not q.services or s.name in q.services]
-        filterable = set().union(*(s.filterable_profile for s in services)) if services else set()
+        profile_key = options.sort_by.partition(":")[2] if options.sort_by.startswith("profile:") else None
+        available = (
+            await self.hub._active_services()
+            if q.filters or q.profile or profile_key is not None
+            else self.hub.services
+        )
+        services = [service for service in available if not q.services or service.name in q.services]
+        filterable = set().union(*(service.filterable_profile for service in services))
         contains: list[tuple[str, tuple[dict[str, Any], ...]]] = []
+        profile_values: dict[str, tuple[Any, ...]] = {key: (value,) for key, value in q.profile.items()}
         for key, values in sorted(q.filters.items()):
             if key in filterable:
-                contains.append(("profile", tuple({key: v} for v in sorted(values))))
+                profile_values[key] = tuple(sorted(values))
             else:
                 variants = tuple(v for value in sorted(values) for v in _label_variants(key, value))
                 contains.append(("labels", variants))
+        profile_contains = _profile_conditions(services, profile_values) if profile_values else None
         tier_factors: dict[str, frozenset[str]] = {}
         if options.tier is not None:
             tier_factors = {
@@ -499,11 +530,20 @@ class SearchMixin(SpaceBase):
             }
             if not tier_factors:
                 raise ValidationFailed(f"неизвестный уровень верификации: {options.tier}")
-        if options.sort_by.startswith("profile:"):
-            profile_key = options.sort_by.partition(":")[2]
-            if profile_key not in filterable:
+        profile_sort = None
+        if profile_key is not None:
+            fields = {
+                service.name: field
+                for service in services
+                if (field := _profile_field(service, profile_key)) is not None and field.sortable
+            }
+            if not fields:
                 raise ValidationFailed(f"поле профиля нельзя сортировать: {profile_key}")
-            sort_by = f"profile:{profile_key}"
+            kinds = {field.kind for field in fields.values()}
+            if len(kinds) > 1:
+                raise ValidationFailed(f"поле профиля имеет разные типы у выбранных сервисов: {profile_key}")
+            profile_sort = ProfileSort({name: field.path for name, field in fields.items()}, kinds.pop())
+            sort_by = options.sort_by
         else:
             sort_by = ACCOUNT_SORT_FIELDS.get(options.sort_by, "")
             if not sort_by:
@@ -548,7 +588,38 @@ class SearchMixin(SpaceBase):
             standing_changed_to=options.standing_changed_to,
             sort_by=sort_by,
             sort_desc=options.sort_desc,
+            profile_sort=profile_sort,
+            profile_contains=profile_contains,
         )
+
+
+def _profile_field(service: Service, key: str) -> FieldInfo | None:
+    return service.fields.get(f"profile.{key}") if key in service.filterable_profile else None
+
+
+def _profile_conditions(
+    services: list[Service], conditions: dict[str, tuple[Any, ...]]
+) -> dict[str, tuple[tuple[dict[str, Any], ...], ...]]:
+    groups: dict[str, tuple[tuple[dict[str, Any], ...], ...]] = {service.name: () for service in services}
+    for key, values in conditions.items():
+        matches: dict[str, tuple[dict[str, Any], ...]] = {}
+        for service in services:
+            field = _profile_field(service, key)
+            if field is None or not field.filterable:
+                continue
+            variants = []
+            for value in values:
+                try:
+                    parsed = profile_filter_value(service.profile, field, value)
+                except ValidationFailed:
+                    continue
+                variants.append(expand_profile_filter(((field.path, parsed),)))
+            if variants:
+                matches[service.name] = tuple(variants)
+        if not matches:
+            raise ValidationFailed(f"profile.{key}: значение фильтра не подходит ни одному сервису")
+        groups = {name: (*previous, matches[name]) for name, previous in groups.items() if name in matches}
+    return groups
 
 
 def _account_blockers(row: IdentityRow, now: datetime) -> tuple[str, ...]:
@@ -575,8 +646,6 @@ def _highest_tier(service: Service, factors: frozenset[str]) -> str | None:
 
 
 def _account_sort_value(item: AccountListItem, sort_by: str) -> Any:
-    if sort_by.startswith("profile:"):
-        return profile_sort_text(item.profile.get(sort_by.partition(":")[2]))
     values: dict[str, Any] = {
         "auth_state": item.auth,
         "availability": item.availability,

@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import shlex
 from dataclasses import dataclass, field
@@ -29,7 +28,6 @@ __all__ = [
     "REGION_KEYS",
     "SearchQuery",
     "parse_query",
-    "profile_sort_text",
 ]
 
 MIN_TERM_LENGTH = 3
@@ -65,6 +63,8 @@ class SearchQuery:
     not_target_of: tuple[str, str | None] | None = None
     is_target_of: tuple[str, str | None] | None = None
 
+    profile: dict[str, Any] = field(default_factory=dict)
+
     @property
     def is_empty(self) -> bool:
         return not (
@@ -73,6 +73,7 @@ class SearchQuery:
             or self.any_region
             or self.tags
             or self.filters
+            or self.profile
             or self.terms
             or self.exact_id
             or self.short_id
@@ -87,15 +88,6 @@ def _tokens(text: str) -> list[str]:
         return shlex.split(text, posix=True)
     except ValueError:  # незакрытая кавычка — разбираем по пробелам
         return text.replace('"', " ").replace("'", " ").split()
-
-
-def profile_sort_text(value: Any) -> str | None:
-    """Значение поля профиля для сортировки: текст в том же виде, что `profile ->> 'key'` в PostgreSQL."""
-    if value is None or isinstance(value, str):
-        return value
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    return json.dumps(value, ensure_ascii=False)
 
 
 def parse_query(text: str) -> SearchQuery:
