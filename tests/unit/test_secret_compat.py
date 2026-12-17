@@ -7,7 +7,9 @@ import pytest
 from identity_hub import (
     EnvSecretsProvider,
     FileSecretsProvider,
+    IdentityCreate,
     IdentityHub,
+    SecretsProvider,
     SecretValue,
     Service,
     StaticSecretsProvider,
@@ -43,6 +45,27 @@ async def test_hub_accepts_legacy_options() -> None:
     await hub.aclose()
     with pytest.raises(ValidationFailed, match="secret_storage"):
         IdentityHub(store=MemoryStore(), secret_storage="encrypted")
+
+
+async def test_custom_secrets_provider_is_accepted_without_using_keys() -> None:
+    class AppSecrets(SecretsProvider):
+        def keys(self) -> dict[str, bytes]:
+            pytest.fail("хаб запросил ключи")
+
+        def active_key_id(self) -> str:
+            pytest.fail("хаб запросил идентификатор ключа")
+
+    with pytest.warns(DeprecationWarning, match="secrets"):
+        hub = IdentityHub(store=MemoryStore(), services=[FAKE_TG], secrets=AppSecrets())
+    async with hub:
+        space = await hub.spaces.ensure("legacy")
+        identity = await space.identities.create(
+            IdentityCreate(
+                service=FAKE_TG.name, external_ref="legacy", credentials={"phone": "+10000000000"}
+            ),
+            actor="test",
+        )
+        assert identity.service == FAKE_TG.name
 
 
 def test_secret_value_is_a_string() -> None:

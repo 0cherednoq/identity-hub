@@ -5,6 +5,11 @@
 
 Термин: **identity**, или аккаунт, — учётная запись во внешнем сервисе (Telegram, почта, биржа).
 
+## Переходный API ключей
+
+`SecretsProvider` доступен в `identity_hub` и `identity_hub.protocols` для наследования в линии 2.0.
+`IdentityHub(secrets=...)` выдаёт `DeprecationWarning` и игнорирует провайдер.
+
 ## Каталог полей
 
 `await space.fields.catalog(service)` возвращает каталог сервиса. В `ServiceDescriptor.fields`

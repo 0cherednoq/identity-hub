@@ -3,6 +3,7 @@
 from identity_hub._compat import (
     EnvSecretsProvider,
     FileSecretsProvider,
+    SecretsProvider,
     SecretValue,
     StaticSecretsProvider,
 )
@@ -335,6 +336,7 @@ __all__ = [
     "Screen",
     "SecretRef",
     "SecretValue",
+    "SecretsProvider",
     "Service",
     "ServiceTemplate",
     "ServiceTemplateUnavailable",

@@ -18,6 +18,7 @@ from identity_hub import (
     Override,
     Pacing,
     Quota,
+    SecretsProvider,
     Service,
     Severity,
     Standing,
@@ -68,6 +69,10 @@ def test_section_11_types_are_importable_from_package_root() -> None:
     assert str(Severity.WARNING) == "warning"
     assert IdentityHub is identity_hub.IdentityHub
     assert EnvSecretsProvider is identity_hub.EnvSecretsProvider
+    from identity_hub.protocols import SecretsProvider as LegacySecretsProvider
+
+    assert "SecretsProvider" in identity_hub.__all__
+    assert SecretsProvider is identity_hub.SecretsProvider is LegacySecretsProvider
 
 
 def test_unsupported_quota_reset_is_not_public() -> None:

@@ -232,8 +232,14 @@ pool_max_holders=)`, `revoke_leases`, `live_leases`, `lease_by_id`, `live_leases
 
 Уберите `secrets`, `secret_storage`, `strict_events` из вызовов `IdentityHub` и удалите
 провайдер ключей. Переходные аргументы для открытого хранения и прежние конструкторы провайдеров
-дают `DeprecationWarning`; запрос шифрования даёт `ValidationFailed`. Уберите
+дают `DeprecationWarning`; запрос шифрования даёт `ValidationFailed`.
+`Service(profile_encrypted=False)` также выдаёт `DeprecationWarning`. Уберите
 `Service.profile_encrypted` и замените чтение `SecretRef.PROFILE` чтением `identity.profile`.
+
+Из корневого API `master` ушли `SecretConfigurationError` и `generate_key`.
+`LeaseMode` заменён настройкой `Service.max_holders` (см. выше). `SecretsProvider` больше не участвует в
+хранении, но в линии 2.0 доступен как переходный протокол по путям `identity_hub.SecretsProvider`
+и `identity_hub.protocols.SecretsProvider`.
 
 Передавайте `lease.proxy` напрямую как строку. `ProxyUrl.reveal()` и `SecretValue.reveal()`
 доступны на время перехода. `space.secrets.reveal` и `space.proxies.url` принимают вызовы

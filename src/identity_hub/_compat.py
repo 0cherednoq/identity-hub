@@ -5,6 +5,7 @@ from __future__ import annotations
 import warnings
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Protocol
 
 
 class SecretValue(str):
@@ -12,6 +13,14 @@ class SecretValue(str):
 
     def reveal(self) -> str:
         return str(self)
+
+
+class SecretsProvider(Protocol):
+    """Устаревший протокол провайдера ключей для перехода на 2.0."""
+
+    def keys(self) -> Mapping[str, bytes]: ...
+
+    def active_key_id(self) -> str: ...
 
 
 class StaticSecretsProvider:
