@@ -56,3 +56,48 @@ async def test_account_lifecycle_walkthrough_matches_guide() -> None:
         "kyc_reviewed": "verified",
         "retired": "retired",
     }
+
+
+@pytest.mark.unit
+@pytest.mark.timeout(10)
+def test_litestar_example_serves_project_and_identity_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    from examples.litestar_project.app import create_app
+    from litestar.testing import TestClient
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    headers = {"Authorization": "Bearer demo-reader"}
+    space_url = "/api/identity/v1/spaces/demo"
+    query = {
+        "service": "mailbox",
+        "columns": ["external_ref", "profile.score"],
+        "sort": "external_ref",
+        "desc": False,
+    }
+
+    with TestClient(app=create_app()) as client:
+        hello = client.get("/api/hello", headers=headers)
+        assert hello.status_code == 200, hello.text
+        assert hello.json() == {"message": "Привет, reader!"}
+
+        services = client.get(f"{space_url}/services", headers=headers)
+        assert services.status_code == 200, services.text
+        (service,) = services.json()
+        assert (service["name"], service["total"]) == ("mailbox", 3)
+
+        accounts = client.post(f"{space_url}/accounts/query", headers=headers, json=query)
+        assert accounts.status_code == 200, accounts.text
+        page = accounts.json()
+        assert page["total"] == 3
+        assert [(row["external_ref"], row["profile.score"]) for row in page["rows"]] == [
+            ("mailbox-1", 10),
+            ("mailbox-2", 20),
+            ("mailbox-3", 30),
+        ]
+
+        assert client.get("/api/hello").status_code == 401
+        assert client.get(f"{space_url}/services").status_code == 401
+        assert client.post(f"{space_url}/accounts/query", json=query).status_code == 401
+
+        schema = client.get("/api/identity/schema")
+        assert schema.status_code == 200, schema.text
+        assert "/v1/spaces/{space}/accounts/query" in schema.json()["paths"]

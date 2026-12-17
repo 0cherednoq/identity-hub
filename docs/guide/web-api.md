@@ -51,6 +51,9 @@ def create_app(hub: IdentityHub) -> Litestar:
 настраивается в проекте. При подключении к FastAPI или Starlette передайте приложение в
 `mount`. Зависимости FastAPI через `Depends` действуют только на ручках проекта.
 
+В [запускаемом примере на Litestar](../../examples/litestar_project/README.md) есть своя ручка проекта,
+общий вход по токену и тестовые аккаунты. Пример работает в памяти или с PostgreSQL.
+
 ## Права и пространства
 
 - Чтение требует `read`, изменения требуют `write`. У `Principal("operator")`
