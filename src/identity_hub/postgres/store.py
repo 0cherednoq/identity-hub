@@ -4690,12 +4690,7 @@ class PgTx(StoreTx):
             )
 
         by_country = "proxy_country" in facets.choices
-        accounts = select(*(i[column] for column in REGION_COLUMNS.values())).where(in_space)
-        if by_country and common:
-            # Общие условия влияют на числа, а набор стран охватывает всё пространство.
-            accounts = accounts.add_columns(and_(*common).label("matches_common"))
-        else:
-            accounts = accounts.where(*common)
+        accounts = select(*(i[column] for column in REGION_COLUMNS.values())).where(in_space, *common)
         if "proxy" in facets.choices or by_country:
             # PK привязки — identity_id, а внешний ключ гарантирует наличие прокси.
             bound_proxies = BINDINGS.join(PROXIES, BINDINGS.c.proxy_id == PROXIES.c.id)
@@ -4710,20 +4705,17 @@ class PgTx(StoreTx):
             accounts = accounts.add_columns(self._search_live_lease(now).label("live_lease"))
         if "has_override" in facets.choices:
             accounts = accounts.add_columns(self._search_active_override(now).label("active_override"))
-        if "leased" in facets.choices or "has_override" in facets.choices or (by_country and common):
+        if "leased" in facets.choices or "has_override" in facets.choices:
             # OFFSET 0 мешает PostgreSQL подставить EXISTS обратно в каждый FILTER агрегата.
             accounts = accounts.offset(0)
         rows = accounts.subquery("facet_accounts")
 
         selected = {name: self._search_conditions(flt, now, rows.c) for name, flt in facets.selected.items()}
-        shared = [rows.c.matches_common] if by_country and common else []
-        total_conditions = shared + [condition for group in selected.values() for condition in group]
+        total_conditions = [condition for group in selected.values() for condition in group]
         total = func.count().filter(*total_conditions) if total_conditions else func.count()
         counts = [total.label("account_total")]
         for name, choices in facets.choices.items():
-            others = shared + [
-                condition for block, group in selected.items() if block != name for condition in group
-            ]
+            others = [condition for block, group in selected.items() if block != name for condition in group]
             if name == "proxy_country":
                 country_count = func.count().filter(*others) if others else func.count()
                 continue
@@ -4741,8 +4733,14 @@ class PgTx(StoreTx):
             .group_by(rows.c.proxy_country)
             .subquery("facet_countries")
         )
+        countries = (
+            select(func.array_agg(PROXIES.c.country.distinct()))
+            .where(PROXIES.c.space_id == self.space.id, PROXIES.c.country.is_not(None))
+            .scalar_subquery()
+        )
         return select(
             *(func.coalesce(func.sum(grouped.c[count.name]), 0).label(count.name) for count in counts),
+            countries.label("space_proxy_countries"),
             func.jsonb_object_agg(
                 func.coalesce(grouped.c.proxy_country, "none"), grouped.c.country_count
             ).label("proxy_country_counts"),
@@ -7032,9 +7030,8 @@ class PgStore(Store):
                 for name, choices in facets.choices.items()
             }
             if "proxy_country" in counts:
-                counts["proxy_country"] = dict.fromkeys(facets.proxy_country_keys, 0) | (
-                    row["proxy_country_counts"] or {}
-                )
+                countries = facets.proxy_country_keys.union(row["space_proxy_countries"] or ())
+                counts["proxy_country"] = dict.fromkeys(countries, 0) | (row["proxy_country_counts"] or {})
             return int(row["account_total"]), counts
         if facets.choices:
             # После отмены запроса транзакция прервана. Повторяем только total в новой транзакции.

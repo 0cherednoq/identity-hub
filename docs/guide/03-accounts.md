@@ -160,8 +160,8 @@ facets = await space.admin.account_facets(
 
 Допустимые блоки — `lifecycle`, `standing`, `auth`, `availability`, `proxy`, `leased`,
 `has_override`, `proxy_country`. У `proxy` есть `none` и состояния из `ProxyStatus`,
-у `leased` и `has_override` — `yes` и `no`. Блок `proxy_country` возвращает страны прокси,
-назначенных аккаунтам пространства, выбранные коды и `none`, включая значения с нулём.
+у `leased` и `has_override` — `yes` и `no`. Блок `proxy_country` возвращает страны прокси
+пространства, в том числе неназначенных, выбранные коды и `none`, включая значения с нулём.
 В `view-options` этот блок доступен сервисам с политикой прокси. Пустой список
 блоков даёт только точный `total` и пустой словарь `blocks`. Неизвестный блок даёт
 `ValidationFailed`.

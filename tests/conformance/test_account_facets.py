@@ -151,7 +151,7 @@ async def test_facets_match_reference_counts_and_account_page(space: SpaceHandle
         assert facets.total == page.total == reference(selected, tag)
         for name, counts in facets.blocks.items():
             expected = (
-                {"none", *(row[name] for row in data), *selected.get(name, ())}
+                {*_VALUES[name], "UA", *selected.get(name, ())}
                 if name == "proxy_country"
                 else set(_VALUES[name])
             )
@@ -180,6 +180,7 @@ async def test_unknown_facet_block(space: SpaceHandle) -> None:
 
 
 async def test_proxy_country_without_accounts(space: SpaceHandle) -> None:
+    await space.proxies.create("http://10.0.0.1:80", group="res", country="UA")
     other = await space.hub.spaces.ensure("other-facets")
     proxy = await other.proxies.create("http://10.0.0.1:80", group="res", country="PL")
     account = await other.identities.create(
@@ -189,7 +190,9 @@ async def test_proxy_country_without_accounts(space: SpaceHandle) -> None:
         await tx.bind_proxy(account.id, proxy.id, None)
     options = AccountSearchOptions(proxy_country=frozenset({"DE"}))
     assert await space.admin.account_facets(options=options, blocks=["proxy_country", "leased"]) == (
-        AccountFacets(0, {"proxy_country": {"DE": 0, "none": 0}, "leased": {"yes": 0, "no": 0}}, False)
+        AccountFacets(
+            0, {"proxy_country": {"DE": 0, "UA": 0, "none": 0}, "leased": {"yes": 0, "no": 0}}, False
+        )
     )
 
 
