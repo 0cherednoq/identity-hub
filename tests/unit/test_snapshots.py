@@ -4,7 +4,6 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 from identity_hub.clock import FakeClock
-from identity_hub.crypto import StaticSecretsProvider
 from identity_hub.hub import IdentityHub, Retention
 from identity_hub.testing import MemoryStore
 from tests.fixtures.api import register
@@ -15,12 +14,10 @@ def _hub(start: datetime, *, retention: timedelta = timedelta(days=365)) -> tupl
     clock = FakeClock(start)
     store = MemoryStore(clock)
     hub = IdentityHub(
-        secrets=StaticSecretsProvider({"test": b"0123456789abcdef0123456789abcdef"}, "test"),
         services=[FAKE_EXCHANGE],
         store=store,
         clock=clock,
         retention=Retention(state_snapshots=retention),
-        strict_events=True,
     )
     return hub, store
 

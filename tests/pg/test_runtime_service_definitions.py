@@ -10,7 +10,6 @@ from identity_hub import (
     OperationNotAllowed,
     RuntimeServiceCreate,
     Service,
-    StaticSecretsProvider,
 )
 
 pytestmark = pytest.mark.pg
@@ -38,9 +37,8 @@ class Template:
 async def test_postgres_runtime_definition_is_shared_and_revision_aware(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
-    secrets = StaticSecretsProvider({"k": bytes(range(32))}, "k")
-    first = IdentityHub(sessionmaker, secrets, service_templates=[Template()])
-    second = IdentityHub(sessionmaker, secrets, service_templates=[Template()])
+    first = IdentityHub(sessionmaker, service_templates=[Template()])
+    second = IdentityHub(sessionmaker, service_templates=[Template()])
     await first.start()
     await second.start()
     space = await second.spaces.ensure("runtime-pg")

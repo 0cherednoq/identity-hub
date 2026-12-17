@@ -26,7 +26,7 @@
 | FR-2.6 | `tests/pg/test_import.py::test_file_importer` |
 | FR-2.7 | `tests/pg/test_import.py::test_async_stream_hook_and_other_space` |
 | FR-3.1 | `tests/pg/test_identity_data.py::test_profile_merge_and_attributes` |
-| FR-3.2 | `tests/pg/test_identity_data.py::test_encrypted_profile_update` |
+| FR-3.2 | `tests/pg/test_identity_data.py::test_profile_merge_and_attributes`, `tests/pg/test_remove_encryption_migration.py::test_upgrade_reads_all_access_values` |
 | FR-3.3 | `tests/pg/test_identity_data.py::test_labels_tags_note` |
 | FR-3.4 | `tests/pg/test_identity_data.py::test_labels_tags_note` |
 | FR-3.5 | `tests/pg/test_identity_data.py::test_labels_tags_note` |
@@ -35,8 +35,8 @@
 | FR-4.2 | `tests/pg/test_identity_data.py::test_delete_restricted_by_links` |
 | FR-4.3 | `tests/pg/test_logins.py::test_linked_identity_leased_during_login` |
 | FR-4.4 | `tests/pg/test_links.py::test_impact_transitive` |
-| FR-5.1 | `tests/unit/test_crypto.py::test_model_roundtrip_reveals_secrets_only_inside_ciphertext` |
-| FR-5.2 | `tests/pg/test_lease_fencing.py::test_secrets_only_via_lease` |
+| FR-5.1 | `tests/pg/test_remove_encryption_migration.py::test_upgrade_reads_all_access_values` |
+| FR-5.2 | `tests/conformance/test_access.py::test_access_page_and_detail`, `tests/pg/test_lease_fencing.py::test_secrets_only_via_lease` |
 | FR-5.3 | `tests/pg/test_lease_fencing.py::test_zombie_after_expiry_cannot_write` |
 | FR-5.4 | `tests/pg/test_logins.py::test_run_logins_success_and_failure` |
 | FR-5.5 | `tests/pg/test_logins.py::test_challenge_flow` |
@@ -44,7 +44,7 @@
 | FR-6.1 | `tests/pg/test_pool_pick.py::test_tags_labels_profile_among` |
 | FR-6.2 | `tests/pg/test_lease_lifecycle.py::test_heartbeat_extends_and_release_closes` |
 | FR-6.3 | `tests/pg/test_lease_lifecycle.py::test_lost_before_ttl_when_heartbeat_fails` |
-| FR-6.4 | `tests/pg/test_outbox.py::test_secrets_never_reach_journal` |
+| FR-6.4 | `tests/pg/test_acquire.py::test_acquire_writes_lease_history_and_event` |
 | FR-6.5 | `tests/pg/test_acquire.py::test_idempotency_key_returns_same_lease` |
 | FR-6.6 | `tests/pg/test_acquire.py::test_shared_mode_does_not_block`, `tests/pg/test_acquire.py::test_shared_parallel_leases_keep_writing` |
 | FR-6.7 | `tests/pg/test_cards.py::test_lease_history_and_stats` |
@@ -90,18 +90,18 @@
 | FR-13.4 | `tests/pg/test_outbox.py::test_journal_only_events_and_severity` |
 | FR-13.5 | `tests/pg/test_dispatcher.py::test_callbacks_filtered_and_at_least_once` |
 | FR-13.6 | `tests/pg/test_dispatcher.py::test_listen_wakes_dispatcher` |
-| FR-14.1 | `tests/pg/test_webhooks.py::test_filtered_delivery_is_signed_and_secret_is_encrypted` |
+| FR-14.1 | `tests/pg/test_webhooks.py::test_filtered_delivery_is_signed_with_stored_secret` |
 | FR-14.2 | `tests/unit/test_webhooks.py::test_signature_supports_rotation_and_replay_window` |
 | FR-14.3 | `tests/pg/test_webhooks.py::test_5xx_retries_disable_endpoint_and_manual_retry_recovers` |
 | FR-14.4 | `tests/pg/test_webhooks.py::test_5xx_retries_disable_endpoint_and_manual_retry_recovers` |
 | FR-14.5 | `tests/pg/test_webhooks.py::test_redirect_is_recorded_without_following` |
 | FR-15.1 | `tests/unit/test_telegram_transport.py::test_sends_message_with_thread` |
-| FR-15.2 | `tests/pg/test_notifications.py::test_immediate_notification_filters_data_and_encrypts_token` |
-| FR-15.3 | `tests/pg/test_notifications.py::test_immediate_notification_filters_data_and_encrypts_token` |
+| FR-15.2 | `tests/pg/test_notifications.py::test_immediate_notification_filters_data_and_uses_stored_token` |
+| FR-15.3 | `tests/pg/test_notifications.py::test_immediate_notification_filters_data_and_uses_stored_token` |
 | FR-15.4 | `tests/pg/test_notifications.py::test_digest_accumulates_one_open_notification` |
-| FR-15.5 | `tests/pg/test_notifications.py::test_immediate_notification_filters_data_and_encrypts_token` |
+| FR-15.5 | `tests/pg/test_notifications.py::test_immediate_notification_filters_data_and_uses_stored_token` |
 | FR-15.6 | `tests/pg/test_notifications.py::test_telegram_429_uses_retry_after`, `tests/pg/test_notifications.py::test_telegram_rejection_is_dead_without_retries` |
-| FR-15.7 | `tests/pg/test_notifications.py::test_immediate_notification_filters_data_and_encrypts_token` |
+| FR-15.7 | `tests/pg/test_notifications.py::test_immediate_notification_filters_data_and_uses_stored_token` |
 
 ## Гарантии
 
@@ -142,14 +142,14 @@
 
 | Требование | Исполняемое доказательство |
 |---|---|
-| S-1 | `tests/unit/test_crypto.py::test_roundtrip_bytes_and_unique_dek` |
-| S-2 | `tests/unit/test_crypto.py::test_blob_cannot_move_to_another_row` |
-| S-3 | `tests/pg/test_doctor.py::test_rotate_key_rewraps_every_encrypted_table` |
-| S-4 | `tests/unit/test_crypto.py::test_parse_keys_and_providers` |
-| S-5 | `tests/unit/test_crypto.py::test_model_roundtrip_reveals_secrets_only_inside_ciphertext` |
-| S-6 | `tests/pg/test_doctor.py::test_rotate_key_rewraps_every_encrypted_table` |
-| S-7 | `tests/pg/test_secrets_admin.py::test_update_and_reveal_with_audit` |
-| S-8 | `tests/pg/test_outbox.py::test_secrets_never_reach_journal` |
+| S-1 | `tests/pg/test_plaintext_secret_storage.py::test_plaintext_payload_is_readable_by_sql` |
+| S-2 | `tests/conformance/test_proxy_fingerprint.py::test_fingerprint_uses_canonical_sha256`, `tests/conformance/test_secret_idempotency.py::test_same_key_other_secret_conflicts`, `tests/pg/test_remove_encryption_migration.py::test_upgrade_reads_all_access_values` |
+| S-3 | `tests/unit/test_payload_limits.py::test_secret_size_boundary` |
+| S-4 | `tests/conformance/test_plaintext_secret_storage.py::test_plaintext_is_the_default_storage_mode`, `tests/pg/test_remove_encryption_migration.py::test_upgrade_reads_all_access_values` |
+| S-5 | `tests/conformance/test_secret_boundaries.py::test_repr_does_not_print_secrets` |
+| S-6 | `tests/pg/test_remove_encryption_migration.py::test_upgrade_reads_all_access_values` |
+| S-7 | `tests/pg/test_secrets_admin.py::test_update_and_reveal_without_audit`, `tests/conformance/test_secret_boundaries.py::test_proxy_url_and_secret_without_audit` |
+| S-8 | `tests/conformance/test_outbound_redaction.py::test_outbound_redaction_keeps_journal_value`, `tests/pg/test_outbox.py::test_event_values_are_kept_in_journal` |
 | S-9 | `tests/unit/test_webhooks.py::test_signature_supports_rotation_and_replay_window` |
 
 ## Исправления перед публикацией

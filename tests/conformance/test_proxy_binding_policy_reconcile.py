@@ -7,7 +7,6 @@ from uuid import uuid4
 import pytest
 from pydantic import BaseModel
 from sqlalchemy import func, update
-from tests.conftest import TEST_KEYS
 from tests.fixtures.api import register
 from tests.fixtures.services import FAKE_TG
 
@@ -20,7 +19,6 @@ from identity_hub import (
     RegionIn,
     RevisionConflict,
     RuntimeServiceCreate,
-    StaticSecretsProvider,
     ValidationFailed,
 )
 from identity_hub.domain.idempotency import fingerprint
@@ -373,9 +371,7 @@ class Template:
 async def test_current_runtime_revision_and_service_constraints_are_mandatory(space, hub_under_test):
     runtime = IdentityHub(
         store=hub_under_test._store,
-        secrets=StaticSecretsProvider(TEST_KEYS, "k1"),
         service_templates=[Template()],
-        secret_storage="encrypted",
     )
     await runtime.start()
     space = runtime.space("reconcile-runtime", create=True)

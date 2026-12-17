@@ -158,7 +158,7 @@ async def test_0014_moves_data_and_downgrades(engine: AsyncEngine) -> None:
             )
         )
 
-    await migrate(engine, db_schema=schema)
+    await migrate(engine, db_schema=schema, revision="0014")
 
     statuses = text(
         f'SELECT e.enabled, d.status FROM "{schema}".ih_webhook_deliveries d '

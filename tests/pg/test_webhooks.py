@@ -22,7 +22,7 @@ pytestmark = pytest.mark.pg
 
 
 @respx.mock
-async def test_filtered_delivery_is_signed_and_secret_is_encrypted(
+async def test_filtered_delivery_is_signed_with_stored_secret(
     hub: IdentityHub,
     space: SpaceHandle,
     sessionmaker: async_sessionmaker[AsyncSession],
@@ -61,7 +61,7 @@ async def test_filtered_delivery_is_signed_and_secret_is_encrypted(
             )
         ).scalar_one()
         delivery = (await session.execute(select(WebhookDeliveryRecord))).scalar_one()
-    assert b"signing-secret" not in stored.ciphertext and b"rotated-secret" not in stored.ciphertext
+    assert stored.payload["current"] == "rotated-secret"
     assert delivery.status == "succeeded"
     assert delivery.attempt == 1 and delivery.response_code == 204
 

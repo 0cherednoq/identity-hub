@@ -77,9 +77,8 @@ SEED = [
         SELECT 'perf-' || g, g FROM generate_series(1, {N}) g""",
     """INSERT INTO ih_webhook_deliveries (endpoint_id, event_id, status, attempt)
         SELECT (SELECT id FROM ih_webhook_endpoints), event_id, 'succeeded', 1 FROM ih_events""",
-    """INSERT INTO ih_notification_channels (id, space_id, kind, title, config, enabled, key_id, wrapped_dek,
-            nonce, ciphertext)
-        VALUES (gen_random_uuid(), :space, 'telegram', 't', '{}', true, 'k1', '', '', '')""",
+    """INSERT INTO ih_notification_channels (id, space_id, kind, title, config, enabled, payload)
+        VALUES (gen_random_uuid(), :space, 'telegram', 't', '{}', true, '{}')""",
     """INSERT INTO ih_notification_rules (id, space_id, channel_id, name, enabled, event_types, min_severity,
             created_by)
         SELECT gen_random_uuid(), :space, id, 'r', true, '{*}', 'info', 'a' FROM ih_notification_channels""",
@@ -92,9 +91,8 @@ SEED = [
     """INSERT INTO ih_provider_operations (id, space_id, identity_id, kind, state, finished_at)
         SELECT gen_random_uuid(), space_id, id, 'probe:auth', 'succeeded', now() FROM ih_identities""",
     f"""INSERT INTO ih_stats_metric_batches (id) SELECT gen_random_uuid() FROM generate_series(1, {N}) g""",
-    """INSERT INTO ih_challenges (id, identity_id, space_id, kind, hint, context_key_id, context_wrapped_dek,
-            context_nonce, context_ciphertext, resolved_at)
-        SELECT gen_random_uuid(), id, space_id, 'sms', 'h', 'k1', '', '', '', now() FROM ih_identities""",
+    """INSERT INTO ih_challenges (id, identity_id, space_id, kind, hint, context_payload, resolved_at)
+        SELECT gen_random_uuid(), id, space_id, 'sms', 'h', '{}'::jsonb, now() FROM ih_identities""",
     f"""INSERT INTO ih_stats_rollup (space_id, service, metric, bucket_start, bucket_size, value)
         SELECT :space, '', 'm', now() - g * interval '1 hour', s, 1
         FROM generate_series(1, {N // 2}) g, (VALUES ('1h'), ('1m')) v(s)""",

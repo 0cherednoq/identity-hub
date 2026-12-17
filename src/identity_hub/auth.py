@@ -20,8 +20,8 @@ from pydantic import BaseModel
 
 from identity_hub._ids import new_id
 from identity_hub._space import SpaceBase, logger
-from identity_hub.crypto import PlaintextPayload, associated_data
 from identity_hub.domain.credentials import is_login_candidate
+from identity_hub.domain.payloads import payload_dict
 from identity_hub.domain.provider_operations import RetryPolicy, safe_error_code
 from identity_hub.domain.redaction import sanitize_text
 from identity_hub.domain.regions import Command, Observation, RegionDecision
@@ -750,7 +750,7 @@ class LoginMixin(SpaceBase):
         default_expires_at: datetime | None = None
         default_fingerprint: str | None = None
         if outcome is SessionAdoptionOutcome.ADOPTED and slot != DEFAULT_SLOT:
-            default_payload, default_expires_at, default_fingerprint = lease._seal_session_with_expiry(
+            default_payload, default_expires_at, default_fingerprint = lease._prepare_session(
                 source_session, DEFAULT_SLOT
             )
 
@@ -949,13 +949,12 @@ class LoginMixin(SpaceBase):
         actor: str = "admin",
         expected_identity_id: UUID | None = None,
     ) -> LoginOutcome:
-        """Ответ человека на challenge (FR-5.5): сохраняется зашифрованным, вход продолжается сразу.
+        """Ответ человека на challenge (FR-5.5): сохраняется перед продолжением входа.
 
         Возвращает `LoginOutcome`: `SUCCEEDED`, `CHALLENGED` (платформа спросила ещё) или `FAILED`.
         """
         if not answer:
             raise ValidationFailed("пустой ответ на challenge")
-        envelope = self.hub._envelope
         async with self._tx(own=True) as tx:
             challenge = await tx.get_challenge(challenge_id)
             if challenge is None:
@@ -968,12 +967,7 @@ class LoginMixin(SpaceBase):
             if challenge.expires_at is not None and challenge.expires_at <= now:
                 raise ValidationFailed("challenge истёк")
             identity = await self._identity(tx, challenge.identity_id)
-            aad = associated_data("ih_challenges", challenge.identity_id, str(challenge.id))
-            if isinstance(challenge.context, PlaintextPayload):
-                answered = await tx.answer_challenge(challenge_id, plaintext=answer)
-            else:
-                nonce, ciphertext = envelope.seal_sibling(challenge.context, aad, answer.encode(), "answer")
-                answered = await tx.answer_challenge(challenge_id, nonce, ciphertext)
+            answered = await tx.answer_challenge(challenge_id, answer)
             if not answered:
                 raise ValidationFailed("challenge уже закрыт")
             await self._emit(
@@ -989,7 +983,7 @@ class LoginMixin(SpaceBase):
         svc = await self.hub.resolve_service(identity.service)
         if svc.authenticator is None:
             raise ValidationFailed(f"у сервиса {svc.name} нет Authenticator")
-        context = self.hub._open_stored_json(challenge.context, aad)
+        context = challenge.context
         pool: Pool = self._pool(LOGIN_POOL, service=svc, max_holders=1)  # type: ignore[attr-defined]
         query = CandidateQuery(
             service=svc.name,
@@ -1215,9 +1209,7 @@ class LoginMixin(SpaceBase):
                 entered = False
                 return LoginOutcome.FAILED, name
             # новый вход — новая запись сессии, прежняя остаётся в истории отозванной (D-219)
-            payload, session_expires_at, session_fingerprint = lease._seal_session_with_expiry(
-                session, DEFAULT_SLOT
-            )
+            payload, session_expires_at, session_fingerprint = lease._prepare_session(session, DEFAULT_SLOT)
             await self._set_auth(
                 lease,
                 AuthState.AUTHENTICATED,
@@ -1452,9 +1444,8 @@ class LoginMixin(SpaceBase):
     ) -> tuple[UUID, str]:
         """Открыть challenge; `(id вопроса, исход региона auth)`. `observe` — перепроверка без logging_in."""
         challenge_id = new_id()
-        aad = associated_data("ih_challenges", lease.identity_id, str(challenge_id))
         context = asked.context if asked.context is not None else {}
-        payload = self.hub._seal_stored_model(context, aad)
+        payload = payload_dict(context)
         hint = sanitize_text(asked.hint) or ""  # уходит во внешнее событие и очередь человека
         sync: Any = self
         async with (

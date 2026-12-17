@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from identity_hub import IdentityHub, LeaseLost, StaticSecretsProvider, ValidationFailed
+from identity_hub import IdentityHub, LeaseLost, ValidationFailed
 from identity_hub.clock import FakeClock, SystemClock
 from identity_hub.dispatch import make_signature, verify_signature
 from identity_hub.errors import LeaseUnavailable
@@ -17,8 +17,6 @@ from tests.fixtures.services import FAKE_TG
 
 pytestmark = pytest.mark.unit
 
-SECRETS = StaticSecretsProvider({"k1": b"\x33" * 32}, "k1")
-
 
 @pytest.fixture
 def clock() -> FakeClock:
@@ -27,7 +25,7 @@ def clock() -> FakeClock:
 
 @pytest.fixture
 async def hub(clock: FakeClock) -> IdentityHub:
-    hub = IdentityHub(secrets=SECRETS, services=[FAKE_TG], store=MemoryStore(), clock=clock)
+    hub = IdentityHub(services=[FAKE_TG], store=MemoryStore(), clock=clock)
     await hub.start()
     return hub
 
@@ -133,7 +131,7 @@ async def test_revoke_plus_advance_fires_on_lost(hub: IdentityHub, clock: FakeCl
 async def test_memory_store_adopts_hub_clock(clock: FakeClock) -> None:
     """R2-P21: `MemoryStore()` без часов работает по часам хаба, а не по системным."""
     store = MemoryStore()
-    hub = IdentityHub(secrets=SECRETS, services=[FAKE_TG], store=store, clock=clock)
+    hub = IdentityHub(services=[FAKE_TG], store=store, clock=clock)
     await hub.start()
     assert store.clock is clock and hub.clock is clock
 
@@ -144,16 +142,16 @@ async def test_memory_store_adopts_hub_clock(clock: FakeClock) -> None:
 
 
 def test_hub_adopts_clock_of_memory_store(clock: FakeClock) -> None:
-    hub = IdentityHub(secrets=SECRETS, store=MemoryStore(clock))
+    hub = IdentityHub(store=MemoryStore(clock))
     assert hub.clock is clock
 
 
 def test_two_different_clocks_are_a_configuration_error(clock: FakeClock) -> None:
     with pytest.raises(ValidationFailed):
-        IdentityHub(secrets=SECRETS, store=MemoryStore(FakeClock()), clock=clock)
+        IdentityHub(store=MemoryStore(FakeClock()), clock=clock)
     shared = MemoryStore(clock)
-    IdentityHub(secrets=SECRETS, store=shared, clock=clock)  # одни и те же часы — нормально
-    IdentityHub(secrets=SECRETS, store=shared)
+    IdentityHub(store=shared, clock=clock)  # одни и те же часы — нормально
+    IdentityHub(store=shared)
 
 
 def test_verify_signature_uses_given_clock(clock: FakeClock) -> None:

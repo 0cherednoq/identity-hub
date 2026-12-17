@@ -1,6 +1,6 @@
 """Импорт аккаунтов (ТЗ FR-2.4–2.7, G-4.4).
 
-Записи валидируются и шифруются схемами сервиса **до** обращения к БД, пишутся пачками
+Записи проверяются схемами сервиса **до** обращения к БД, пишутся пачками
 (по умолчанию 500) в отдельных транзакциях; пачки независимы. Отчёт: created / updated / skipped / failed.
 """
 
@@ -21,16 +21,14 @@ from pydantic import BaseModel
 from identity_hub._ids import new_id
 from identity_hub._space import SpaceBase, logger, require_actor_and_reason
 from identity_hub.acceptance import AcceptPolicy
-from identity_hub.crypto import associated_data, credential_associated_data, reveal
-from identity_hub.crypto.envelope import DecryptionFailed
 from identity_hub.domain.credentials import CredentialInput
+from identity_hub.domain.payloads import payload_dict, reveal
 from identity_hub.domain.regions import Observation
 from identity_hub.enums import AuthState, ChangeSource, Lifecycle, SessionStatus
 from identity_hub.errors import IdentityHubError, ValidationFailed, describe_error
 from identity_hub.events import EventDraft
 from identity_hub.service import Service
 from identity_hub.store.base import (
-    UNREADABLE_IMPORT_ITEM,
     ImportItemResult,
     NewCredentialRow,
     NewIdentityRows,
@@ -286,12 +284,11 @@ class ImportingMixin(SpaceBase):
         items = [
             NewImportItem(
                 position=position,
-                payload=self.hub._seal_stored_json(
+                payload=payload_dict(
                     {
                         **_record_payload(record),
                         "_proxy_binding": {"mode": proxy_binding, "reason": proxy_binding_reason},
-                    },
-                    _import_aad(import_id, position),
+                    }
                 ),
             )
             for position, record in enumerate(staged, start=1)
@@ -343,7 +340,7 @@ class ImportingMixin(SpaceBase):
 
         ready: list[_Prepared] = []
         seen: set[str] = set()
-        for record in batch:  # валидация и шифрование — до транзакции (FR-2.4, T-5)
+        for record in batch:  # валидация — до транзакции (FR-2.4, T-5)
             try:
                 key = svc.normalize_external_ref(record.external_ref)
             except Exception as exc:
@@ -591,7 +588,6 @@ class ImportingMixin(SpaceBase):
                 return
             changed, details = await self._merge_existing(
                 tx,
-                svc,
                 found[0],
                 item,
                 merge_sessions=merge_sessions,
@@ -609,13 +605,10 @@ class ImportingMixin(SpaceBase):
         identity_id = found[0]
         fencing = await tx.current_fencing(identity_id, lock=True)
         for slot, payload in item.prepared.sessions.items():
-            # шифротекст привязан к id записи импорта через AAD — перешифровать под существующий id
-            session = self.hub._open_stored_json(payload, _aad(item.prepared.row.id, slot))
-            resealed = self.hub._seal_stored_json(session, _aad(identity_id, slot))
             await tx.put_session(
                 identity_id,
                 slot,
-                resealed,
+                payload,
                 fencing=fencing or 0,
                 expires_at=item.prepared.session_expirations.get(slot),
                 value_fingerprint=item.prepared.session_fingerprints.get(slot),
@@ -693,7 +686,6 @@ class ImportingMixin(SpaceBase):
     async def _merge_existing(
         self,
         tx: Any,
-        svc: Service,
         identity_id: UUID,
         item: _Prepared,
         *,
@@ -701,7 +693,6 @@ class ImportingMixin(SpaceBase):
     ) -> tuple[bool, list[str]]:
         """Добавить существующей identity новые значения, не меняя её состояния (D-319)."""
         prepared = item.prepared
-        temporary_id = prepared.row.id
         changed = False
         details: list[str] = []
         existing_credentials = await tx.list_credentials(identity_id)
@@ -709,7 +700,9 @@ class ImportingMixin(SpaceBase):
         for row in existing_credentials:
             names_by_kind.setdefault(row.kind, set()).add(row.name)
 
-        credential_values: list[tuple[str, str, Any, dict[str, Any] | None, datetime | None, str]] = []
+        credential_values: list[
+            tuple[str, str, dict[str, Any], dict[str, Any] | None, datetime | None, str]
+        ] = []
         if prepared.credentials is not None and prepared.credential_fingerprint is not None:
             credential_values.append(
                 (
@@ -733,16 +726,13 @@ class ImportingMixin(SpaceBase):
             for record in prepared.credential_records
         )
         for kind, wanted_name, payload, public_value, expires_at, fingerprint in credential_values:
-            source_aad = credential_associated_data(temporary_id, kind, wanted_name)
-            model = self.hub._open_stored_model(svc.credential_schema(kind), payload, source_aad)
-            tags = self.hub._value_fingerprint_tags(model)
             duplicate = next(
                 (
                     row
                     for row in existing_credentials
                     if row.kind == kind
                     and row.value_fingerprint is not None
-                    and row.value_fingerprint in tags
+                    and row.value_fingerprint == fingerprint
                 ),
                 None,
             )
@@ -753,13 +743,11 @@ class ImportingMixin(SpaceBase):
             name = (
                 wanted_name if wanted_name not in names else self._merge_credential_name(fingerprint, names)
             )
-            target_aad = credential_associated_data(identity_id, kind, name)
-            stored = self.hub._seal_stored_model(model, target_aad)
             row = await tx.put_credential(
                 identity_id,
                 kind,
                 name,
-                stored,
+                payload,
                 public_value=public_value,
                 expires_at=expires_at,
                 value_fingerprint=fingerprint,
@@ -771,31 +759,27 @@ class ImportingMixin(SpaceBase):
 
         fencing = await tx.current_fencing(identity_id, lock=True)
         for slot, payload in prepared.sessions.items():
-            source_aad = associated_data("ih_sessions", temporary_id, slot)
-            model = self.hub._open_stored_model(svc.session_schema(slot), payload, source_aad)
-            tags = self.hub._value_fingerprint_tags(model)
+            fingerprint = prepared.session_fingerprints[slot]
             history = await tx.session_history(identity_id, slot)
             current = next((row for row in reversed(history) if row.status != SessionStatus.REVOKED), None)
             if (
                 current is not None
                 and current.value_fingerprint is not None
-                and current.value_fingerprint in tags
+                and current.value_fingerprint == fingerprint
             ):
                 details.append(f"session {slot}: дубликат")
                 continue
             if current is not None and current.status == SessionStatus.ACTIVE and merge_sessions == "keep":
                 details.append(f"session {slot}: активная сохранена")
                 continue
-            target_aad = associated_data("ih_sessions", identity_id, slot)
-            stored = self.hub._seal_stored_model(model, target_aad)
             written = await tx.put_session(
                 identity_id,
                 slot,
-                stored,
+                payload,
                 fencing=fencing or 0,
                 expires_at=prepared.session_expirations.get(slot),
                 mode="replace" if current is not None else "in_place",
-                value_fingerprint=prepared.session_fingerprints.get(slot),
+                value_fingerprint=fingerprint,
             )
             if written is None:
                 raise ValidationFailed("merge session lost its fencing boundary")
@@ -1037,23 +1021,12 @@ class ImportRunner:
         binding_options: set[tuple[str, str | None]] = set()
         for item in claimed:
             try:
-                raw = self.hub._open_stored_json(item.payload, _import_aad(run.id, item.position))
+                raw = item.payload
                 options = raw.get("_proxy_binding", {"mode": "policy", "reason": None})
                 mode, reason = options["mode"], options["reason"]
                 _proxy_binding_options(mode, run.actor, reason)
                 records.append((item, _payload_record(raw)))
                 binding_options.add((mode, reason))
-            except DecryptionFailed:
-                # ключа нет или шифртекст повреждён: запись остаётся в БД, прогон завершится failed
-                results.append(
-                    ImportItemResult(
-                        item.position,
-                        item.claim_token,
-                        "failed",
-                        error_code=UNREADABLE_IMPORT_ITEM,
-                        error="staged payload cannot be decrypted",
-                    )
-                )
             except Exception as exc:
                 results.append(
                     ImportItemResult(
@@ -1252,7 +1225,7 @@ def _record_payload(record: ImportRecord) -> dict[str, Any]:
         "links": dict(record.links),
         "proxy": record.proxy,
         "verifications": dict(record.verifications),
-        # секреты записей — в том же зашифрованном payload, что и credentials (D-217)
+        # секреты записей — в том же payload, что и credentials (D-217)
         "credential_records": [
             {
                 "kind": item.kind,
@@ -1305,16 +1278,6 @@ def _session_payload(value: BaseModel | Mapping[str, Any]) -> dict[str, Any]:
             raise ValidationFailed("сессия импорта должна сериализоваться в JSON-объект")
         return converted
     return dict(value)
-
-
-def _import_aad(run_id: UUID, position: int) -> bytes:
-    return associated_data("ih_import_items", run_id, str(position))
-
-
-def _aad(identity_id: UUID, slot: str) -> bytes:
-    from identity_hub.crypto import associated_data
-
-    return associated_data("ih_sessions", identity_id, slot)
 
 
 def _to_json(value: Any) -> bytes:

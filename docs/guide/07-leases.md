@@ -425,7 +425,7 @@ await space.pools.revoke(identity_id, reason="зависший воркер", ac
 | Член | Что это |
 |---|---|
 | `lease.identity_id`, `lease.identity` | id и снимок аккаунта без секретов |
-| `await lease.credentials()`, `await lease.session(slot)` | расшифрованные секреты (`credentials()` — запись `default`) |
+| `await lease.credentials()`, `await lease.session(slot)` | значения доступов (`credentials()` — запись `default`) |
 | `await lease.session_revision(slot)` | ревизия текущей сессии или `0`, если слот пуст |
 | `await lease.save_session(session, slot, mode="in_place"\|"replace")` | записать сессию: обновить текущую запись слота или создать новую, отозвав прежнюю (`D-219`) |
 | `await lease.credential(kind, name)`, `await lease.active_credential(kind)`, `await lease.active_credentials()` | точечное значение; первая пригодная как `CredentialCandidate(kind, name, value)`; все пригодные значения `(kind, name) → модель` (`D-216`, `D-321`) |

@@ -17,7 +17,6 @@ from identity_hub import (
     ValidationFailed,
 )
 from identity_hub.events import Event
-from identity_hub.read.events import EventFilters
 
 pytestmark = [pytest.mark.conformance]
 
@@ -150,11 +149,6 @@ async def test_secrets_describe_reveal_and_replace(space: SpaceHandle) -> None:
     assert (await space.secrets.reveal(identity.id, SecretRef.session("web"), actor="admin", reason="тест"))[
         "auth_key"
     ] == "k3"
-    # каждое раскрытие — событие аудита; ревизию меняют только две замены (D-205)
-    revealed = await space.admin.event_page(
-        filters=EventFilters(type="identity.secret.revealed", identity_id=identity.id)
-    )
-    assert len(revealed.items) == 5
     assert (await space.identities.get(identity.id)).revision == identity.revision + 2
 
 

@@ -15,7 +15,6 @@ from pydantic import BaseModel, SecretStr
 
 from identity_hub._ids import new_id
 from identity_hub.clock import FakeClock
-from identity_hub.crypto import Envelope, StaticSecretsProvider, associated_data
 from identity_hub.domain.regions import Command, Observation
 from identity_hub.enums import Availability, Severity, Standing
 from identity_hub.errors import NotFound, ValidationFailed
@@ -35,8 +34,6 @@ from tests.fixtures.shared_lease import (
     check_parallel_shared_leases_keep_writing,
     check_shared_rotates_least_recently_leased,
 )
-
-TEST_KEYS = {"k1": b"\x33" * 32, "k2": b"\x44" * 32}
 
 
 class WorkerData(BaseModel):
@@ -69,12 +66,9 @@ class FakeTelegramTransport:
 async def memory_hub() -> IdentityHub:
     clock = FakeClock(datetime(2026, 1, 1, tzinfo=UTC))
     hub = IdentityHub(
-        secrets=StaticSecretsProvider(TEST_KEYS, "k1"),
         services=[FAKE_TG, FAKE_EXCHANGE],
         store=MemoryStore(clock),
         clock=clock,
-        strict_events=True,
-        secret_storage="encrypted",
     )
     await hub.start()
     return hub
@@ -403,55 +397,6 @@ async def test_direct_delivery_tests_do_not_touch_production_queues_or_cursors(
     assert store._state.cursors == {}
 
 
-async def test_public_key_rotation_covers_all_secret_kinds(memory_hub: IdentityHub) -> None:
-    secret_service = replace(FAKE_TG, name="memory_secret_tg", profile_encrypted=True)
-    memory_hub.register_service(secret_service)
-    await memory_hub.start()
-    space = memory_hub.space("rotation", create=True)
-    registered = await register(
-        space,
-        service="memory_secret_tg",
-        external_ref="+rotate",
-        credentials=TgCredentials(phone="+rotate", password=SecretStr("password")),
-        session={"auth_key": "auth-key", "dc_id": 2},
-        profile={"first_name": "Ada", "country": "GB"},
-    )
-    identity_id = registered.identity_id
-    await add_proxy(space, "http://login:pass@127.0.0.1:8080", pool="rotate")
-    await space.webhooks.create(
-        url="https://hooks.example.test/rotate",
-        secret=SecretStr("webhook-secret"),
-        event_types=["*"],
-    )
-    await space.notifications.create_telegram_channel(
-        "rotate", bot_token=SecretStr("123456:bot-secret"), chat_id=1
-    )
-
-    challenge_id = new_id()
-    challenge = memory_hub._envelope.seal(
-        b"{}", associated_data("ih_challenges", identity_id, str(challenge_id))
-    )
-    evidence = memory_hub._envelope.seal(b"{}", associated_data("ih_verifications", identity_id, "phone"))
-    async with space._tx() as transaction:
-        assert await transaction.open_challenge(challenge_id, identity_id, "sms", "***", challenge, None)
-        await transaction.save_verification(identity_id, "phone", {"attempts": 0}, evidence)
-
-    memory_hub._envelope = Envelope(StaticSecretsProvider(TEST_KEYS, "k2"))
-    report = await memory_hub.doctor.rotate_key(limit=100)
-
-    assert report.total == 8
-    assert set(report.counts) == {
-        "credentials",
-        "sessions",
-        "challenges",
-        "verifications",
-        "proxies",
-        "webhooks",
-        "notification_channels",
-        "profiles",
-    }
-
-
 async def test_human_queue_prioritizes_and_isolates_secret_free_attention(
     memory_hub: IdentityHub,
 ) -> None:
@@ -473,10 +418,7 @@ async def test_human_queue_prioritizes_and_isolates_secret_free_attention(
 
     challenge_id = await exchange("challenge@example.test")
     challenge_row_id = new_id()
-    sealed = memory_hub._envelope.seal(
-        b'{"answer":"never-return-this-secret"}',
-        associated_data("ih_challenges", challenge_id, str(challenge_row_id)),
-    )
+    sealed = {"answer": "never-return-this-secret"}
     async with space._tx() as transaction:
         assert await transaction.open_challenge(
             challenge_row_id,
@@ -647,10 +589,8 @@ async def test_proxy_reads_match_bindings_and_redact_userinfo(memory_hub: Identi
 async def shared_memory_hub() -> IdentityHub:
     # системные часы: порядок выдачи shared-аккаунтов зависит от времени захвата
     hub = IdentityHub(
-        secrets=StaticSecretsProvider(TEST_KEYS, "k1"),
         services=[FAKE_TG, SHARED_TG],
         store=MemoryStore(),
-        strict_events=True,
     )
     await hub.start()
     return hub

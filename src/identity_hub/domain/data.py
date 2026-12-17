@@ -23,7 +23,6 @@ __all__ = [
     "json_depth",
     "normalize_tag",
     "short_id",
-    "split_profile",
     "validate_json_payload",
     "validate_labels",
     "validate_model",
@@ -121,19 +120,6 @@ def validate_model(schema: type[BaseModel], data: Mapping[str, Any] | BaseModel,
         raise ValidationFailed(f"{what} не соответствует схеме {schema.__name__}: {shown}", errors) from None
 
 
-def split_profile(service: Service, profile: BaseModel) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Профиль → (открытая часть в ih_identities.profile, шифруемая часть или None).
-
-    При `profile_encrypted` открыты только фильтруемые поля (FR-3.2).
-    """
-    data = profile.model_dump(mode="json", exclude_none=True)
-    if not service.profile_encrypted:
-        return data, None
-    open_part = {k: v for k, v in data.items() if k in service.filterable_profile}
-    secret = {k: v for k, v in data.items() if k not in service.filterable_profile}
-    return open_part, secret
-
-
 def short_id(identity_id: UUID) -> str:
     """Короткий id для поиска и админки: последние 8 hex-символов (у UUIDv7 начало — время)."""
     return identity_id.hex[-8:]
@@ -153,8 +139,6 @@ def build_search_text(
     del identity_id
     parts: list[str] = [external_ref]
     searchable = service.searchable_profile
-    if service.profile_encrypted:
-        searchable = searchable & service.filterable_profile
     for field_name in sorted(searchable):
         value = profile.get(field_name)
         if value not in (None, ""):

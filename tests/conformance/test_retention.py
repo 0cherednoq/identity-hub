@@ -14,7 +14,6 @@ from tests.fixtures.api import register
 
 from identity_hub import ConsumerCursorExpired, IdentityHub, Retention, SpaceHandle
 from identity_hub._ids import new_id
-from identity_hub.crypto.envelope import EncryptedPayload
 from identity_hub.events import Event, EventDraft
 from identity_hub.postgres.models import EventCursorRecord, EventRecord
 from identity_hub.rollups import BucketSize, RollupKey, RollupRow
@@ -50,7 +49,7 @@ async def _challenge(space: SpaceHandle, ref: str, *, resolved: bool) -> UUID:
             reg.identity_id,
             "sms_code",
             "код из SMS",
-            EncryptedPayload("k1", b"", b"", b""),
+            {"value": "test"},
             None,
         )
         if resolved:

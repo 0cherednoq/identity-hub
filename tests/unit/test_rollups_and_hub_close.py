@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from pydantic import SecretStr
 
-from identity_hub import IdentityHub, StaticSecretsProvider, ValidationFailed
+from identity_hub import IdentityHub, ValidationFailed
 from identity_hub.clock import FakeClock
 from identity_hub.events import EventDraft
 from identity_hub.metrics import RollupMetricsBuffer
@@ -51,7 +51,6 @@ async def _hub(**options: Any) -> tuple[IdentityHub, FakeClock, Any]:
     clock = FakeClock(START)
     hub = IdentityHub(
         store=MemoryStore(),
-        secrets=StaticSecretsProvider({"k": bytes(range(32))}, "k"),
         services=[make_service("svc")],
         clock=clock,
         **options,
@@ -231,7 +230,6 @@ async def test_user_transport_is_not_closed_and_hub_is_a_context_manager() -> No
     clock = FakeClock(START)
     hub = IdentityHub(
         store=MemoryStore(),
-        secrets=StaticSecretsProvider({"k": bytes(range(32))}, "k"),
         services=[make_service("svc")],
         clock=clock,
         telegram_transport=transport,

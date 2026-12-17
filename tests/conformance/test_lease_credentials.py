@@ -14,7 +14,6 @@ from tests.fixtures.services import FAKE_TG
 from identity_hub import IdentityCreate, IdentityHub, SecretRef, SpaceHandle
 from identity_hub.clock import FakeClock
 from identity_hub.errors import LeaseLost
-from identity_hub.read.events import EventFilters
 
 pytestmark = [pytest.mark.conformance]
 
@@ -74,7 +73,7 @@ async def test_lease_reads_credential_by_kind(hub_under_test: IdentityHub, space
         await lease.credential("api_key", "trading")
 
 
-async def test_reveal_credential_by_kind_is_audited(hub_under_test: IdentityHub, space: SpaceHandle) -> None:
+async def test_reveal_credential_by_kind(hub_under_test: IdentityHub, space: SpaceHandle) -> None:
     identity_id = await _setup(hub_under_test, space)
 
     value = await space.secrets.reveal(
@@ -82,10 +81,4 @@ async def test_reveal_credential_by_kind_is_audited(hub_under_test: IdentityHub,
     )
 
     assert value == {"secret": "s-trading"}
-    page = await space.admin.event_page(
-        filters=EventFilters(type="identity.secret.revealed", identity_id=identity_id)
-    )
-    (event,) = page.items
-    assert (event.data["kind"], event.data["name"]) == ("api_key", "trading")
-    assert "s-trading" not in repr(event)
     assert str(SecretRef.credential("api_key", "trading")) == "credential:api_key/trading"

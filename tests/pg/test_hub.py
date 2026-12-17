@@ -11,7 +11,6 @@ from identity_hub.errors import NotFound, SpaceMismatch, ValidationFailed
 from identity_hub.hub import IdentityHub, SpaceHandle
 from identity_hub.postgres.models import ServiceRecord, SpaceRecord
 from identity_hub.postgres.store import PgTx
-from tests.conftest import TEST_KEYS
 from tests.fixtures.services import FAKE_TG
 
 pytestmark = pytest.mark.pg
@@ -42,11 +41,9 @@ async def test_service_lookup(hub: IdentityHub) -> None:
         hub.service("nope")
 
 
-def test_hub_requires_keys_and_storage(sessionmaker: async_sessionmaker[AsyncSession]) -> None:
-    with pytest.raises(ValidationFailed):
-        IdentityHub(sessionmaker, None)
-    with pytest.raises(ValidationFailed):
-        IdentityHub(None, None)
+def test_hub_requires_storage() -> None:
+    with pytest.raises(ValidationFailed, match="sessionmaker"):
+        IdentityHub()
 
 
 async def test_space_created_once_with_custom_id(
@@ -55,18 +52,12 @@ async def test_space_created_once_with_custom_id(
     custom = new_id()
     first = await hub.space("alpha", "Alpha", space_id=custom, create=True).ref()
     assert first.id == custom
-    again = await IdentityHub(sessionmaker, _keys(), []).space("alpha").ref()
+    again = await IdentityHub(sessionmaker).space("alpha").ref()
     assert again == first
     with pytest.raises(SpaceMismatch):
-        await IdentityHub(sessionmaker, _keys(), []).space("alpha", space_id=new_id()).ref()
+        await IdentityHub(sessionmaker).space("alpha", space_id=new_id()).ref()
     async with sessionmaker() as s:
         assert (await s.execute(select(func.count()).select_from(SpaceRecord))).scalar_one() == 1
-
-
-def _keys() -> object:
-    from identity_hub.crypto import StaticSecretsProvider
-
-    return StaticSecretsProvider(TEST_KEYS, "k1")
 
 
 async def test_own_transaction_sets_space_config(space: SpaceHandle) -> None:

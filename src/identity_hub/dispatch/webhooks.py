@@ -20,7 +20,6 @@ from pydantic import BaseModel, SecretStr
 from identity_hub._ids import new_id
 from identity_hub._space import logger
 from identity_hub.api._base import Namespace
-from identity_hub.crypto import associated_data
 from identity_hub.dispatch.outbound import (
     Resolver,
     create_client,
@@ -32,6 +31,8 @@ from identity_hub.dispatch.outbound import (
     url_log_masks,
 )
 from identity_hub.domain.data import validate_json_payload
+from identity_hub.domain.payloads import payload_dict
+from identity_hub.domain.redaction import redact_outbound
 from identity_hub.enums import Severity
 from identity_hub.errors import NotFound, ValidationFailed, describe_error
 from identity_hub.events import Event, matches_any, severity_at_least, spec_of
@@ -289,9 +290,7 @@ class Webhooks(Namespace):
         if not secret.get_secret_value():
             raise ValidationFailed("секрет вебхука не может быть пустым")
         endpoint_id = id or new_id()
-        payload = self.space.hub._seal_stored_model(
-            _WebhookSecrets(current=secret), associated_data("ih_webhook_endpoints", endpoint_id)
-        )
+        payload = payload_dict(_WebhookSecrets(current=secret))
         async with self.space._tx() as tx:
             row = await tx.insert_webhook_endpoint(
                 NewWebhookEndpoint(
@@ -348,19 +347,13 @@ class Webhooks(Namespace):
             row = await tx.get_webhook_endpoint(endpoint_id)
             if row is None:
                 raise NotFound("webhook endpoint", endpoint_id)
-            current = self.space.hub._open_stored_model(
-                _WebhookSecrets,
-                row.secret,
-                associated_data("ih_webhook_endpoints", endpoint_id),
-            )
+            current = _WebhookSecrets.model_validate(row.secret)
             rotated = _WebhookSecrets(
                 current=secret,
                 previous=current.current,
                 previous_until=self.space.hub.clock.now() + overlap,
             )
-            payload = self.space.hub._seal_stored_model(
-                rotated, associated_data("ih_webhook_endpoints", endpoint_id)
-            )
+            payload = payload_dict(rotated)
             if not await tx.update_webhook_secret(endpoint_id, payload):
                 raise NotFound("webhook endpoint", endpoint_id)
 
@@ -381,11 +374,7 @@ class Webhooks(Namespace):
         if row is None:
             raise NotFound("webhook endpoint", endpoint_id)
         validate_webhook_url(row.url, dev_hosts=self.space.hub.webhook_dev_hosts)
-        secrets = self.space.hub._open_stored_model(
-            _WebhookSecrets,
-            row.secret,
-            associated_data("ih_webhook_endpoints", endpoint_id),
-        )
+        secrets = _WebhookSecrets.model_validate(row.secret)
         body = json.dumps(
             {
                 "type": "identity_hub.webhook.test",
@@ -524,7 +513,10 @@ class WebhookDispatcher:
         try:
             secrets = self._active_secrets(attempt.endpoint_id, attempt.secret)
             body = json.dumps(
-                attempt.event.to_dict(), ensure_ascii=False, separators=(",", ":"), sort_keys=True
+                redact_outbound(attempt.event.to_dict()),
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
             ).encode()
             timestamp = int(self.hub.clock.now().timestamp())
             with masked_in_logs(*url_log_masks(attempt.url)):
@@ -557,11 +549,7 @@ class WebhookDispatcher:
         return reachable
 
     def _active_secrets(self, endpoint_id: UUID, payload: Any) -> list[SecretStr]:
-        secrets = self.hub._open_stored_model(
-            _WebhookSecrets,
-            payload,
-            associated_data("ih_webhook_endpoints", endpoint_id),
-        )
+        secrets = _WebhookSecrets.model_validate(payload)
         result = [secrets.current]
         now = self.hub.clock.now()
         if secrets.previous is not None and secrets.previous_until is not None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from identity_hub import IdentityCreate, IdentityHub, StaticSecretsProvider
+from identity_hub import IdentityCreate, IdentityHub
 from identity_hub.api.identities import Page
 from identity_hub.read.search import COUNT_LIMIT
 from identity_hub.testing import MemoryStore, make_service
@@ -14,9 +14,7 @@ pytestmark = pytest.mark.unit
 
 async def test_page_total_is_capped_and_count_is_exact() -> None:
     svc = make_service("svc")
-    hub = IdentityHub(
-        store=MemoryStore(), secrets=StaticSecretsProvider({"k": bytes(range(32))}, "k"), services=[svc]
-    )
+    hub = IdentityHub(store=MemoryStore(), services=[svc])
     await hub.start()
     space = hub.space("s", "S", create=True)
     created = COUNT_LIMIT + 2

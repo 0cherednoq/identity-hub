@@ -37,7 +37,7 @@ def _types() -> tuple[type[Any], type[Any], type[Exception], type[Any]]:
 
 
 class HubSessionStore(Generic[TValue]):
-    """eazy SessionStore using the encrypted session slot of one active lease.
+    """eazy SessionStore using the session slot of one active lease.
 
     The store neither acquires nor releases the lease. Keys are created by :meth:`key` and bind
     every operation to this lease's identity plus one session slot.

@@ -45,7 +45,6 @@ __all__ = [
     "ProbeContext",
     "ProbeResult",
     "Probes",
-    "SecretsProvider",
     "SessionRefresher",
     "StandingProbe",
     "VerificationProbe",
@@ -399,18 +398,6 @@ class _MappingClassifier:
 
 
 # ---------------------------------------------------------------- секреты, события, импорт
-
-
-class SecretsProvider(Protocol):
-    """Источник мастер-ключей (S-4). Ключи — 32 байта (AES-256)."""
-
-    def keys(self) -> Mapping[str, bytes]:
-        """Все известные KEK по key_id (включая старые — для расшифровки после ротации)."""
-        ...
-
-    def active_key_id(self) -> str:
-        """KEK, которым шифруются новые записи."""
-        ...
 
 
 class FileImporter(Protocol):

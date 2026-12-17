@@ -33,7 +33,6 @@ from identity_hub import (
     Quota,
     Service,
     Standing,
-    StaticSecretsProvider,
     VerificationMode,
     VerificationSpec,
 )
@@ -135,7 +134,6 @@ async def run_walkthrough() -> WalkthroughResult:
     result = WalkthroughResult()
     hub = IdentityHub(
         store=MemoryStore(),
-        secrets=StaticSecretsProvider({"example": bytes(range(32))}, active="example"),
         services=[SERVICE],
     )
     await hub.start()

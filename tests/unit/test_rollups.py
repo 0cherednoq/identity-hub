@@ -3,7 +3,6 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 from identity_hub.clock import FakeClock
-from identity_hub.crypto import StaticSecretsProvider
 from identity_hub.hub import IdentityHub
 from identity_hub.rollups import BucketSize, RollupDelta, bucket_start
 from identity_hub.testing import MemoryStore
@@ -15,11 +14,9 @@ def _hub(start: datetime | None = None) -> tuple[IdentityHub, FakeClock, MemoryS
     clock = FakeClock(start)
     store = MemoryStore(clock)
     hub = IdentityHub(
-        secrets=StaticSecretsProvider({"test": b"0123456789abcdef0123456789abcdef"}, "test"),
         services=[FAKE_EXCHANGE],
         store=store,
         clock=clock,
-        strict_events=True,
     )
     return hub, clock, store
 

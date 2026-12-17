@@ -124,7 +124,7 @@ async def test_reveal_and_lease_do_not_bump_revision(space: SpaceHandle) -> None
 
     assert await _revision(space, created.id) == revision
     events = await _events_of(space, created.id)
-    assert {"identity.secret.revealed", "lease.acquired", "lease.released"} <= {e.type for e in events}
+    assert {"lease.acquired", "lease.released"} <= {e.type for e in events}
     assert all(e.revision == revision for e in events)
 
 
@@ -168,5 +168,5 @@ def test_aggregate_flag_in_catalog() -> None:
     aggregate = {t for t, spec in CATALOG.items() if spec.aggregate}
 
     assert "identity.updated" in aggregate and "session.saved" in aggregate
-    assert not {"identity.secret.revealed", "identity.quota.exhausted", "identity.state.drift"} & aggregate
+    assert not {"identity.quota.exhausted", "identity.state.drift"} & aggregate
     assert not {t for t in aggregate if t.startswith(("lease.", "operation.", "proxy."))}

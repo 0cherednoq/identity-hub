@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from identity_hub._ids import new_id
-from identity_hub.events import EventDraft, SecretLeak
+from identity_hub.events import EventDraft
 from identity_hub.hub import SpaceHandle
 from identity_hub.postgres.models import EventRecord, IdentityRecord
 from identity_hub.postgres.store import NOTIFY_CHANNEL
@@ -94,11 +94,11 @@ async def test_journal_only_events_and_severity(
     assert capacity.severity == "critical"
 
 
-async def test_secrets_never_reach_journal(space: SpaceHandle) -> None:
-    await space.ref()
-    with pytest.raises(SecretLeak):
-        async with space._tx() as tx:
-            await space._emit(tx, EventDraft("identity.updated", actor="w", data={"password": "x"}))
+async def test_event_values_are_kept_in_journal(space: SpaceHandle) -> None:
+    async with space._tx() as tx:
+        await space._emit(tx, EventDraft("identity.updated", actor="w", data={"reason": "http://u:p@host"}))
+    (event,) = (await space.admin.event_page()).items
+    assert event.data == {"reason": "http://u:p@host"}
 
 
 @pytest.mark.skipif(

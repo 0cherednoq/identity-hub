@@ -5,22 +5,22 @@
 а не тихий ответ «уже выполнено».
 
 Канонический JSON: ключи отсортированы, UUID и перечисления — строками, время — UTC ISO 8601,
-`OMITTED` (поле не передано) отличается от `None`. Секреты в fingerprint не входят никогда:
-`SecretStr`, `SecretValue` и `bytes` отвергаются.
+`OMITTED` (поле не передано) отличается от `None`.
+`SecretStr` и `bytes` явно преобразуются перед вычислением отпечатка.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Final
 from uuid import UUID
 
 from pydantic import SecretBytes, SecretStr
+
+from identity_hub.domain.fingerprint import sha256
 
 __all__ = [
     "FINGERPRINT_VERSION",
@@ -29,10 +29,8 @@ __all__ = [
     "OMITTED",
     "OPERATION_FAMILY",
     "SECRETS_FAMILY",
-    "KeyedFingerprint",
     "canonical_json",
     "fingerprint",
-    "keyed_fingerprint",
     "namespace",
 ]
 
@@ -83,10 +81,7 @@ def _canonical(value: Any) -> Any:
         if value.tzinfo is None:
             raise TypeError("время без часового пояса не входит в канонический JSON")
         return value.astimezone(UTC).isoformat(timespec="microseconds")
-    if (
-        isinstance(value, SecretStr | SecretBytes | bytes | bytearray)
-        or type(value).__name__ == "SecretValue"
-    ):
+    if isinstance(value, SecretStr | SecretBytes | bytes | bytearray):
         raise TypeError("секрет не может входить в fingerprint команды")
     if isinstance(value, Mapping):
         result: dict[str, Any] = {}
@@ -113,50 +108,13 @@ def canonical_json(value: Any) -> str:
 def fingerprint(operation: str, payload: Mapping[str, Any]) -> str:
     """SHA-256 канонической команды (версия `FINGERPRINT_VERSION`), hex."""
     body = canonical_json({"v": FINGERPRINT_VERSION, "operation": operation, "payload": payload})
-    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+    return sha256(body)
 
 
-@dataclass(frozen=True, slots=True)
-class KeyedFingerprint:
-    """Отпечаток команды с секретами (D-208): активным ключом отпечатков и прежними ключами кольца.
-
-    Секреты входят в отпечаток только HMAC-тегами; ни секретов, ни тегов в repr нет.
-    """
-
-    fingerprint: str
-    key_id: str
-    alternates: tuple[tuple[str, str], ...] = field(default=(), repr=False)
-
-    def for_key(self, key_id: str | None) -> str | None:
-        """Отпечаток той же команды ключом `key_id`; `None` — такого ключа в кольце нет."""
-        if key_id is None or key_id == self.key_id:
-            return self.fingerprint
-        return dict(self.alternates).get(key_id)
-
-
-def keyed_fingerprint(
-    operation: str,
-    payload: Mapping[str, Any],
-    secrets: Mapping[str, Any],
-    *,
-    tags: Callable[[str], Mapping[str, str]],
-    active_key_id: str,
-) -> KeyedFingerprint:
-    """Отпечаток команды, где каждое секретное поле заменено HMAC-тегом (IMP-04, D-208).
-
-    `tags(value)` — теги значения всеми ключами кольца отпечатков (`FingerprintKeyring.tags`).
-    Несекретная часть `payload` входит в отпечаток как в `fingerprint`.
-    """
-    by_key: dict[str, dict[str, str]] = {}
-    for name in sorted(secrets):
-        value = canonical_json({"operation": operation, "field": name, "value": secrets[name]})
-        for key_id, tag in tags(value).items():
-            by_key.setdefault(key_id, {})[name] = tag
-    if not secrets:
-        by_key = {active_key_id: {}}
-    prints = {
-        key_id: fingerprint(operation, {**payload, "secret_tags": field_tags})
-        for key_id, field_tags in by_key.items()
+def command_fingerprint(operation: str, payload: Mapping[str, Any], secrets: Mapping[str, Any]) -> str:
+    """Отпечаток команды с SHA-256 от каждого значения доступа."""
+    tags = {
+        name: sha256(canonical_json({"operation": operation, "field": name, "value": value}))
+        for name, value in secrets.items()
     }
-    alternates = tuple(sorted((k, v) for k, v in prints.items() if k != active_key_id))
-    return KeyedFingerprint(prints[active_key_id], active_key_id, alternates)
+    return fingerprint(operation, {**payload, "secret_tags": tags})

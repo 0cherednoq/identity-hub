@@ -1,7 +1,7 @@
 # 5. Вход и сессии
 
 Сессия — то, что позволяет работать с платформой без повторного входа: `auth_key` Telegram,
-cookie, OAuth-токен. Она хранится зашифрованной в слоте (по умолчанию `default`) по схеме
+cookie, OAuth-токен. Она хранится в слоте (по умолчанию `default`) по схеме
 `Service.session`. Регион `auth` показывает, есть ли рабочая сессия.
 
 `default` — канонический активный слот. Только `auth/default` определяет глобальное состояние
@@ -182,7 +182,7 @@ class TgAuthenticator:
             raise LoginChallenge(
                 kind="sms_code",
                 hint="Код из SMS",
-                context={"phone_code_hash": sent.phone_code_hash},   # шифруется
+                context={"phone_code_hash": sent.phone_code_hash},
                 expires_in=timedelta(minutes=5),                      # по умолчанию 1 час
             )
 
@@ -223,7 +223,7 @@ sequenceDiagram
     Hub->>Auth: login(ctx)
     Auth->>Pl: send_code(phone)
     Auth-->>Hub: raise LoginChallenge("sms_code", context)
-    Hub->>Hub: challenge сохранён (зашифрован), auth → challenge
+    Hub->>Hub: challenge сохранён, auth → challenge
     Hub-->>App: "challenged" + событие identity.challenge.opened
     Hub-->>Op: уведомление / вебхук
     Op->>App: код 12345
@@ -269,8 +269,8 @@ outcome = await space.auth.answer_challenge(UUID(challenge["id"]), "12345", acto
 - **Сброс входа оператором.** Override или команда, переводящие `auth` из `challenge` или
   `logging_in`, закрывают открытый challenge: следующий `login` задаст вопрос заново, ответ на
   старый challenge отклоняется.
-- **Ответ на challenge** (SMS-код, пароль 2FA) хранится зашифрованным только пока challenge
-  открыт; при закрытии шифртекст стирается.
+- **Ответ на challenge** (SMS-код, пароль 2FA) хранится только пока challenge
+  открыт; при закрытии значение стирается.
 - **Занятый аккаунт.** `login` аккаунта, который уже входит или арендован, сразу бросает
   `LeaseUnavailable`. `ctx.linked(role)` ждёт занятый связанный аккаунт не дольше остатка
   основной аренды.
@@ -345,7 +345,7 @@ if response.status == "USER_BANNED":
 
 ```python
 async with pool.lease(for_operation="read_channel") as lease:
-    session = await lease.session()             # расшифрованная модель или None
+    session = await lease.session()             # модель или None
     client = make_client(session, proxy=lease.proxy.reveal() if lease.proxy else None)
     ...
     await lease.save_session(session.model_copy(update={"dc_id": client.dc_id}))

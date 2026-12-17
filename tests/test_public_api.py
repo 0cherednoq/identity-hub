@@ -213,7 +213,6 @@ HUB_PUBLIC = {
     "maintenance",
     "workers",
     "doctor",
-    "equivalence_tag",
     "metrics",
     "lease_log_sink",
     "flush_lease_losses",
@@ -225,7 +224,6 @@ HUB_PUBLIC = {
     "admin_base_url",
     "db_schema",
     "proxy_health",
-    "strict_events",
     "redact_refs_in_events",
     "webhook_dev_hosts",
     "webhook_policy",
@@ -234,17 +232,24 @@ HUB_PUBLIC = {
 
 
 def test_hub_public_surface_is_fixed_and_documented() -> None:
-    """R1-29: контракт хаба — явный список; хранилище, шифрование и служебные объекты приватны."""
-    from identity_hub import StaticSecretsProvider
+    """R1-29: Контракт хаба фиксирует публичные имена."""
+
     from identity_hub.testing import MemoryStore
 
-    hub = IdentityHub(store=MemoryStore(), secrets=StaticSecretsProvider({"k": b"\x01" * 32}, "k"))
+    hub = IdentityHub(store=MemoryStore())
     public = {name for name in dir(hub) if not name.startswith("_")}
 
     assert public == HUB_PUBLIC
     for internal in ("store", "envelope", "import_runner", "metric_rollups", "rollups", "state_snapshots"):
-        assert not hasattr(hub, internal)  # R2-S10: расшифровка в обход аудита недоступна
+        assert not hasattr(hub, internal)
     assert hub.sessionmaker is None and hub.webhook_policy.max_failures > 0
 
     guide = (ROOT / "docs" / "guide" / "api.md").read_text(encoding="utf-8")
     assert [name for name in sorted(HUB_PUBLIC) if f"`hub.{name}" not in guide] == []
+
+
+def test_access_exports_are_allowlisted_and_documented() -> None:
+    names = {"AccessDetail", "AccessSummary", "CredentialAccess", "SessionAccess", "SessionSummary"}
+    assert names <= set(identity_hub.__all__)
+    guide = (ROOT / "docs" / "guide" / "api.md").read_text(encoding="utf-8")
+    assert all(f"`{name}`" in guide for name in names)

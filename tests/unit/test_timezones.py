@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import pytest
 
-from identity_hub.crypto import StaticSecretsProvider
 from identity_hub.errors import ValidationFailed
 from identity_hub.hub import IdentityHub
 from identity_hub.testing import MemoryStore
@@ -10,7 +9,6 @@ from identity_hub.testing import MemoryStore
 
 def _hub(timezone: str) -> IdentityHub:
     return IdentityHub(
-        secrets=StaticSecretsProvider({"k1": b"1" * 32}, "k1"),
         store=MemoryStore(),
         timezone=timezone,
     )

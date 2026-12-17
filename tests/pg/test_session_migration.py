@@ -63,7 +63,7 @@ async def test_statuses_mapped_and_ciphertext_kept(db: AsyncEngine, schema: str)
     await migrate(db, db_schema=schema, revision="0022")
     await _seed(db, schema)
 
-    await migrate(db, db_schema=schema)
+    await migrate(db, db_schema=schema, revision="0023")
 
     async with db.connect() as conn:
         rows = {
@@ -88,7 +88,7 @@ async def test_statuses_mapped_and_ciphertext_kept(db: AsyncEngine, schema: str)
 async def test_downgrade_keeps_current_records(db: AsyncEngine, schema: str) -> None:
     await migrate(db, db_schema=schema, revision="0022")
     identity_id = await _seed(db, schema)
-    await migrate(db, db_schema=schema)
+    await migrate(db, db_schema=schema, revision="0023")
     async with db.begin() as conn:  # отозванная запись истории
         await conn.execute(
             text(

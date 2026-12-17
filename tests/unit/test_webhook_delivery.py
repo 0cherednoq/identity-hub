@@ -12,7 +12,7 @@ import pytest
 import respx
 from pydantic import SecretStr
 
-from identity_hub import IdentityHub, StaticSecretsProvider, ValidationFailed
+from identity_hub import IdentityHub, ValidationFailed
 from identity_hub.dispatch.webhooks import WebhookDispatcher, WebhookPolicy
 from identity_hub.events import EventDraft
 from identity_hub.testing import MemoryStore
@@ -26,7 +26,6 @@ FAST = "https://fast.example.test/hook"
 
 async def _hub(policy: WebhookPolicy) -> IdentityHub:
     hub = IdentityHub(
-        secrets=StaticSecretsProvider({"k1": b"\x33" * 32}, "k1"),
         services=[FAKE_TG],
         store=MemoryStore(),
         webhooks=policy,

@@ -13,7 +13,6 @@ from tests.fixtures.services import FAKE_TG
 
 from identity_hub import IdentityCreate, IdentityHub, SpaceHandle, ValidationFailed
 from identity_hub.clock import FakeClock
-from identity_hub.crypto import credential_associated_data
 
 pytestmark = [pytest.mark.conformance]
 
@@ -63,12 +62,9 @@ async def test_several_credentials_of_one_kind(hub_under_test: IdentityHub, spac
     hub_under_test.register_service(replace(FAKE_TG, name="fake_keys", credential_kinds={"api_key": ApiKey}))
     await hub_under_test.start()
     identity_id = await _identity(space, "fake_keys")
-    envelope = hub_under_test._envelope
 
     for name, secret in (("trading", "s-trade"), ("readonly", "s-read")):
-        payload = envelope.seal_model(
-            ApiKey(secret=SecretStr(secret)), credential_associated_data(identity_id, "api_key", name)
-        )
+        payload = {"secret": secret}
         async with space._tx() as tx:
             await tx.put_credential(identity_id, "api_key", name, payload, public_value={"key_id": name})
 
@@ -86,9 +82,7 @@ async def test_several_credentials_of_one_kind(hub_under_test: IdentityHub, spac
     }
     assert all(row.lifecycle == "active" and row.revision == 1 for row in rows)
     assert found is not None
-    opened = envelope.open_model(
-        ApiKey, found[0], credential_associated_data(identity_id, "api_key", "readonly")
-    )
+    opened = ApiKey.model_validate(found[0])
     assert opened.secret.get_secret_value() == "s-read"
     assert "s-read" not in repr(rows)
 

@@ -8,11 +8,11 @@ Identity, или аккаунт, — учётная запись во внешн
 
 Чтение возвращает лёгкий DTO `Identity` без секретов: `id`, `service`, `external_ref`,
 регионы (`lifecycle`, `standing`, `auth`, `availability`), `verified_factors`, `tags`,
-`labels`, `profile` (открытая часть), `attributes`, `note`, `revision`, `created_at`,
+`labels`, `profile`, `attributes`, `note`, `revision`, `created_at`,
 `updated_at`.
 
 `revision` — число команд, изменивших аккаунт: у нового аккаунта 1, каждая команда изменения
-добавляет 1, сколько бы событий она ни записала. Захват аренды, операции и раскрытие секрета
+добавляет 1, сколько бы событий она ни записала. Захват аренды и операции
 ревизию не меняют, команда без реальных изменений — тоже. Ту же ревизию несут события команды
 ([События](10-events.md#событие)) и колонка `hub.read.identities.c.revision`.
 
@@ -20,10 +20,8 @@ Identity, или аккаунт, — учётная запись во внешн
 
 `secrets.replace_credentials` и `secrets.replace_session` принимают `idempotency_key`. Повтор с
 тем же ключом и теми же данными ничего не пишет (нет второго события и новой ревизии), с другими
-данными — `IdempotencyConflict`. Секрет в ключ не попадает: отпечаток команды строится по его
-HMAC-тегу ключом отпечатков (`D-208`). Ключ живёт `Retention.operation_keys`; после ротации ключа
-отпечатков повтор сверяется прежним ключом, а если его убрали из конфигурации раньше срока —
-`SecretConfigurationError`.
+данными — `IdempotencyConflict`. Отпечаток команды учитывает SHA-256 от значения доступа.
+Ключ живёт `Retention.operation_keys`.
 
 ```python
 await space.secrets.replace_credentials(
@@ -275,8 +273,8 @@ report.merge_details                  # что MERGE добавил или на�
   `verify_sessions=True` новая сессия не считается рабочей: `auth` аккаунта становится
   `no_session`, пока её не подтвердит вход или проба.
 - `MERGE` добавляет недостающие значения, но не меняет `lifecycle`, `standing` и `auth`.
-  Credentials дедуплицируются по `(kind, HMAC значения)`; если входное имя занято другой
-  парой, импорт создаёт стабильное имя `import-…`. Для сессии дедуп — `(slot, HMAC значения)`.
+  Credentials дедуплицируются по `(kind, SHA-256 значения)`; если входное имя занято другой
+  парой, импорт создаёт стабильное имя `import-…`. Для сессии дедуп — `(slot, SHA-256 значения)`.
   Другая активная сессия по умолчанию сохраняется (`merge_sessions="keep"`); `"replace"`
   всегда создаёт новую ревизию, а при `invalidated` замена выполняется и в режиме `keep`.
   Полный дубль попадает в `skipped`, аккаунт с добавленными данными — в `updated`.
@@ -287,9 +285,9 @@ report.merge_details                  # что MERGE добавил или на�
 - Пачка, в которой есть созданные или обновлённые аккаунты, порождает событие
   `identity.imported` (`count`, `updated`, `skipped`).
 - `space.imports.stage(...)` — фоновый импорт до 10 000 записей: данные сохраняются
-  зашифрованными, обрабатывает их диспетчер. Состояние — `imports.get(run_id)`, отмена —
-  `imports.cancel(run_id)`. Если запись не удалось расшифровать (мастер-ключ убран до ротации),
-  прогон завершается `failed` с кодом `staged_payload_unreadable`, а запись остаётся в БД.
+  в JSON и обрабатываются диспетчером. Состояние — `imports.get(run_id)`, отмена —
+  `imports.cancel(run_id)`.
+
   Прогоны пространств независимы: сбой одного не задерживает остальные. Запись, обработка
   которой падает с непредвиденной ошибкой, повторяется после истечения захвата и на третьей
   попытке помечается `failed` (`staged_item_failed`); прогон при этом доходит до конца.
@@ -407,46 +405,9 @@ await space.identities.delete(identity_id, actor="ops", revoke=True)
 
 ## Секреты
 
-| Данные | Хранение |
-|---|---|
-| credentials, сессии и staged-импорт | JSON в `payload` по умолчанию; AES-256-GCM при `secret_storage="encrypted"` |
-| evidence, прокси, challenge, секреты webhooks/уведомлений | тот же выбранный режим хранения |
-| profile | открыто; закрытая часть при `profile_encrypted=True` следует выбранному режиму |
-| attributes, labels, tags, note | открыто |
-
-Формат всех новых секретов выбирается один раз при создании хаба:
-
-```python
-hub = IdentityHub(...)                              # plaintext по умолчанию
-hub = IdentityHub(..., secret_storage="encrypted") # явное envelope-шифрование
-```
-
-Чтение определяет формат каждой строки, поэтому во время перевода одна база может содержать оба
-варианта. Мастер-ключ обязателен и в `plaintext`: он нужен для защищённых отпечатков значений
-и прокси, хотя сами payload в этом режиме читаются из дампа базы.
-
-В PostgreSQL открытые значения находятся в колонках `payload` соответствующих таблиц
-(`profile_payload`, `evidence_payload` и `context_payload` для именованных групп). Например:
-
-```sql
-SELECT payload->>'password' FROM ih_credentials WHERE identity_id = :identity_id;
-```
-
-Не выдавайте роли приложения `SELECT` на эти таблицы без необходимости: read-схема хаба их не
-экспортирует. Право чтения таблиц или дампа базы в режиме `plaintext` означает доступ ко всем
-паролям, cookie, прокси и токенам интеграций. Для защиты всех этих данных явно выберите
-`secret_storage="encrypted"`.
-
-Перевод существующих строк выполняется короткими атомарными пачками и безопасен при повторе:
-
-```bash
-identity-hub secrets convert --to plaintext --batch 500
-identity-hub secrets convert --to encrypted --space production --batch 500
-```
-
-То же из кода: `await hub.doctor.convert_secrets(to="plaintext", space=None, batch=500)`.
-Команда не меняет версии credentials, ревизии сессий и доменные события аккаунтов; она пишет
-только аудит `admin.secrets.converted` с целевым форматом и числом строк.
+Credentials, сессии, профиль, прокси, evidence, challenge, данные импорта и токены интеграций
+хранятся открыто. Доступом к PostgreSQL и резервным копиям управляет приложение. Кто может
+читать эти таблицы или дамп, получает доступ к паролям, cookie и токенам.
 
 ```python
 # 1. Под арендой — основной путь для воркеров
@@ -456,15 +417,24 @@ async with pool.lease() as lease:
 
 # 2. В Authenticator / Probes — через ctx.credentials(), ctx.session()
 
-# 3. Вне аренды — метаданные без значений и раскрытие с аудитом
-card = await space.secrets.describe(identity_id)        # есть ли credentials, какие слоты сессий
+# 3. Вне аренды
 from identity_hub import SecretRef
-data = await space.secrets.reveal(identity_id, SecretRef.CREDENTIALS, actor="admin:ivan", reason="миграция")
-data = await space.secrets.reveal(identity_id, SecretRef.session("web"), actor="admin:ivan", reason="миграция")
+
+page = await space.secrets.access_page(identity_ids)
+detail = await space.secrets.access(identity_id)
+card = await space.secrets.describe(identity_id)
+data = await space.secrets.reveal(identity_id, SecretRef.session("web"))
 ```
 
-Каждое раскрытие пишет событие `identity.secret.revealed` в той же транзакции. `actor` и `reason`
-обязательны и непусты: без автора и причины секрет не раскрывается.
+В списке до 500 аккаунтов `access_page` выбирает credentials вида `default`: сначала
+годную проверенную запись, затем годную непроверенную, затем первую из оставшихся. В каждой
+группе имя `default` идёт первым, затем записи упорядочены по времени создания и UUID.
+Отозванные записи исключены. Логин и пароль берутся из выбранной записи. По текущим сессиям
+возвращаются слот, состояние, срок и число cookie для браузерных сессий.
+
+`access` возвращает каждую запись credentials и всю историю сессий со значениями.
+Состояния записей — `valid`, `unverified`, `rejected`, `expired`, `disabled`; сессии
+могут быть также `invalidated`. Отозванные записи в карточке имеют состояние `disabled`.
 
 `secrets.replace_credentials()` по умолчанию меняет только credentials: регион `auth`, его код и
 сохранённые сессии остаются прежними. После замены можно сразу запустить `auth.login()`. Если
@@ -588,14 +558,13 @@ async with space.pools.define("exchange", service=EXCHANGE).lease() as lease:
 `active_session` нет: у каждого слота уже одна текущая пригодная сессия, доступная через
 `session(slot)`.
 
-`lease.credentials()` по-прежнему отдаёт запись `default`. Раскрытие пишет
-`identity.secret.revealed` с видом и именем записи, но без значения.
+`lease.credentials()` отдаёт запись с именем `default` вида `default`.
 
-Записи можно передать сразу при создании и импорте (`D-217`): они проверяются и шифруются до
+Записи можно передать сразу при создании и импорте (`D-217`): они проверяются до
 транзакции и пишутся вместе с аккаунтом. Обычный повтор импорта их не меняет; режим `merge`
 добавляет только новое значение и не воскрешает отклонённую или отозванную запись-дубликат.
 `secrets.describe(id).credential_records` перечисляет все записи и отметки валидности без
-секретов и внутренних HMAC-отпечатков. Замена значения сбрасывает прежний отказ.
+секретов и внутренних отпечатков. Замена значения сбрасывает прежний отказ.
 
 ```python
 from identity_hub import CredentialInput

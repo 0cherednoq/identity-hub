@@ -71,8 +71,8 @@ class IdentityRef:
 class Identity:
     """Identity (аккаунт во внешнем сервисе) без секретов.
 
-    `profile` — открытая часть профиля: при `Service.profile_encrypted` только
-    `filterable_profile`. `revision` растёт с каждым событием identity.
+    `profile` — данные профиля.
+    `revision` растёт с каждой командой изменения аккаунта.
     """
 
     id: UUID
@@ -147,7 +147,7 @@ class Page[T]:
 class IdentityCreate:
     """Данные новой identity для `create`, `ensure` и `create_many`.
 
-    Секреты и профиль проверяются схемами сервиса и шифруются до транзакции. `session` —
+    Секреты и профиль проверяются схемами сервиса до транзакции. `session` —
     сокращение для слота `"default"`; вместе с `sessions["default"]` передавать нельзя.
     `links` — роль → id существующей identity (в `create_many` — и создаваемой в той же пачке).
     """

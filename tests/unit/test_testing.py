@@ -22,10 +22,8 @@ def test_make_service_has_work_operation() -> None:
 
 async def test_make_identity_creates_pool_candidate() -> None:
     service = make_service()
-    from identity_hub.crypto import StaticSecretsProvider
 
     hub = IdentityHub(
-        secrets=StaticSecretsProvider({"test": b"\x51" * 32}, "test"),
         services=[service],
         store=MemoryStore(),
     )

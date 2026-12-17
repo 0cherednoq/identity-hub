@@ -17,7 +17,6 @@ from identity_hub import (
     LoginFailure,
     Service,
     SpaceHandle,
-    StaticSecretsProvider,
 )
 from identity_hub.clock import FakeClock
 from identity_hub.read.events import EventFilters
@@ -189,7 +188,6 @@ async def test_acceptance_enqueue_is_one_bulk_call_per_import_batch(
     service = Service(name=f"accept_bulk_{size}", title="Bulk")
     hub = IdentityHub(
         store=store,
-        secrets=StaticSecretsProvider({"k": b"1" * 32}, "k"),
         services=[service],
         clock=clock,
     )

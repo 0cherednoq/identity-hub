@@ -21,17 +21,15 @@ flowchart LR
 ```
 
 ```python
-from identity_hub import EnvSecretsProvider, IdentityHub
+from identity_hub import IdentityHub
 
-hub = IdentityHub(sessionmaker=sessions, secrets=EnvSecretsProvider(), services=[TELEGRAM])
+hub = IdentityHub(sessionmaker=sessions, services=[TELEGRAM])
 await hub.start()                       # синхронизирует сервисы и проверяет схему БД
 space = await hub.spaces.ensure("production", "Production")  # пространство: изоляция данных
 ```
 
-Новые секреты по умолчанию хранятся открыто (`secret_storage="plaintext"`). Явный
-`secret_storage="encrypted"` включает envelope-шифрование для всех секретных хранилищ;
-неизвестное значение отклоняется при создании хаба. Мастер-ключ обязателен в обоих режимах:
-он используется для HMAC-отпечатков и идемпотентности.
+Credentials, сессии и другие значения доступов хранятся открыто.
+
 
 Один `IdentityHub` на процесс. Всё остальное — через пространство `space`: у него нет плоских
 методов, только **неймспейсы** по сущностям.
@@ -40,7 +38,7 @@ space = await hub.spaces.ensure("production", "Production")  # простран�
 |---|---|---|---|
 | `space.identities` | identity | `get`, `find`, `get_by_ref`, `card`, `search`, `list`, `count`, `create`, `ensure`, `create_many`, `update`, `update_many`, `replace_*`, `add_tags`, `remove_tags`, `set_tags`, `set_note`, `delete`, `activate`, `retire`, `set_lifecycle`, `restore_standing`, `ban`, `freeze`, `cool_down`, `observe`, `override`, `unpin` | [Аккаунты](03-accounts.md), [Состояния](04-states.md) |
 | `space.imports` | импорт | `run`, `run_files`, `stage`, `get`, `cancel` | [Аккаунты](03-accounts.md#импорт) |
-| `space.secrets` | credentials, сессии | `describe`, `reveal`, `replace_credentials`, `replace_session`, `verify_credential`, `reject_credential`, `verify_session`, `reject_session` | [Аккаунты](03-accounts.md#секреты) |
+| `space.secrets` | credentials, сессии | `access_page`, `access`, `describe`, `reveal`, `replace_credentials`, `replace_session`, `verify_credential`, `reject_credential`, `verify_session`, `reject_session` | [Аккаунты](03-accounts.md#секреты) |
 | `space.pools` | пул и аренда | `define` → `Pool.lease()` / `Pool.acquire()`; `revoke`, `revoke_lease` | [Аренда](07-leases.md) |
 | `space.proxies` | прокси | `get`, `list`, `url`, `create`, `ensure`, `create_many`, `replace_credentials`, `move`, `delete`, `report_failure`, `report_success`, `recheck`, `recheck_group`, `recheck_due`, `override`, `rebind` | [Прокси](09-proxies.md) |
 | `space.auth` | вход и сетевой verdict сессии | `verify_session`, `adopt_session`, `login`, `login_many`, `answer_challenge` | [Вход](05-login.md) |
@@ -57,8 +55,7 @@ space = await hub.spaces.ensure("production", "Production")  # простран�
 ## Контракт хаба
 
 Публичные члены `IdentityHub` перечислены ниже полностью. Всё остальное — имена с `_`:
-хранилище, шифрование и служебные объекты диспетчера не входят в контракт и могут меняться
-без предупреждения. Расшифровать секрет в обход аренды и аудита через хаб нельзя.
+хранилище и служебные объекты диспетчера могут меняться без предупреждения.
 
 | Член | Назначение |
 |---|---|
@@ -76,8 +73,7 @@ space = await hub.spaces.ensure("production", "Production")  # простран�
 | `hub.dispatcher` | фоновый цикл: `running()`, `run_once(limit=None)`, `drain()` |
 | `hub.maintenance` | обслуживание по расписанию: таймеры и retention |
 | `hub.workers` | фоновые работы одним ядром: `dispatch`, `maintenance`, `reconcile`, `provider_operations`, `acceptance` — у каждой `run_once(limit) -> WorkerRun` |
-| `hub.doctor` | диагностика и починка данных (`check`, `rotate_key`, `convert_secrets`, `plaintext_secrets`; CLI `identity-hub doctor`) |
-| `hub.equivalence_tag(value)` | HMAC-тег значения ключом отпечатков: сравнить чувствительные данные, не храня их (`D-208`) |
+| `hub.doctor` | диагностика и починка данных (`check`, `renormalize`; CLI `identity-hub doctor`) |
 | `hub.metrics` | хук метрик, заданный параметром `metrics` |
 | `hub.lease_log_sink` | обработчик `logging` для записи логов аренды в `ih_lease_logs` |
 | `hub.flush_lease_losses()` | выпустить накопленные события `worker.leases_lost` |
@@ -142,7 +138,7 @@ credential: если сессии нет или она невалидна, вы�
 - credentials: `PasswordCredentials`, `OtpSecret`, `RecoveryCodes`, `ApiKey`, `SigningKey`,
   `OAuthClient`, `OAuth1Client`, `PrivateKeyCredentials`, `ClientCertificate`;
 - инфраструктура конвертеров: `DumpNamespace`, `LoadNamespace`, `FormatLossWarning`.
-- прокси: `ProxyUrl` — маскированный наследник `SecretValue` с клиентскими форматами в `dump`.
+- прокси: `ProxyUrl` — строка URL с клиентскими форматами в `dump`.
 
 JSON — первый канонический формат: `cookies.dump.json()`, `Cookies.load.json(data)` и
 `Cookies.load(data)`. `dump` и `load` — `ClassVar`, поэтому в сериализацию модели не попадают.
@@ -187,7 +183,7 @@ JSON. Неизвестный ввод завершается `ValidationFailed`;
 | `hub.sessionmaker` | фабрика сессий PostgreSQL для своей транзакции и `space.using(session)`; `None` для другого хранилища |
 | `hub.clock`, `hub.retention`, `hub.timezone`, `hub.admin_base_url`, `hub.db_schema` | настройки конструктора, только для чтения |
 | `hub.proxy_health`, `hub.webhook_policy`, `hub.webhook_dev_hosts` | политики прокси и доставки |
-| `hub.strict_events`, `hub.redact_refs_in_events` | режимы очистки событий |
+| `hub.redact_refs_in_events` | маскирование внешних идентификаторов и меток в событиях |
 
 ## Что входит в публичный контракт
 
@@ -202,7 +198,6 @@ JSON. Неизвестный ввод завершается `ValidationFailed`;
 | Коды ошибок `IdentityHubError.code`, `context`, `http_status()` и `exit_code()` | модуль `identity_hub.errors`, коды выхода — [CLI](../cli.md#диагностика-cli) |
 | Read-схема `hub.read` и её версия `READ_SCHEMA_VERSION` | [Интеграции](../integrations.md#read-схема-join-с-таблицами-приложения) |
 | Durable-подписчики, `failure_policy`, `ConsumerCursorExpired` и рецепт внешней проекции | [События](10-events.md#внешняя-read-модель-состояния) |
-| Формат шифртекста в БД (envelope AES-256-GCM, AAD) и ротация ключей | [Секреты](03-accounts.md#секреты), [`rotate-key`](../cli.md#rotate-key) |
 | Команды и коды выхода CLI `identity-hub` | [CLI](../cli.md) |
 | Совместимость кода и схемы БД (`SCHEMA_COMPATIBLE`) | [Обновление без простоя](../integrations.md#обновление-без-простоя) |
 
@@ -213,6 +208,18 @@ JSON. Неизвестный ввод завершается `ValidationFailed`;
 
 Сообщения ошибок, логи и документация — на русском; идентификаторы, коды ошибок, типы событий
 и поля — на английском, их можно разбирать программно.
+
+### Чтение доступов
+
+`space.secrets.access_page(ids)` принимает до 500 уникальных идентификаторов и возвращает
+`dict[UUID, AccessSummary]` для аккаунтов пространства. В `AccessSummary` поле `credential` — выбранный
+`CredentialAccess` с метаданными `record`, состоянием `state` и JSON-значением `value`.
+`login` и `password` берутся из этой записи по `Service.login_field` и `Service.password_field`.
+`credential_count` учитывает все неотозванные записи. `SessionSummary` содержит слот, состояние,
+срок и число cookie для `BrowserSession`.
+
+`space.secrets.access(id)` возвращает `AccessDetail` со всеми `CredentialAccess` и `SessionAccess`,
+включая историю. `SessionAccess` содержит идентификатор записи, слот, состояние, срок и JSON-значение.
 
 ## Значения по умолчанию
 
@@ -243,7 +250,6 @@ JSON. Неизвестный ввод завершается `ValidationFailed`;
 | `limit` | 500 | наибольшая страница `identities.list`/`search` (прокси — 200) |
 | `data.save` | 64 КиБ | JSON записи данных приложения |
 | `MAX_SECRET_BYTES` | 512 КиБ | открытый текст одного секрета |
-| `MAX_ENVELOPE_BYTES` | 1 МиБ | шифртекст одного секрета |
 
 Остальные сроки хранения — поля `Retention`.
 
@@ -436,7 +442,7 @@ await space.proxies.recheck_due(checker)
 `proxy_binding="trusted", proxy_binding_reason="причина доверия"` с непустым actor.
 Это явная административная команда, которая не доказывает валидность аккаунта. Параметры задаёт
 вызывающий код; поле из импортируемого файла не включает этот режим. Фоновый импорт сохраняет
-решение в зашифрованном задании. Дедупликация URL использует режим фактической группы proxy;
+решение в сохранённом задании. Дедупликация URL использует режим фактической группы proxy;
 strict-импорт учитывает резервы и draining. Нехватка места отклоняет соответствующую запись и
 зависимые от неё связи, сохраняя независимые записи пачки.
 
@@ -632,7 +638,7 @@ await space.verifications.review(identity_id, "kyc_id", "approve", actor="admin"
 await space.links.add(tg_id, "recovery_email", mail_id, actor="operator")
 record = await space.data.load(identity_id, "farm.warmup", Warmup)
 
-creds = await space.secrets.reveal(identity_id, SecretRef.CREDENTIALS, actor="admin", reason="...")
+creds = await space.secrets.reveal(identity_id, SecretRef.CREDENTIALS)
 report = await space.imports.run(service=TELEGRAM, records=records, actor="operator")
 ```
 

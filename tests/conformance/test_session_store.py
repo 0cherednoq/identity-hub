@@ -8,7 +8,6 @@ import pytest
 from tests.fixtures.services import TgSession
 
 from identity_hub import IdentityCreate, SpaceHandle
-from identity_hub.crypto import associated_data
 from identity_hub.enums import SessionStatus
 
 pytestmark = [pytest.mark.conformance]
@@ -22,19 +21,14 @@ async def _identity(space: SpaceHandle) -> UUID:
 
 
 def _payload(space: SpaceHandle, identity_id: UUID, key: str, slot: str = "default") -> object:
-    return space.hub._envelope.seal_model(
-        TgSession(auth_key=key),
-        associated_data("ih_sessions", identity_id, slot),  # type: ignore[arg-type]
-    )
+    return {"auth_key": key}
 
 
 async def _current(space: SpaceHandle, identity_id: UUID) -> str:
     async with space._tx(own=True) as tx:
         found = await tx.get_session(identity_id, "default")
     assert found is not None
-    model = space.hub._envelope.open_model(
-        TgSession, found[0], associated_data("ih_sessions", identity_id, "default")
-    )
+    model = TgSession.model_validate(found[0])
     return model.auth_key.get_secret_value()
 
 

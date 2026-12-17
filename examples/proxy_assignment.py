@@ -38,7 +38,6 @@ from identity_hub import (
     RegionIn,
     Service,
     SpaceHandle,
-    StaticSecretsProvider,
 )
 from identity_hub.testing import MemoryStore
 
@@ -184,7 +183,7 @@ async def demonstrate(hub: IdentityHub, client: FakeSite) -> dict[str, Any]:
     pool = space.pools.define("checkers", service="proxy_example_site", holder="manual-checker")
 
     async def check(lease: Lease[Credentials, Session]) -> Verdict:
-        assert lease.proxy is not None  # Передайте lease.proxy.reveal() вашему сетевому клиенту.
+        assert lease.proxy is not None  # Передайте lease.proxy вашему сетевому клиенту.
         return Verdict.VALID
 
     assignment = await manual_check(space, pool, manual, check)
@@ -222,10 +221,8 @@ async def demonstrate(hub: IdentityHub, client: FakeSite) -> dict[str, Any]:
 async def main() -> None:
     client = FakeSite()
     hub = IdentityHub(
-        secrets=StaticSecretsProvider({"demo": b"0123456789abcdef0123456789abcdef"}, "demo"),
         services=[site_service(client)],
         store=MemoryStore(),
-        secret_storage="encrypted",
     )
     await hub.start()
     print(await demonstrate(hub, client))

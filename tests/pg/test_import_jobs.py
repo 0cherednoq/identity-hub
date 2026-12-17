@@ -13,7 +13,7 @@ from identity_hub.postgres.models import IdentityRecord, ImportItemRecord
 pytestmark = pytest.mark.pg
 
 
-async def test_postgres_staging_is_encrypted_and_removed_after_success(
+async def test_postgres_staging_has_values_and_removed_after_success(
     hub: IdentityHub,
     space: SpaceHandle,
     sessionmaker: async_sessionmaker[AsyncSession],
@@ -21,7 +21,7 @@ async def test_postgres_staging_is_encrypted_and_removed_after_success(
     secret = "+380990001111"
     run_id = await space.imports.stage(
         service="fake_tg",
-        source="encrypted.jsonl",
+        source="accounts.jsonl",
         actor="admin:operator",
         labels={"batch": "postgres"},
         records=[
@@ -35,8 +35,8 @@ async def test_postgres_staging_is_encrypted_and_removed_after_success(
 
     async with sessionmaker() as session:
         item = (await session.execute(select(ImportItemRecord))).scalar_one()
-        assert secret.encode() not in item.ciphertext
-        assert b"sensitive staging note" not in item.ciphertext
+        assert item.payload["credentials"]["phone"] == secret
+        assert item.payload["note"] == "sensitive staging note"
 
     assert await hub._import_runner.run_once() == 1
     completed = await space.imports.get(run_id)

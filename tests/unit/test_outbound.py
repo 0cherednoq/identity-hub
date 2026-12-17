@@ -15,7 +15,6 @@ import pytest
 import respx
 from pydantic import SecretStr
 
-from identity_hub.crypto import StaticSecretsProvider
 from identity_hub.dispatch.notifications import TelegramUnavailable
 from identity_hub.dispatch.outbound import (
     ForbiddenTarget,
@@ -267,9 +266,7 @@ async def test_telegram_errors_do_not_keep_httpx_exception() -> None:
 
 @pytest.fixture
 async def hub() -> IdentityHub:
-    hub = IdentityHub(
-        secrets=StaticSecretsProvider({"k1": b"\x33" * 32}, "k1"), services=[FAKE_TG], store=MemoryStore()
-    )
+    hub = IdentityHub(services=[FAKE_TG], store=MemoryStore())
     await hub.start()
     return hub
 
@@ -303,7 +300,6 @@ async def test_dispatcher_client_pins_address_and_takes_proxy_only_from_policy(
 ) -> None:
     monkeypatch.setenv("HTTPS_PROXY", "http://attacker.example:3128")
     plain = IdentityHub(
-        secrets=StaticSecretsProvider({"k1": b"\x33" * 32}, "k1"),
         store=MemoryStore(),
         webhook_dev_hosts=["localhost"],
     )
@@ -314,7 +310,6 @@ async def test_dispatcher_client_pins_address_and_takes_proxy_only_from_policy(
     await client.aclose()
 
     proxied = IdentityHub(
-        secrets=StaticSecretsProvider({"k1": b"\x33" * 32}, "k1"),
         store=MemoryStore(),
         webhooks=WebhookPolicy(proxy="http://egress.example:3128"),
     )

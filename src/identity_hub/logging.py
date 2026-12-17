@@ -18,8 +18,7 @@ from typing import Any
 from uuid import UUID
 
 from identity_hub.context import LeaseContext, current_lease
-from identity_hub.domain.redaction import redact_inline_secrets
-from identity_hub.events.catalog import scrub
+from identity_hub.events.catalog import event_data
 
 __all__ = [
     "LEASE_FIELDS",
@@ -118,7 +117,7 @@ class LeaseLogSink(logging.Handler):
                     identity_id=ctx.identity_id,
                     ts=datetime.fromtimestamp(record.created, UTC),
                     level=record.levelno,
-                    message=redact_inline_secrets(record.getMessage()[:4000]),
+                    message=record.getMessage()[:4000],
                     fields=self._fields(extra),
                 )
             )
@@ -130,7 +129,7 @@ class LeaseLogSink(logging.Handler):
         limit = self.policy.max_field_chars
         fields: dict[str, Any] = {}
         size = 2
-        for key, value in scrub(extra).items():
+        for key, value in event_data(extra).items():
             clipped = _clip(value, limit)
             cost = len(json.dumps({key: clipped}, ensure_ascii=False, default=str).encode()) + 1
             if size + cost > self.policy.max_entry_bytes - len(_TRUNCATED):

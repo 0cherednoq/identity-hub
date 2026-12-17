@@ -18,7 +18,7 @@ from tests.fixtures.api import register
 pytestmark = pytest.mark.pg
 
 
-async def test_update_and_reveal_with_audit(
+async def test_update_and_reveal_without_audit(
     space: SpaceHandle, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
     r = await register(
@@ -42,12 +42,7 @@ async def test_update_and_reveal_with_audit(
 
     async with sessionmaker() as s:
         events = list((await s.execute(select(EventRecord).order_by(EventRecord.id))).scalars())
-    revealed = [e for e in events if e.type == "identity.secret.revealed"]
-    assert [(e.actor, e.data["field"]) for e in revealed] == [
-        ("evgeny", "credentials"),
-        ("evgeny", "session"),
-    ]
-    assert revealed[0].data["reason"] == "поддержка"
+    assert all(e.type != "identity.secret.revealed" for e in events)
     assert any(e.type == "identity.credentials.updated" for e in events)
     assert any(e.type == "identity.session.updated" for e in events)
     assert all("new" not in str(e.data) and e.data.get("auth_key") not in {"K", "K2"} for e in events)

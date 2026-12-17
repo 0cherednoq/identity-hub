@@ -7,9 +7,8 @@ from datetime import UTC, datetime
 
 import pytest
 
-from identity_hub import IdentityCreate, IdentityHub, StaticSecretsProvider
+from identity_hub import IdentityCreate, IdentityHub
 from identity_hub.clock import FakeClock
-from identity_hub.crypto.envelope import EncryptedPayload
 from identity_hub.events import EventDraft
 from identity_hub.testing import MemoryStore, make_service
 
@@ -22,7 +21,6 @@ MARGIN = 3  # запас на загруженную машину
 async def _hub(count: int) -> tuple[IdentityHub, object]:
     clock = FakeClock(datetime(2026, 1, 1, tzinfo=UTC))
     hub = IdentityHub(
-        secrets=StaticSecretsProvider({"k": bytes(range(32))}, "k"),
         services=[make_service("svc")],
         store=MemoryStore(clock),
         clock=clock,
@@ -70,7 +68,7 @@ async def test_failed_transaction_rolls_back_every_section() -> None:
     with pytest.raises(RuntimeError):
         async with space._tx(own=True) as tx:  # type: ignore[attr-defined]
             assert await tx.insert_link(first, "recovery", second)
-            await tx.put_credentials(first, EncryptedPayload("k", b"", b"", b""))
+            await tx.put_credentials(first, {"value": "test"})
             await space._emit(  # type: ignore[attr-defined]
                 tx, EventDraft("identity.updated", actor="t", identity_id=first)
             )

@@ -66,6 +66,25 @@ def is_login_candidate(
     return lifecycle == ACTIVE and not is_expired(lifecycle, expires_at, now) and last_rejected_at is None
 
 
+def access_state(
+    lifecycle: str,
+    expires_at: datetime | None,
+    verified_at: datetime | None,
+    rejected_at: datetime | None,
+    now: datetime,
+) -> str:
+    """Состояние значения с учётом жизненного цикла, срока и результата проверки."""
+    if lifecycle in (DISABLED, REVOKED):
+        return "disabled"
+    if lifecycle == "invalidated":
+        return "invalidated"
+    if expires_at is not None and expires_at <= now:
+        return "expired"
+    if rejected_at is not None:
+        return "rejected"
+    return "valid" if verified_at is not None else "unverified"
+
+
 _VALIDITY_CODE = re.compile(r"[a-z][a-z0-9_.-]{0,63}\Z")
 
 

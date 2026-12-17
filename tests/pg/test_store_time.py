@@ -9,10 +9,9 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from identity_hub import IdentityHub, StaticSecretsProvider
+from identity_hub import IdentityHub
 from identity_hub.clock import FakeClock
 from identity_hub.rollups import BucketSize, RollupKey, RollupRow, bucket_start
-from tests.conftest import TEST_KEYS
 from tests.fixtures.api import register
 from tests.fixtures.services import FAKE_TG
 
@@ -32,7 +31,7 @@ async def skewed(
     db: AsyncEngine, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> AsyncIterator[IdentityHub]:
     clock = FakeClock(await _db_now(db) + SKEW)
-    hub = IdentityHub(sessionmaker, StaticSecretsProvider(TEST_KEYS, "k1"), [FAKE_TG], clock=clock)
+    hub = IdentityHub(sessionmaker, services=[FAKE_TG], clock=clock)
     await hub.start()
     yield hub
 

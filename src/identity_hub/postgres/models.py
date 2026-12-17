@@ -26,7 +26,6 @@ from sqlalchemy import (
     Index,
     Integer,
     Interval,
-    LargeBinary,
     MetaData,
     SmallInteger,
     String,
@@ -59,8 +58,6 @@ __all__ = [
     "BindingRecord",
     "ChallengeRecord",
     "CredentialsRecord",
-    "DualSecretPayloadMixin",
-    "EncryptedPayloadMixin",
     "EventCursorRecord",
     "EventRecord",
     "IdentityDataRecord",
@@ -130,51 +127,6 @@ class IdentityHubBase(DeclarativeBase):
 def _enum_check(column: str, enum: type[StrEnum]) -> CheckConstraint:
     values = ", ".join(f"'{member.value}'" for member in enum)
     return CheckConstraint(f"{column} IN ({values})", name=f"{column}_valid")
-
-
-# ---------------------------------------------------------------- шифрование
-
-
-class EncryptedPayloadMixin:
-    """Envelope encryption: DEK на запись, зашифрованный мастер-ключом key_id.
-
-    AES-GCM с associated data = (таблица, identity_id, slot), чтобы blob
-    нельзя было перенести в чужую строку.
-    """
-
-    key_id: Mapped[str] = mapped_column(String(64))
-    wrapped_dek: Mapped[bytes] = mapped_column(LargeBinary)
-    nonce: Mapped[bytes] = mapped_column(LargeBinary)
-    ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
-
-
-class DualSecretPayloadMixin:
-    """Секрет записи: ровно один из encrypted envelope и открытого JSON payload (D-313, D-323)."""
-
-    key_id: Mapped[str | None] = mapped_column(String(64))
-    wrapped_dek: Mapped[bytes | None] = mapped_column(LargeBinary)
-    nonce: Mapped[bytes | None] = mapped_column(LargeBinary)
-    ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary)
-    payload: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
-
-
-def payload_format_check(
-    name: str = "payload_format_valid", *, prefix: str = "", optional: bool = False
-) -> CheckConstraint:
-    """CHECK: ровно один формат секрета (D-323). `optional=True` допускает отсутствие обоих.
-
-    Для группы из колонок `{p}key_id/{p}wrapped_dek/{p}nonce/{p}ciphertext` и `{p}payload`.
-    """
-    p = prefix
-    enc = (
-        f"{p}key_id IS NOT NULL AND {p}wrapped_dek IS NOT NULL "
-        f"AND {p}nonce IS NOT NULL AND {p}ciphertext IS NOT NULL"
-    )
-    enc_null = f"{p}key_id IS NULL AND {p}wrapped_dek IS NULL AND {p}nonce IS NULL AND {p}ciphertext IS NULL"
-    clauses = [f"({p}payload IS NOT NULL AND {enc_null})", f"({p}payload IS NULL AND {enc})"]
-    if optional:
-        clauses.append(f"({p}payload IS NULL AND {enc_null})")
-    return CheckConstraint(" OR ".join(clauses), name=name)
 
 
 # ---------------------------------------------------------------- пространства и сервисы
@@ -276,9 +228,10 @@ class ImportRunRecord(IdentityHubBase):
     )
 
 
-class ImportItemRecord(DualSecretPayloadMixin, IdentityHubBase):
-    """Normalized input retained only while its import can resume (encrypted or plaintext, D-323)."""
+class ImportItemRecord(IdentityHubBase):
+    """Normalized input retained only while its import can resume (BN1.3)."""
 
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB(none_as_null=True))
     __tablename__ = "ih_import_items"
 
     run_id: Mapped[UUID] = mapped_column(primary_key=True)
@@ -302,7 +255,6 @@ class ImportItemRecord(DualSecretPayloadMixin, IdentityHubBase):
             "state IN ('pending', 'running', 'succeeded', 'skipped', 'failed')",
             name="state_valid",
         ),
-        payload_format_check(),
         Index(
             "ix_ih_import_items_claim",
             "run_id",
@@ -392,14 +344,6 @@ class IdentityRecord(IdentityHubBase):
     verified_factors: Mapped[list[str]] = mapped_column(ARRAY(String(64)), server_default=text("'{}'"))
     verification_tier_rank: Mapped[int | None] = mapped_column(SmallInteger)
 
-    # нефильтруемая часть профиля при Service.profile_encrypted (D-109, миграция 0002);
-    # шифр или открытый profile_payload (D-323)
-    profile_key_id: Mapped[str | None] = mapped_column(String(64))
-    profile_wrapped_dek: Mapped[bytes | None] = mapped_column(LargeBinary)
-    profile_nonce: Mapped[bytes | None] = mapped_column(LargeBinary)
-    profile_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary)
-    profile_payload: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
-
     error_score: Mapped[float] = mapped_column(Float, default=0.0)
     fencing_seq: Mapped[int] = mapped_column(BigInteger, default=0)  # растёт с каждой арендой
     # последняя попытка фоновой сверки при любом исходе: очередь refresh_many идёт по ней (0013)
@@ -430,7 +374,6 @@ class IdentityRecord(IdentityHubBase):
         _enum_check("standing", Standing),
         _enum_check("auth_state", AuthState),
         _enum_check("availability", Availability),
-        payload_format_check("profile_payload_format_valid", prefix="profile_", optional=True),
         # выборка аренды: готовые, авторизованные, не забаненные — сразу в порядке LRU (IMP-01)
         Index(
             "ix_ih_identities_pick",
@@ -647,16 +590,11 @@ class VerificationRecord(IdentityHubBase):
     details: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))  # не секретное
 
     # секретные доказательства (номер документа и т.п.), если сервис их объявил;
-    # шифр или открытый evidence_payload (D-323)
-    evidence_key_id: Mapped[str | None] = mapped_column(String(64))
-    evidence_wrapped_dek: Mapped[bytes | None] = mapped_column(LargeBinary)
-    evidence_nonce: Mapped[bytes | None] = mapped_column(LargeBinary)
-    evidence_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary)
+    # Доказательство верификации.
     evidence_payload: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
 
     __table_args__ = (
         _identity_fk(),
-        payload_format_check("evidence_payload_format_valid", prefix="evidence_", optional=True),
         Index(
             "ix_ih_verifications_expires_at",
             "expires_at",
@@ -673,9 +611,10 @@ class VerificationRecord(IdentityHubBase):
 # ---------------------------------------------------------------- авторизация
 
 
-class CredentialsRecord(DualSecretPayloadMixin, IdentityHubBase):
+class CredentialsRecord(IdentityHubBase):
     """Как войти: пароль, TOTP, API-ключи. Несколько записей на аккаунт — по виду и имени (0022, D-214)."""
 
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB(none_as_null=True))
     __tablename__ = "ih_credentials"
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=new_id)
@@ -700,12 +639,6 @@ class CredentialsRecord(DualSecretPayloadMixin, IdentityHubBase):
         _identity_fk(),
         UniqueConstraint("identity_id", "kind", "name"),
         CheckConstraint("lifecycle IN ('active', 'disabled', 'revoked')", name="lifecycle_valid"),
-        CheckConstraint(
-            "(payload IS NOT NULL AND key_id IS NULL AND wrapped_dek IS NULL AND nonce IS NULL "
-            "AND ciphertext IS NULL) OR (payload IS NULL AND key_id IS NOT NULL AND "
-            "wrapped_dek IS NOT NULL AND nonce IS NOT NULL AND ciphertext IS NOT NULL)",
-            name="payload_format_valid",
-        ),
     )
 
 
@@ -723,12 +656,13 @@ class LoginRetryRecord(IdentityHubBase):
     __table_args__ = (_identity_fk(),)
 
 
-class SessionRecord(DualSecretPayloadMixin, IdentityHubBase):
+class SessionRecord(IdentityHubBase):
     """Результат входа: StringSession, cookies, OAuth-токены.
 
     slot позволяет держать несколько авторизаций одного аккаунта.
     """
 
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB(none_as_null=True))
     __tablename__ = "ih_sessions"
 
     # запись сессии слота; replace отзывает прежнюю и вставляет новую — история сохраняется (0023)
@@ -753,12 +687,6 @@ class SessionRecord(DualSecretPayloadMixin, IdentityHubBase):
     __table_args__ = (
         _identity_fk(),
         _enum_check("status", SessionStatus),
-        CheckConstraint(
-            "(payload IS NOT NULL AND key_id IS NULL AND wrapped_dek IS NULL AND nonce IS NULL "
-            "AND ciphertext IS NULL) OR (payload IS NULL AND key_id IS NOT NULL AND "
-            "wrapped_dek IS NOT NULL AND nonce IS NOT NULL AND ciphertext IS NOT NULL)",
-            name="payload_format_valid",
-        ),
         # история слота и индекс под FK аккаунта: частичный уникальный индекс для FK не годится
         Index("ix_ih_sessions_identity_slot", "identity_id", "slot"),
         # в слоте одна не отозванная запись
@@ -789,14 +717,8 @@ class ChallengeRecord(IdentityHubBase):
     kind: Mapped[str] = mapped_column(String(32))  # sms_code, captcha, email_confirm
     hint: Mapped[str] = mapped_column(Text)
 
-    # context (phone_code_hash и т.п.) и answer — секреты; шифр или открытый payload (D-323)
-    context_key_id: Mapped[str | None] = mapped_column(String(64))
-    context_wrapped_dek: Mapped[bytes | None] = mapped_column(LargeBinary)
-    context_nonce: Mapped[bytes | None] = mapped_column(LargeBinary)
-    context_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary)
-    context_payload: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
-    answer_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary)
-    answer_nonce: Mapped[bytes | None] = mapped_column(LargeBinary)
+    # Контекст и ответ открытого запроса платформы.
+    context_payload: Mapped[dict[str, Any]] = mapped_column(JSONB(none_as_null=True))
     # ответ в plaintext-режиме хранится открытой строкой (sibling-DEK контекста недоступен, D-323)
     answer_payload: Mapped[str | None] = mapped_column(Text)
 
@@ -807,11 +729,6 @@ class ChallengeRecord(IdentityHubBase):
 
     __table_args__ = (
         _identity_fk(),
-        payload_format_check("context_payload_format_valid", prefix="context_"),
-        CheckConstraint(
-            "NOT (answer_payload IS NOT NULL AND answer_ciphertext IS NOT NULL)",
-            name="answer_payload_format_valid",
-        ),
         # не больше одного открытого вопроса на аккаунт
         Index(
             "uq_ih_challenges_open",
@@ -1044,7 +961,6 @@ class OperationKeyRecord(IdentityHubBase):
     operation: Mapped[str] = mapped_column(String(64))
     fingerprint_version: Mapped[int] = mapped_column(SmallInteger)  # 0 — запись до протокола
     fingerprint: Mapped[str | None] = mapped_column(String(64))
-    fingerprint_key_id: Mapped[str | None] = mapped_column(String(64))  # команда с секретами, D-208
     attempt: Mapped[int] = mapped_column(Integer)
     outcome: Mapped[str | None] = mapped_column(String(32))  # None — выполняется или исход неизвестен
     result_type: Mapped[str | None] = mapped_column(String(64))
@@ -1128,10 +1044,11 @@ class ProviderOperationRecord(IdentityHubBase):
 # ---------------------------------------------------------------- прокси
 
 
-class ProxyRecord(DualSecretPayloadMixin, IdentityHubBase):
+class ProxyRecord(IdentityHubBase):
     """Прокси. host/port открыто (для админки и дедупликации),
-    логин и пароль — в зашифрованном или открытом payload (D-323)."""
+    логин и пароль — в payload."""
 
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB(none_as_null=True))
     __tablename__ = "ih_proxies"
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=new_id)
@@ -1140,9 +1057,8 @@ class ProxyRecord(DualSecretPayloadMixin, IdentityHubBase):
     scheme: Mapped[str] = mapped_column(String(16))  # socks5, http, mtproxy
     host: Mapped[str] = mapped_column(String(256))
     port: Mapped[int] = mapped_column(Integer)
-    fingerprint: Mapped[str] = mapped_column(String(64))  # HMAC(scheme, host, port, username), D-207
+    fingerprint: Mapped[str] = mapped_column(String(64))  # SHA-256 канонического адреса и логина
     # ключ кольца отпечатков; NULL — SHA-256 без ключа до 0018, до пересчёта
-    fingerprint_key_id: Mapped[str | None] = mapped_column(String(64))
 
     status: Mapped[str] = mapped_column(String(16), default=ProxyStatus.ALIVE)
     error_score: Mapped[float] = mapped_column(Float, default=0.0)
@@ -1179,7 +1095,6 @@ class ProxyRecord(DualSecretPayloadMixin, IdentityHubBase):
         CheckConstraint("draining_count >= 0", name="draining_count_nonnegative"),
         CheckConstraint("max_identities >= 1", name="max_identities_positive"),
         CheckConstraint("port BETWEEN 1 AND 65535", name="port_valid"),
-        payload_format_check(),
         Index("ix_ih_proxies_pick", "space_id", "pool", "status"),
         Index("ix_ih_proxies_space_id", "space_id", "id"),
         Index("ix_ih_proxies_host", "host", postgresql_using="gin", postgresql_ops={"host": "gin_trgm_ops"}),
@@ -1500,9 +1415,10 @@ class StateSnapshotRecord(IdentityHubBase):
 # ---------------------------------------------------------------- исходящие вебхуки
 
 
-class WebhookEndpointRecord(DualSecretPayloadMixin, IdentityHubBase):
-    """Получатель событий. Секрет подписи HMAC — в зашифрованном или открытом payload (D-323)."""
+class WebhookEndpointRecord(IdentityHubBase):
+    """Получатель событий. Секрет подписи HMAC — в payload."""
 
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB(none_as_null=True))
     __tablename__ = "ih_webhook_endpoints"
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=new_id)
@@ -1524,7 +1440,6 @@ class WebhookEndpointRecord(DualSecretPayloadMixin, IdentityHubBase):
 
     __table_args__ = (
         _enum_check("min_severity", Severity),
-        payload_format_check(),
         Index("ix_ih_webhook_endpoints_space_id", "space_id"),
     )
 
@@ -1574,9 +1489,10 @@ class WebhookDeliveryRecord(IdentityHubBase):
 # ---------------------------------------------------------------- уведомления (Telegram)
 
 
-class NotificationChannelRecord(DualSecretPayloadMixin, IdentityHubBase):
-    """Канал доставки уведомлений. v1: только Telegram-бот; токен — в зашифрованном или открытом payload (D-323)."""
+class NotificationChannelRecord(IdentityHubBase):
+    """Канал доставки уведомлений. v1: только Telegram-бот; токен — в payload."""
 
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB(none_as_null=True))
     __tablename__ = "ih_notification_channels"
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=new_id)
@@ -1591,7 +1507,6 @@ class NotificationChannelRecord(DualSecretPayloadMixin, IdentityHubBase):
 
     __table_args__ = (
         CheckConstraint("kind IN ('telegram')", name="kind_valid"),
-        payload_format_check(),
         Index("ix_ih_notification_channels_space_id", "space_id"),
     )
 

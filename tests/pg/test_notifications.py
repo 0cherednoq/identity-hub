@@ -83,7 +83,7 @@ async def _standing_event(space: SpaceHandle, identity_id: Any, target: str) -> 
         )
 
 
-async def test_immediate_notification_filters_data_and_encrypts_token(
+async def test_immediate_notification_filters_data_and_uses_stored_token(
     hub: IdentityHub,
     space: SpaceHandle,
     sessionmaker: async_sessionmaker[AsyncSession],
@@ -110,7 +110,7 @@ async def test_immediate_notification_filters_data_and_encrypts_token(
             )
         ).scalar_one()
         notification = (await session.execute(select(NotificationRecord))).scalar_one()
-    assert b"telegram-secret" not in stored.ciphertext
+    assert stored.payload["bot_token"] == "123456:telegram-secret"
     assert notification.status == "succeeded" and notification.attempt == 1
 
 
