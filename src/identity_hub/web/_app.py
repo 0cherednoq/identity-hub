@@ -11,6 +11,7 @@ from litestar.types import ControllerRouterHandler
 
 from identity_hub import IdentityHub
 from identity_hub.web._accounts import accounts_routes
+from identity_hub.web._analytics import analytics_routes
 from identity_hub.web._auth import Auth, require_principal
 from identity_hub.web._catalog import catalog_routes
 from identity_hub.web._errors import error_response, error_specs, schema_response
@@ -22,7 +23,17 @@ from identity_hub.web._overview import overview_routes
 from identity_hub.web._webhooks import webhooks_routes
 
 _SECTIONS = frozenset(
-    {"overview", "webhooks", "notifications", "events", "leases", "catalog", "accounts", "imports"}
+    {
+        "overview",
+        "webhooks",
+        "notifications",
+        "events",
+        "leases",
+        "catalog",
+        "accounts",
+        "analytics",
+        "imports",
+    }
 )
 
 
@@ -78,6 +89,8 @@ def create_identity_api(
         routes.append(webhooks_routes(hub, auth))
     if "overview" in sections:
         routes.append(overview_routes(hub, auth))
+    if "analytics" in sections:
+        routes.append(analytics_routes(hub, auth))
     return Litestar(
         route_handlers=routes,
         exception_handlers={Exception: error_response},
