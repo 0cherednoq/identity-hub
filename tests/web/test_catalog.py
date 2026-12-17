@@ -96,6 +96,13 @@ async def test_catalog_sections(api_client, options, enabled):
                 "/v1/spaces/{space}/leases/accounts/{id}/revoke",
             }
         )
+    if "include" not in options:
+        expected.update(
+            {
+                "/v1/spaces/{space}/events",
+                "/v1/spaces/{space}/events/{id}",
+            }
+        )
     assert set(schema["paths"]) == expected
     if enabled:
         models = schema["components"]["schemas"]
