@@ -13,6 +13,7 @@ from identity_hub.domain.credentials import access_state
 from identity_hub.errors import NotFound, ValidationFailed
 from identity_hub.formats import BrowserSession
 from identity_hub.read.cards import Credential
+from identity_hub.service import Service
 from identity_hub.store.base import CredentialRow, SessionAccessRow
 
 __all__ = ["AccessDetail", "AccessSummary", "CredentialAccess", "SessionAccess", "SessionSummary"]
@@ -76,12 +77,15 @@ class AccessMixin(SpaceBase):
         async with self._tx(own=True) as tx:
             credentials = await tx.access_credentials_page(identity_ids)
             sessions = await tx.access_sessions(identity_ids, include_values=False)
+        services: dict[str, Service[Any, Any] | None] = {}
+        for name in dict.fromkeys(page.service for page in credentials.values()):
+            try:
+                services[name] = await self.hub._resolve_service(name, include_disabled=True)
+            except NotFound:
+                services[name] = None
         result = {}
         for identity_id, page in credentials.items():
-            try:
-                service = self.hub.service(page.service)
-            except NotFound:
-                service = None
+            service = services[page.service]
             credential = _credential(*page.selected, page.now) if page.selected else None
             value = credential.value if credential else {}
             session_summaries = []

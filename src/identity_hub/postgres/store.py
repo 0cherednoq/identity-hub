@@ -16,6 +16,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterat
 from contextlib import asynccontextmanager
 from dataclasses import fields, replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any, cast
 from uuid import UUID, uuid4
 
@@ -65,6 +66,8 @@ from identity_hub.domain.profile_query import (
     NUMERIC_INTEGER_DIGITS,
     NUMERIC_KINDS,
     OFFSET_PATTERN,
+    ProfileCondition,
+    ProfileEquality,
     ProfileSort,
 )
 from identity_hub.domain.provider_operations import CLAIMABLE as CLAIMABLE_OPERATIONS
@@ -352,6 +355,20 @@ def _profile_datetime(value: Any, json_type: Any) -> ColumnElement[Any]:
     utc = func.timezone("UTC", sa_cast(local, DateTime) - offset, type_=DateTime(timezone=True))
     parsed = case((and_(json_type == "string", value.op("~")(DATETIME_PATTERN)), utc))
     return case((parsed.between(datetime.min.replace(tzinfo=UTC), datetime.max.replace(tzinfo=UTC)), parsed))
+
+
+def _profile_condition(profile: Any, condition: ProfileCondition) -> ColumnElement[bool]:
+    if not isinstance(condition, ProfileEquality):
+        return cast(ColumnElement[bool], profile.contains(condition))
+    raw = profile[condition.path]
+    value, json_type = raw.astext, func.jsonb_typeof(raw)
+    if isinstance(condition.expected, Decimal):
+        expression = _profile_decimal(value, json_type)
+        expected = literal(condition.expected, Numeric)
+    else:
+        expression = _profile_datetime(value, json_type)
+        expected = literal(condition.expected, DateTime(timezone=True))
+    return expression == expected
 
 
 def _in_chunks(rows: list[dict[str, Any]]) -> Iterator[list[dict[str, Any]]]:
@@ -1607,6 +1624,7 @@ class PgTx(StoreTx):
             conditions.append(i.labels.contains(query.labels))
         if query.profile:
             conditions.append(i.profile.contains(query.profile))
+        conditions.extend(_profile_condition(i.profile, item) for item in query.profile_equals)
         if query.among is not None:
             among = query.among if isinstance(query.among, Select) else list(query.among)
             conditions.append(i.id.in_(among))
@@ -4250,16 +4268,19 @@ class PgTx(StoreTx):
             conditions.append(i.tags.contains(sorted(flt.tags)))
         for column, variants in flt.contains:
             conditions.append(or_(*(i[column].contains(v) for v in variants)))
-        if flt.profile_contains is not None:
+        if flt.profile_conditions is not None:
             conditions.append(
                 or_(
                     false(),
                     *(
                         and_(
                             i.service == service,
-                            *(or_(*(i.profile.contains(variant) for variant in group)) for group in groups),
+                            *(
+                                or_(*(_profile_condition(i.profile, variant) for variant in group))
+                                for group in groups
+                            ),
                         )
-                        for service, groups in flt.profile_contains.items()
+                        for service, groups in flt.profile_conditions.items()
                     ),
                 )
             )

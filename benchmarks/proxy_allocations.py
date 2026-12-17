@@ -139,10 +139,8 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
     await migrate(engine, db_schema=schema)
     hub = ih.IdentityHub(
         async_sessionmaker(engine, expire_on_commit=False),
-        ih.StaticSecretsProvider({"bench": b"0123456789abcdef0123456789abcdef"}, "bench"),
-        [FAKE_TG],
+        services=[FAKE_TG],
         db_schema=schema,
-        secret_storage="encrypted",
     )
     await hub.start()
     space = hub.space("bench", create=True)

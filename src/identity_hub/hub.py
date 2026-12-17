@@ -319,6 +319,9 @@ class IdentityHub:
     async def resolve_service(self, name: str | Service[Any, Any]) -> Service[Any, Any]:
         """Resolve a static service or refresh a runtime service by durable revision."""
         key = name.name if isinstance(name, Service) else name
+        return await self._resolve_service(key)
+
+    async def _resolve_service(self, key: str, *, include_disabled: bool = False) -> Service[Any, Any]:
         if key in self._static_service_names:
             return self._services[key]
         row = await self._store.get_service_definition(key)
@@ -326,6 +329,8 @@ class IdentityHub:
             raise NotFound("service", key)
         if not row.enabled:
             self._drop_runtime_service(key)
+            if include_disabled:
+                return self._build_runtime_service(RuntimeServiceDefinition.from_row(row))
             raise OperationNotAllowed(
                 "service", [Blocker("disabled", "runtime service definition is disabled")]
             )

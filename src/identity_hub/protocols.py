@@ -17,6 +17,7 @@ from uuid import UUID
 from pydantic import BaseModel
 from typing_extensions import TypeVar
 
+from identity_hub._compat import SecretsProvider
 from identity_hub.errors import ValidationFailed
 
 TCreds = TypeVar("TCreds", bound=BaseModel, default=BaseModel)
@@ -45,6 +46,7 @@ __all__ = [
     "ProbeContext",
     "ProbeResult",
     "Probes",
+    "SecretsProvider",
     "SessionRefresher",
     "StandingProbe",
     "VerificationProbe",

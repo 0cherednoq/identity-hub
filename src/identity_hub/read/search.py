@@ -19,9 +19,12 @@ from uuid import UUID
 from identity_hub._space import SpaceBase
 from identity_hub.domain.fields import FieldInfo
 from identity_hub.domain.profile_query import (
+    TYPED_EQUALITY_KINDS,
+    ProfileCondition,
     ProfileSort,
     expand_profile_filter,
     numeric_value,
+    profile_equality,
     profile_filter_value,
 )
 from identity_hub.domain.query import SearchQuery, parse_query
@@ -520,7 +523,7 @@ class SearchMixin(SpaceBase):
             else:
                 variants = tuple(v for value in sorted(values) for v in _label_variants(key, value))
                 contains.append(("labels", variants))
-        profile_contains = _profile_conditions(services, profile_values) if profile_values else None
+        profile_conditions = _profile_conditions(services, profile_values) if profile_values else None
         tier_factors: dict[str, frozenset[str]] = {}
         if options.tier is not None:
             tier_factors = {
@@ -589,7 +592,7 @@ class SearchMixin(SpaceBase):
             sort_by=sort_by,
             sort_desc=options.sort_desc,
             profile_sort=profile_sort,
-            profile_contains=profile_contains,
+            profile_conditions=profile_conditions,
         )
 
 
@@ -599,21 +602,24 @@ def _profile_field(service: Service, key: str) -> FieldInfo | None:
 
 def _profile_conditions(
     services: list[Service], conditions: dict[str, tuple[Any, ...]]
-) -> dict[str, tuple[tuple[dict[str, Any], ...], ...]]:
-    groups: dict[str, tuple[tuple[dict[str, Any], ...], ...]] = {service.name: () for service in services}
+) -> dict[str, tuple[tuple[ProfileCondition, ...], ...]]:
+    groups: dict[str, tuple[tuple[ProfileCondition, ...], ...]] = {service.name: () for service in services}
     for key, values in conditions.items():
-        matches: dict[str, tuple[dict[str, Any], ...]] = {}
+        matches: dict[str, tuple[ProfileCondition, ...]] = {}
         for service in services:
             field = _profile_field(service, key)
             if field is None or not field.filterable:
                 continue
-            variants = []
+            variants: list[ProfileCondition] = []
             for value in values:
                 try:
-                    parsed = profile_filter_value(service.profile, field, value)
+                    if value is not None and field.kind in TYPED_EQUALITY_KINDS:
+                        variants.append(profile_equality(service.profile, field, value))
+                    else:
+                        parsed = profile_filter_value(service.profile, field, value)
+                        variants.append(expand_profile_filter(((field.path, parsed),)))
                 except ValidationFailed:
                     continue
-                variants.append(expand_profile_filter(((field.path, parsed),)))
             if variants:
                 matches[service.name] = tuple(variants)
         if not matches:

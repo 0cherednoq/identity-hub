@@ -106,7 +106,7 @@ hamster = Service(
 | Префикс | Откуда | Замечание |
 |---|---|---|
 | без префикса | системные поля: `standing`, `tags`, `created_at`, `last_leased_at` | одинаковы у всех сервисов |
-| `profile.` | `ih_identities.profile` | при `profile_encrypted` только открытая часть |
+| `profile.` | `ih_identities.profile` | весь профиль |
 | `attributes.` | `ih_identities.attributes` | |
 | `data.<неймспейс>.` | `ih_identity_data` | только объявленные в `Service.data` |
 

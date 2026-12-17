@@ -16,6 +16,7 @@ from identity_hub.domain.fields import FieldInfo, FieldKind, field_annotation
 from identity_hub.errors import ValidationFailed
 
 NUMERIC_KINDS = frozenset({"integer", "number", "decimal"})
+TYPED_EQUALITY_KINDS = frozenset({"decimal", "datetime"})
 # Группы: целая часть, дробная часть и порядок. Ограничения отражают диапазон numeric PostgreSQL.
 DECIMAL_PATTERN = r"^[+-]?([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?[0-9]{1,6}))?$"
 NUMERIC_INTEGER_DIGITS = 131072
@@ -84,6 +85,50 @@ def profile_filter_value(model: type[BaseModel], field: FieldInfo, value: Any) -
         raise ValidationFailed(f"{field.key}: значение не соответствует типу поля") from None
 
 
+def _profile_path_value(profile: Mapping[str, Any], path: tuple[str, ...]) -> Any:
+    value: Any = profile
+    for part in path:
+        if not isinstance(value, Mapping):
+            return None
+        value = value.get(part)
+    return value
+
+
+def _datetime_value(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not re.fullmatch(DATETIME_PATTERN, value):
+        return None
+    parsed = datetime.fromisoformat(value)
+    try:
+        return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    except OverflowError:
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileEquality:
+    """Условие точного равенства типизированного значения профиля."""
+
+    path: tuple[str, ...]
+    expected: Decimal | datetime
+
+    def matches(self, profile: Mapping[str, Any]) -> bool:
+        value = _profile_path_value(profile, self.path)
+        if isinstance(self.expected, Decimal):
+            return numeric_value(value, "decimal") == self.expected
+        return _datetime_value(value) == self.expected
+
+
+def profile_equality(model: type[BaseModel], field: FieldInfo, value: Any) -> ProfileEquality:
+    parsed = profile_filter_value(model, field, value)
+    expected = numeric_value(parsed, "decimal") if field.kind == "decimal" else _datetime_value(parsed)
+    if expected is None:
+        raise ValidationFailed(f"{field.key}: значение не соответствует типу поля")
+    return ProfileEquality(field.path, expected)
+
+
+type ProfileCondition = dict[str, Any] | ProfileEquality
+
+
 @dataclass(frozen=True, slots=True)
 class ProfileSort:
     """Пути сортировки по сервисам и общий тип значения."""
@@ -103,11 +148,7 @@ class ProfileSort:
         path = self.paths.get(service)
         if path is None:
             return None
-        value: Any = profile
-        for part in path:
-            if not isinstance(value, Mapping):
-                return None
-            value = value.get(part)
+        value = _profile_path_value(profile, path)
         if self.kind in NUMERIC_KINDS:
             return numeric_value(value, self.kind)
         if self.kind == "date":
@@ -117,13 +158,7 @@ class ProfileSort:
                 else None
             )
         if self.kind == "datetime":
-            if not isinstance(value, str) or not re.fullmatch(DATETIME_PATTERN, value):
-                return None
-            parsed = datetime.fromisoformat(value)
-            try:
-                return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
-            except OverflowError:
-                return None
+            return _datetime_value(value)
         if value is None or isinstance(value, str):
             return value
         return json.dumps(value, ensure_ascii=False)
