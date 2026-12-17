@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import random
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import Any
@@ -283,6 +283,18 @@ class ProxiesMixin(SpaceBase):
         return results
 
     # --------------------------------------------------------- чтение
+
+    async def _find_proxy_matches(self, fingerprints: Sequence[str]) -> dict[str, tuple[UUID, str]]:
+        if self._batch_tx is not None:
+            return await self._batch_tx.proxy_matches(fingerprints)
+        try:
+            ref = await self.hub._space_ref(self.slug, self._title, self._space_id)
+        except NotFound:
+            if not self._create:
+                raise
+            return {}  # Предварительная проверка не создаёт пространство.
+        async with self.hub._store.transaction(ref, session=self._session) as tx:
+            return await tx.proxy_matches(fingerprints)
 
     async def _get_proxy(self, proxy_id: UUID) -> ProxyRow:
         async with self._tx(own=True) as tx:

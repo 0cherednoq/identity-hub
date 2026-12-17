@@ -3489,6 +3489,12 @@ class PgTx(StoreTx):
         ).scalar_one_or_none()
         return found
 
+    async def proxy_matches(self, fingerprints: Sequence[str]) -> dict[str, tuple[UUID, str]]:
+        stmt = select(PROXIES.c.fingerprint, PROXIES.c.id, PROXIES.c.pool).where(
+            PROXIES.c.space_id == self.space.id, _any_of(PROXIES.c.fingerprint, list(fingerprints))
+        )
+        return {row.fingerprint: (row.id, row.pool) for row in await self.execute(stmt)}
+
     async def set_proxy_secret(self, proxy_id: UUID, fingerprint: str, secret: dict[str, Any]) -> bool:
         await validate_proxy_change(self, proxy_id, {"credentials": True})
         result = await self.execute(

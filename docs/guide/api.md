@@ -481,6 +481,11 @@ await space.proxies.recheck_due(checker)
 `down_since`, `resting_until`. `create`, `ensure` и записи `ProxyCreate` принимают тип,
 страну и источник. В `create`, `ensure` и `create_many` общий предел по умолчанию равен 3.
 Запись `ProxyCreate` с пропущенным `max_identities` наследует предел пачки.
+Метод `proxies.check` принимает те же URL и записи `ProxyCreate`, что и `create_many`, и
+возвращает `ProxyCheckResult` без сохранения данных. В `items` лежат `ProxyCheckItem` в порядке
+входа с `index` от нуля и `match` из набора `new`, `existing`, `duplicate`, `error`.
+Для `existing` заполнены `id` и `group`, для `duplicate` — `duplicate_of` (индекс первой
+строки), для `error` — сообщение в `error`.
 Явное `max_identities=None` создаёт прокси без общего предела.
 `update` изменяет эти три поля, а также `max_identities`; для очистки поля
 передайте `None`. При изменении адреса прежняя страна сбрасывается. `list` и `ProxyFilters`

@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -36,6 +36,8 @@ if TYPE_CHECKING:
 __all__ = [
     "Proxies",
     "Proxy",
+    "ProxyCheckItem",
+    "ProxyCheckResult",
     "ProxyCreate",
     "ProxyCreateManyResult",
     "ProxyCreated",
@@ -235,6 +237,25 @@ class ProxyCreated:
     index: int
     id: UUID
     created: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ProxyCheckItem:
+    """Исход проверки строки. Индексы `index` и `duplicate_of` отсчитываются от нуля."""
+
+    index: int
+    match: Literal["new", "existing", "duplicate", "error"]
+    id: UUID | None = None
+    group: str | None = None
+    duplicate_of: int | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ProxyCheckResult:
+    """Итог `proxies.check` в порядке входа."""
+
+    items: list[ProxyCheckItem]
 
 
 @dataclass(frozen=True, slots=True)
@@ -530,6 +551,36 @@ class Proxies(Namespace):
             [row.id for row, is_new in results if not is_new],
             [ProxyCreated(index, row.id, is_new) for index, (row, is_new) in enumerate(results)],
         )
+
+    async def check(
+        self,
+        items: Iterable[str | ProxyCreate],
+        *,
+        group: str,
+        max_identities: int | None = 3,
+    ) -> ProxyCheckResult:
+        """Проверить до 1000 записей без записи и сетевых проверок."""
+        outcomes: list[ProxyCheckItem] = []
+        first: dict[str, int] = {}
+        for index, item in enumerate(items):
+            if index == MAX_BATCH:
+                raise ValidationFailed(f"пачка: не больше {MAX_BATCH} элементов")
+            try:
+                row = self._prepare(item, group, max_identities)
+            except ValidationFailed as exc:
+                outcomes.append(ProxyCheckItem(index, "error", error=str(exc)))
+                continue
+            previous = first.setdefault(row.fingerprint, index)
+            if previous == index:
+                outcomes.append(ProxyCheckItem(index, "new"))
+            else:
+                outcomes.append(ProxyCheckItem(index, "duplicate", duplicate_of=previous))
+        if first:
+            matches = await self._space._find_proxy_matches(list(first))
+            for fingerprint, (proxy_id, existing_group) in matches.items():
+                index = first[fingerprint]
+                outcomes[index] = ProxyCheckItem(index, "existing", id=proxy_id, group=existing_group)
+        return ProxyCheckResult(outcomes)
 
     def _prepare(self, item: str | ProxyCreate, group: str, max_identities: int | None) -> NewProxy:
         if isinstance(item, str):

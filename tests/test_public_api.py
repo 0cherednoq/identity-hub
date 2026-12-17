@@ -391,3 +391,13 @@ def test_proxy_group_commands_and_metadata_are_public_and_documented() -> None:
     assert all(hasattr(identity_hub.Proxy, name) for name in fields)
     guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
     assert all(f"`{name}`" in guide for name in (*commands, *fields))
+
+
+def test_proxy_import_check_is_public_and_documented() -> None:
+    from identity_hub.api.proxies import Proxies
+
+    names = {"ProxyCheckItem", "ProxyCheckResult"}
+    assert names <= set(identity_hub.__all__)
+    assert callable(Proxies.check)
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert all(f"`{name}`" in guide for name in (*names, "proxies.check"))
