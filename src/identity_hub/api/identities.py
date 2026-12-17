@@ -17,6 +17,7 @@ from identity_hub.api._base import Namespace
 from identity_hub.api.batch import MAX_BATCH, BatchRejection, BatchResult
 from identity_hub.domain.credentials import CredentialInput
 from identity_hub.domain.data import normalize_tag
+from identity_hub.domain.payloads import restore_binary
 from identity_hub.domain.query import SearchQuery, parse_query
 from identity_hub.domain.regions import RegionDecision
 from identity_hub.enums import AuthState, Availability, ChangeSource, Lifecycle, Standing
@@ -128,8 +129,8 @@ class Identity:
             verified_factors=frozenset(row.verified_factors),
             tags=frozenset(row.tags),
             labels=dict(row.labels),
-            profile=dict(row.profile),
-            attributes=dict(row.attributes),
+            profile=restore_binary(dict(row.profile)),
+            attributes=restore_binary(dict(row.attributes)),
             note=row.note,
             error_score=row.error_score,
             revision=row.revision,

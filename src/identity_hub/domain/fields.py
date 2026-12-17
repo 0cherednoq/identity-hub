@@ -21,7 +21,7 @@ __all__ = ["DataField", "DataNamespace", "FieldCatalog", "FieldInfo"]
 
 type FieldSource = Literal["system", "profile", "attributes", "data"]
 type FieldKind = Literal[
-    "integer", "number", "decimal", "text", "enum", "bool", "date", "datetime", "list", "object"
+    "integer", "number", "decimal", "text", "enum", "bool", "date", "datetime", "list", "object", "binary"
 ]
 
 _NAMESPACE = re.compile(r"[a-z][a-z0-9_]*(\.[a-z0-9_]+)*")
@@ -169,7 +169,7 @@ def _model_fields(
         metadata = next((item for item in all_metadata if isinstance(item, DataField)), None)
         if metadata is not None:
             _validate_metadata(key, kind, all_metadata, metadata)
-        scalar = kind not in ("list", "object")
+        scalar = kind not in ("list", "object", "binary")
         yield FieldInfo(
             key,
             source,
@@ -233,6 +233,7 @@ _SCALAR_KINDS: tuple[tuple[type, FieldKind], ...] = (
     (float, "number"),
     (Decimal, "decimal"),
     (str, "text"),
+    (bytes, "binary"),
     (datetime, "datetime"),
     (date, "date"),
 )
@@ -251,7 +252,7 @@ def _validate_metadata(
         allowed = frozenset()
     if invalid := metadata.aggregate - allowed:
         raise ValidationFailed(f"{key}: недопустимые агрегаты {sorted(invalid)}")
-    if metadata.history and kind in ("list", "object"):
+    if metadata.history and kind in ("list", "object", "binary"):
         raise ValidationFailed(f"{key}: история доступна только для скалярных полей")
     if metadata.history and kind == "text":
         limits = [

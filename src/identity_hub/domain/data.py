@@ -12,6 +12,7 @@ import pydantic_core
 from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
 
+from identity_hub.domain.payloads import model_from_payload
 from identity_hub.errors import ValidationFailed
 from identity_hub.service import Service
 
@@ -105,13 +106,15 @@ def validate_tags(tags: Iterable[str]) -> list[str]:
     return sorted({normalize_tag(t) for t in raw})
 
 
-def validate_model(schema: type[BaseModel], data: Mapping[str, Any] | BaseModel, what: str) -> BaseModel:
+def validate_model(
+    schema: type[BaseModel], data: Mapping[str, Any] | BaseModel, what: str, *, stored: bool = False
+) -> BaseModel:
     """Проверка данных схемой сервиса до обращения к БД (FR-2.4, FR-3.1, FR-3.2)."""
     if isinstance(data, schema):
         return data
-    raw = data.model_dump() if isinstance(data, BaseModel) else data
+    raw = data.model_dump(round_trip=True) if isinstance(data, BaseModel) else data
     try:
-        return schema.model_validate(raw)
+        return model_from_payload(schema, raw) if stored else schema.model_validate(raw)
     except PydanticValidationError as exc:
         errors = [f"{what}.{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()]
         # в сообщении — имена полей без значений: по нему чинят файл импорта (R2-F24)
@@ -141,7 +144,8 @@ def build_search_text(
     searchable = service.searchable_profile
     for field_name in sorted(searchable):
         value = profile.get(field_name)
-        if value not in (None, ""):
+        field = service.fields.get(f"profile.{field_name}")
+        if value not in (None, "") and (field is None or field.kind != "binary"):
             parts.append(str(value))
     for key in sorted(labels):
         parts.append(f"{key}:{_label_text(labels[key])}")

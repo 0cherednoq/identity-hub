@@ -18,6 +18,7 @@
 `DataField` задаёт подпись и метаданные через `Annotated`. `DataNamespace` связывает модель данных с
 версией схемы. `Service.fields` возвращает `FieldCatalog`. Каталог по полному ключу возвращает
 `FieldInfo`, а `to_json()` возвращает список записей, пригодный для передачи как JSON.
+Для полей `bytes` и `Base64Bytes` каталог возвращает `kind="binary"`, `filterable=False` и `sortable=False`.
 
 ## Точка входа
 

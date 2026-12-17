@@ -564,6 +564,11 @@ async def _matching_ids(pool: Pool[Any, Any], predicate: Callable[[Identity], bo
 
 def _check_profile_filter(service: Service[Any, Any], profile: Mapping[str, Any]) -> None:
     unknown = set(profile) - service.filterable_profile
+    unknown.update(
+        path
+        for path in profile
+        if (field := service.fields.get(f"profile.{path}")) and field.kind == "binary"
+    )
     if unknown:
         raise ValidationFailed(f"фильтр профиля: поля не объявлены filterable: {sorted(unknown)}")
 

@@ -27,7 +27,7 @@ from identity_hub.domain.credentials import ACTIVE, is_expired, session_event_da
 from identity_hub.domain.data import validate_model
 from identity_hub.domain.fingerprint import value_fingerprint as hash_payload
 from identity_hub.domain.idempotency import LEASE_FAMILY, fingerprint, namespace
-from identity_hub.domain.payloads import payload_dict
+from identity_hub.domain.payloads import model_from_payload, payload_dict, restore_binary
 from identity_hub.domain.redaction import sanitize_text
 from identity_hub.domain.regions import Command
 from identity_hub.domain.throttling import gcra_take
@@ -146,7 +146,9 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
         self._proxy_allocation = allocation
         self._row = row
         self._token = row.token  # приватный: только для продления и освобождения
-        self.identity = identity
+        self.identity = replace(
+            identity, profile=restore_binary(identity.profile), attributes=restore_binary(identity.attributes)
+        )
         self._counters = LeaseCounters.empty()
         self._lost: str | None = None
         self._revoked_on_release = False
@@ -691,7 +693,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
             or is_expired(found[1].lifecycle, found[1].expires_at, now)
         ):
             return None
-        return model_schema.model_validate(found[0])
+        return model_from_payload(model_schema, found[0])
 
     @overload
     async def active_credential[M: BaseModel](
@@ -737,7 +739,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
             found = await tx.get_credential(self.identity_id, row.kind, row.name) if row is not None else None
         if row is None or found is None:
             return None
-        value = model_schema.model_validate(found[0])
+        value = model_from_payload(model_schema, found[0])
         return CredentialCandidate(row.kind, row.name, value)
 
     def _credential_schema(self, kind: str, schema: type[BaseModel] | None) -> type[BaseModel]:
@@ -766,7 +768,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
             if found is None:
                 continue
             schema = self.pool.service.credential_schema(row.kind)
-            result[(row.kind, row.name)] = schema.model_validate(found[0])
+            result[(row.kind, row.name)] = model_from_payload(schema, found[0])
         return result
 
     @overload
@@ -806,7 +808,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
         self._session_revisions[slot] = revision
         if found is None or (valid_only and found[1] != SessionStatus.VALID):
             return None, revision
-        model = (schema or self.pool.service.session_schema(slot)).model_validate(found[0])
+        model = model_from_payload(schema or self.pool.service.session_schema(slot), found[0])
         return model, revision
 
     async def session_with_revision(

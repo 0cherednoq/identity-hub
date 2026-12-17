@@ -16,6 +16,7 @@ from pydantic import ValidationError as PydanticValidationError
 from identity_hub._space import SpaceBase
 from identity_hub.domain.data import validate_json_payload
 from identity_hub.domain.fields import DataNamespace, check_namespace
+from identity_hub.domain.payloads import model_from_payload, model_payload
 from identity_hub.errors import (
     ConcurrentModification,
     NotFound,
@@ -86,7 +87,7 @@ class IdentityDataMixin(SpaceBase):
             schema_version = await self._data_schema_version(
                 identity.service, namespace, type(value), schema_version
             )
-            data = value.model_dump(mode="json")
+            data = model_payload(value)
             validate_json_payload(data, f"identity_data.{namespace}")
             version = await tx.save_data(identity_id, namespace, data, schema_version, expected_version)
         if version is None:
@@ -120,7 +121,7 @@ def _data_record[M: BaseModel](
             f"identity_data {namespace}: версия схемы {row.schema_version}, ожидалась {schema_version}"
         )
     try:
-        value = schema.model_validate(row.data)
+        value = model_from_payload(schema, row.data)
     except PydanticValidationError as exc:
         raise ValidationFailed(f"identity_data {namespace} не соответствует схеме", exc.errors()) from None
     return DataRecord(value, row.schema_version, row.version, row.updated_at)
