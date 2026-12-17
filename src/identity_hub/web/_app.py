@@ -7,14 +7,16 @@ from typing import Any
 from litestar import Litestar, Request, Router, get
 from litestar.openapi.config import OpenAPIConfig
 from litestar.openapi.plugins import JsonRenderPlugin
+from litestar.types import ControllerRouterHandler
 
 from identity_hub import IdentityHub
 from identity_hub.web._accounts import accounts_routes
 from identity_hub.web._auth import Auth, require_principal
 from identity_hub.web._catalog import catalog_routes
 from identity_hub.web._errors import error_response, error_specs, schema_response
+from identity_hub.web._imports import imports_routes
 
-_SECTIONS = frozenset({"catalog", "accounts"})
+_SECTIONS = frozenset({"catalog", "accounts", "imports"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +33,7 @@ def create_identity_api(
     include: Collection[str] | None = None,
     exclude: Collection[str] | None = None,
     openapi: bool = True,
+    max_upload_bytes: int = 100 * 1024 * 1024,
 ) -> Litestar:
     """Создать HTTP API. За запуск и закрытие hub отвечает проект."""
     if include is not None and exclude is not None:
@@ -39,6 +42,8 @@ def create_identity_api(
     if unknown := specified - _SECTIONS:
         raise ValueError(f"Неизвестные разделы HTTP API: {', '.join(sorted(unknown))}")
     sections = specified if include is not None else _SECTIONS - specified
+    if max_upload_bytes <= 0:
+        raise ValueError("max_upload_bytes должен быть положительным")
 
     @get("/v1/me", responses=error_specs(401, 403, 500))
     async def me(request: Request[Any, Any, Any]) -> MeResponse:
@@ -49,9 +54,15 @@ def create_identity_api(
             sorted(principal.spaces) if principal.spaces is not None else None,
         )
 
-    factories = {"catalog": catalog_routes, "accounts": accounts_routes}
+    routes: list[ControllerRouterHandler] = [me]
+    if "catalog" in sections:
+        routes.append(catalog_routes(hub, auth))
+    if "accounts" in sections:
+        routes.append(accounts_routes(hub, auth))
+    if "imports" in sections:
+        routes.append(imports_routes(hub, auth, max_upload_bytes))
     return Litestar(
-        route_handlers=[me, *(factory(hub, auth) for name, factory in factories.items() if name in sections)],
+        route_handlers=routes,
         exception_handlers={Exception: error_response},
         logging_config=None,
         openapi_config=OpenAPIConfig(

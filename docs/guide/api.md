@@ -213,7 +213,7 @@ JSON. Неизвестный ввод завершается `ValidationFailed`;
 | Read-схема `hub.read` и её версия `READ_SCHEMA_VERSION` | [Интеграции](../integrations.md#read-схема-join-с-таблицами-приложения) |
 | Durable-подписчики, `failure_policy`, `ConsumerCursorExpired` и рецепт внешней проекции | [События](10-events.md#внешняя-read-модель-состояния) |
 | Команды и коды выхода CLI `identity-hub` | [CLI](../cli.md) |
-| Встраиваемое HTTP API `identity_hub.web`: `create_identity_api`, `Principal` | [HTTP API](web-api.md), дополнение `identity-hub[litestar]` |
+| Встраиваемое HTTP API `identity_hub.web`: `create_identity_api`, `Principal` | [HTTP API](web-api.md), дополнение `identity-hub[litestar]`. Предел тела запросов импорта задаётся через `max_upload_bytes`. |
 | Совместимость кода и схемы БД (`SCHEMA_COMPATIBLE`) | [Обновление без простоя](../integrations.md#обновление-без-простоя) |
 
 Всё остальное внутреннее и меняется без предупреждения: модули и имена с `_`, подмодули, не
@@ -687,6 +687,8 @@ report = await space.imports.run(service=TELEGRAM, records=records, actor="opera
 Проблема чтения попадает в `ImportReport.failed` как пара `(source, message)`.
 
 `imports.check` принимает такой же поток и возвращает `ImportCheckReport` без записи в хранилище.
+
+`imports.stage` принимает `merge_sessions="keep"` или `"replace"`, как и `imports.run`.
 В `records` лежат `ImportCheckRecord` в порядке чтения, в `problems` — ошибки источника.
 У записи есть `external_ref`, `match` (`new`, `existing`, `duplicate`, `other_space` или `None`
 при отказе подготовки), `identity_id` для совпадения в этом пространстве, `reason` и `errors`.

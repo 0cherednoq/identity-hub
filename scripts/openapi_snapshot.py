@@ -27,7 +27,7 @@ def _without_generated_examples(value: Any) -> Any:
             for key, item in value.items()
             if not (key == "examples" and isinstance(item, list))
         }
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [_without_generated_examples(item) for item in value]
     return value
 

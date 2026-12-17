@@ -17,14 +17,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-import pydantic_core
 from pydantic import BaseModel
 
 from identity_hub._ids import new_id
+from identity_hub._import_json import decode_value, encode_value
 from identity_hub._space import SpaceBase, logger, require_actor_and_reason
 from identity_hub.acceptance import AcceptPolicy
 from identity_hub.domain.credentials import CredentialInput
-from identity_hub.domain.payloads import payload_dict, reveal
+from identity_hub.domain.payloads import payload_dict
 from identity_hub.domain.regions import Observation
 from identity_hub.enums import AuthState, ChangeSource, Lifecycle, SessionStatus
 from identity_hub.errors import IdentityHubError, NotFound, ValidationFailed, describe_error
@@ -319,6 +319,7 @@ class ImportingMixin(SpaceBase):
         records: Iterable[ImportRecord],
         source: str,
         on_existing: OnExisting | str = OnExisting.SKIP,
+        merge_sessions: Literal["keep", "replace"] = "keep",
         verify_sessions: bool = False,
         labels: Mapping[str, str | int | float | bool] | None = None,
         actor: str = "import",
@@ -330,6 +331,8 @@ class ImportingMixin(SpaceBase):
         actor, proxy_binding_reason = _proxy_binding_options(proxy_binding, actor, proxy_binding_reason)
         svc = await self.hub.resolve_service(service)
         mode = OnExisting(on_existing)
+        if merge_sessions not in {"keep", "replace"}:
+            raise ValidationFailed("merge_sessions: keep или replace")
         batch_labels = dict(labels or {})
         staged = [
             replace(
@@ -358,8 +361,10 @@ class ImportingMixin(SpaceBase):
                 position=position,
                 payload=payload_dict(
                     {
-                        **_record_payload(record),
+                        **encode_value(_record_payload(record)),
+                        "_record_json": True,
                         "_proxy_binding": {"mode": proxy_binding, "reason": proxy_binding_reason},
+                        "_merge_sessions": merge_sessions,
                     }
                 ),
             )
@@ -1176,15 +1181,19 @@ class ImportRunner:
     async def _process(self, handle: ImportingMixin, run: Any, claimed: list[Any]) -> list[ImportItemResult]:
         records: list[tuple[Any, ImportRecord]] = []
         results: list[ImportItemResult] = []
-        binding_options: set[tuple[str, str | None]] = set()
+        import_options: set[tuple[str, str | None, str]] = set()
         for item in claimed:
             try:
                 raw = item.payload
                 options = raw.get("_proxy_binding", {"mode": "policy", "reason": None})
                 mode, reason = options["mode"], options["reason"]
                 _proxy_binding_options(mode, run.actor, reason)
-                records.append((item, _payload_record(raw)))
-                binding_options.add((mode, reason))
+                merge_sessions = raw.get("_merge_sessions", "keep")
+                if merge_sessions not in {"keep", "replace"}:
+                    raise ValidationFailed("merge_sessions: keep или replace")
+                record_payload = decode_value(raw) if raw.get("_record_json") else raw
+                records.append((item, _payload_record(record_payload)))
+                import_options.add((mode, reason, merge_sessions))
             except Exception as exc:
                 results.append(
                     ImportItemResult(
@@ -1220,14 +1229,15 @@ class ImportRunner:
                     pending.append((item, record))
         if not pending:
             return results
-        if len(binding_options) != 1:
-            raise ValidationFailed("staged import has inconsistent proxy binding options")
-        proxy_binding, proxy_binding_reason = next(iter(binding_options))
+        if len(import_options) != 1:
+            raise ValidationFailed("параметры записей фонового импорта различаются")
+        proxy_binding, proxy_binding_reason, merge_sessions = next(iter(import_options))
         report = await handle._import_many(
             service=run.service,
             records=[record for _, record in pending],
             batch_size=len(pending),
             on_existing=run.on_existing,
+            merge_sessions=merge_sessions,
             verify_sessions=run.verify_sessions,
             actor=run.actor,
             run_id=run.id,
@@ -1402,7 +1412,7 @@ def _record_payload(record: ImportRecord) -> dict[str, Any]:
             {
                 "kind": item.kind,
                 "name": item.name,
-                "value": pydantic_core.to_jsonable_python(reveal(item.value)),
+                "value": item.value,
                 "public_value": dict(item.public_value) if item.public_value is not None else None,
                 "expires_at": item.expires_at.isoformat() if item.expires_at is not None else None,
             }
@@ -1445,7 +1455,7 @@ def _session_payload(value: BaseModel | Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(value, Cookies):
         value = BrowserSession(cookies=value)
     if isinstance(value, BaseModel):
-        converted = pydantic_core.to_jsonable_python(reveal(value.model_dump()))
+        converted = value.model_dump(round_trip=True, by_alias=True)
         if not isinstance(converted, dict):
             raise ValidationFailed("сессия импорта должна сериализоваться в JSON-объект")
         return converted
