@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any, Generic, get_args
 from urllib.parse import urlsplit
 
@@ -21,6 +22,7 @@ from pydantic import BaseModel, ConfigDict
 
 from identity_hub.acceptance import AcceptPolicy
 from identity_hub.diagnostics import DEFAULT_DIAGNOSTIC_POLICY, DiagnosticPolicy
+from identity_hub.domain.fields import DataNamespace, FieldCatalog, build_catalog
 from identity_hub.domain.region_specs import REGIONS
 from identity_hub.domain.regions import Normalizer, RegionSpec
 from identity_hub.domain.verification import VERIFICATION, VerificationSpec, VerificationTier
@@ -263,6 +265,8 @@ class Service(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unp
     normalize_ref_version: int = 0
     # виды credentials кроме `default` (его схема — `credentials`): пароль, TOTP, API-ключи (IMP-09)
     credential_kinds: Mapping[str, type[BaseModel]] = field(default_factory=dict)
+    data: Mapping[str, DataNamespace | type[BaseModel]] = field(default_factory=dict, kw_only=True)
+    fields: FieldCatalog = field(init=False, repr=False)
     # Default import acceptance policy; a per-import policy takes precedence (D-317).
     default_accept: AcceptPolicy | None = None
     # Отклонённая адаптером пара сразу выключается из ручного выбора (D-319).
@@ -342,6 +346,8 @@ class Service(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unp
                 object.__setattr__(self, "error_classifier", _MappingClassifier(self.error_classifier))
         if errors:
             raise ValidationFailed(f"сервис {self.name!r} объявлен некорректно", errors)
+        object.__setattr__(self, "data", MappingProxyType(dict(self.data)))
+        object.__setattr__(self, "fields", build_catalog(self.profile, self.attributes, self.data))
         self.validate_proxy_policy(self.proxy_policy)
         if PROBE_OPERATION not in self.operations:
             ops = {

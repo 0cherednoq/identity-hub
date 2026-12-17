@@ -248,3 +248,10 @@ def test_hub_public_surface_is_fixed_and_documented() -> None:
 
     guide = (ROOT / "docs" / "guide" / "api.md").read_text(encoding="utf-8")
     assert [name for name in sorted(HUB_PUBLIC) if f"`hub.{name}" not in guide] == []
+
+
+def test_field_catalog_types_are_public_and_documented() -> None:
+    names = {"DataField", "DataNamespace", "FieldCatalog", "FieldInfo"}
+    assert names <= set(identity_hub.__all__)
+    guide = (ROOT / "docs" / "guide" / "api.md").read_text(encoding="utf-8")
+    assert all(f"`{name}`" in guide for name in names)

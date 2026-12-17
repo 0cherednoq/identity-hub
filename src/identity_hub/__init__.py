@@ -50,6 +50,7 @@ from identity_hub.dispatch.notifications import (
 )
 from identity_hub.dispatch.webhooks import WebhookPolicy
 from identity_hub.domain.credentials import CredentialInput
+from identity_hub.domain.fields import DataField, DataNamespace, FieldCatalog, FieldInfo
 from identity_hub.domain.verification import VerificationMode, VerificationSpec, VerificationTier
 from identity_hub.enums import (
     AuthState,
@@ -218,6 +219,8 @@ __all__ = [
     "CredentialCandidate",
     "CredentialInput",
     "CredentialVerdict",
+    "DataField",
+    "DataNamespace",
     "DatabaseBusy",
     "DeliveryStatus",
     "DiagnosticPolicy",
@@ -227,6 +230,8 @@ __all__ = [
     "ErrorClassifier",
     "Event",
     "Fault",
+    "FieldCatalog",
+    "FieldInfo",
     "FileImporter",
     "FileSecretsProvider",
     "FormatLossWarning",
