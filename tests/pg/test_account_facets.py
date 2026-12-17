@@ -30,9 +30,19 @@ async def test_all_requested_blocks_share_one_read_only_query(space: SpaceHandle
     event.listen(db.sync_engine, "before_cursor_execute", capture)
     try:
         result = await space.admin.account_facets(
-            blocks=["lifecycle", "standing", "auth", "availability", "proxy", "leased", "has_override"]
+            blocks=[
+                "lifecycle",
+                "standing",
+                "auth",
+                "availability",
+                "proxy",
+                "leased",
+                "has_override",
+                "proxy_country",
+            ]
         )
-        assert result.blocks is not None and result.total == 1 and len(result.blocks) == 7
+        assert result.blocks is not None and result.total == 1 and len(result.blocks) == 8
+        assert result.blocks["proxy_country"] == {"none": 1}
         assert statements[:2] == ["SET TRANSACTION READ ONLY", "SET LOCAL statement_timeout = 2000"]
         assert statements[2] == "SET LOCAL jit = off"
         queries = [sql for sql in statements if sql.startswith("SELECT") and "set_config" not in sql]

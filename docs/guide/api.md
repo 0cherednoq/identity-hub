@@ -249,8 +249,11 @@ JSON. Неизвестный ввод завершается `ValidationFailed`;
 
 `space.admin.account_page(query, options=...)` возвращает `AccountPage`. Структурированные
 условия задаются через `AccountSearchOptions` из `identity_hub.read.search`.
+`AccountSearchOptions.proxy_country` принимает множество кодов стран назначенного прокси и значение
+`none` для аккаунтов без прокси или с прокси без страны.
 `space.admin.account_facets(query, options=..., blocks=..., timeout=2.0)` принимает те же условия
-и возвращает `AccountFacets` с полями `total`, `blocks` и `timed_out`.
+и возвращает `AccountFacets` с полями `total`, `blocks` и `timed_out`. Блок `proxy_country` включает
+страны прокси пространства, выбранные коды и `none`, в том числе со счётчиком 0.
 Тип `AccountFacets` импортируется из `identity_hub`.
 Семантика выбора и тайм-аута описана в [руководстве по аккаунтам](03-accounts.md#числа-по-блокам-фильтров).
 

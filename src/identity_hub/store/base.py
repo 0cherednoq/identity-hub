@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
@@ -22,6 +23,7 @@ from identity_hub.domain.field_aggregate import AggregateSpec, FieldAggregate
 from identity_hub.domain.profile_query import ProfileCondition, ProfileEquality, ProfileSort
 from identity_hub.domain.regions import RegionState
 from identity_hub.enums import LeaseEndReason
+from identity_hub.errors import ValidationFailed
 from identity_hub.events import Event, EventDraft, event_data
 from identity_hub.rollups import BucketSize, RollupDelta, RollupRow
 from identity_hub.snapshots import StateSnapshotFrame
@@ -1075,6 +1077,7 @@ class SearchFilter:
     standing_changed_to: datetime | None = None
     has_proxy: bool | None = None
     proxy_status: frozenset[str] = frozenset()
+    proxy_country: frozenset[str] = frozenset()
     credentials_rejected: bool | None = None
     verified: frozenset[str] = frozenset()
     auth_lost_from: datetime | None = None
@@ -1083,6 +1086,13 @@ class SearchFilter:
     sort_desc: bool = True
     profile_sort: ProfileSort | None = None
     profile_conditions: dict[str, tuple[tuple[ProfileCondition, ...], ...]] | None = None
+
+    def __post_init__(self) -> None:
+        if any(
+            not isinstance(value, str) or (value != "none" and re.fullmatch(r"[A-Z]{2}", value) is None)
+            for value in self.proxy_country
+        ):
+            raise ValidationFailed("proxy_country: укажите две заглавные латинские буквы или none")
 
 
 @dataclass(frozen=True, slots=True)

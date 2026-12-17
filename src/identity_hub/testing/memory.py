@@ -2786,6 +2786,11 @@ class MemoryTx(StoreTx):
                 return False
         proxy_id = self.state.bindings.get(row.id)
         proxy = self.state.proxies.get(proxy_id) if proxy_id is not None else None
+        if (
+            flt.proxy_country
+            and ((proxy.country if proxy is not None else None) or "none") not in flt.proxy_country
+        ):
+            return False
         if flt.proxy_status:
             if proxy is None and flt.has_proxy is not False:
                 return False
@@ -2865,11 +2870,24 @@ class MemoryTx(StoreTx):
     def _account_facet_counts(self, facets: FacetFilters) -> tuple[int, dict[str, dict[str, int]]]:
         total = 0
         counts = {name: dict.fromkeys(choices, 0) for name, choices in facets.choices.items()}
+        countries = counts.get("proxy_country")
+        if countries is not None:
+            keys = facets.proxy_country_keys.union(
+                proxy.country
+                for proxy in self.state.proxies.values()
+                if proxy.space_id == self.space.id and proxy.country is not None
+            )
+            countries.update(dict.fromkeys(keys, 0))
         for row in self.state.identities.values():
             if row.space_id != self.space.id or not self._matches_search(row, facets.common):
                 continue
             failed = {name for name, flt in facets.selected.items() if not self._matches_search(row, flt)}
             total += not failed
+            if countries is not None and not failed - {"proxy_country"}:
+                proxy_id = self.state.bindings.get(row.id)
+                proxy = self.state.proxies.get(proxy_id) if proxy_id is not None else None
+                country = (proxy.country if proxy is not None else None) or "none"
+                countries[country] += 1
             for name, choices in facets.choices.items():
                 if failed - {name}:
                     continue

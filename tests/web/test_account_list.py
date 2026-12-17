@@ -2,7 +2,7 @@
 
 from pydantic import BaseModel
 
-from identity_hub import IdentityCreate, IdentityHub, Service
+from identity_hub import IdentityCreate, IdentityHub, ProxyPolicy, Service
 from identity_hub.testing import MemoryStore
 from identity_hub.web import Principal, create_identity_api
 
@@ -81,6 +81,8 @@ async def test_account_projection_and_counts(api_client, account_backend):
             assert not columns["attributes.group"]["sortable"]
             assert "data.extra.group" not in columns
             assert "proxy" not in view["defaults"]["blocks"]
+            assert "proxy_country" not in view["defaults"]["blocks"]
+            assert all(block["key"] != "proxy_country" for block in view["blocks"])
             assert "credential_unverified" not in view["defaults"]["blocks"]
             assert {block["key"]: block["has_counts"] for block in view["blocks"]}["lifecycle"]
 
@@ -140,6 +142,48 @@ async def test_account_projection_and_counts(api_client, account_backend):
             )
             assert response.status_code == 200, response.text
             assert response.json()["rows"] == [{"id": row["id"], "revision": row["revision"]}]
+
+
+async def test_proxy_country_filter_and_counts(api_client, account_backend):
+    service = Service(name="with_proxy", title="Прокси", proxy_policy=ProxyPolicy(group="res"))
+    async with IdentityHub(**account_backend, services=[service]) as hub:
+        space = await hub.spaces.ensure("main")
+        proxy = await space.proxies.create("http://10.0.0.1:80", group="res", country="DE")
+        assigned = await space.identities.create(
+            IdentityCreate(service=service, external_ref="de"), actor="тест"
+        )
+        await space.identities.create(IdentityCreate(service=service, external_ref="none"), actor="тест")
+        async with space._tx() as tx:
+            await tx.bind_proxy(assigned.id, proxy.id, None)
+        app = create_identity_api(hub=hub, auth=auth, include={"accounts"})
+        async with api_client(app) as client:
+            client.headers["x-user"] = "reader"
+            response = await client.get(f"{PATH}/services/with_proxy/view-options")
+            assert response.status_code == 200, response.text
+            view = response.json()
+            assert {"key": "proxy_country", "has_counts": True} in view["blocks"]
+            assert "proxy_country" in view["defaults"]["blocks"]
+
+            conditions = {"service": service.name, "filters": {"proxy_country": ["DE", "PL"]}}
+            response = await client.post(f"{PATH}/accounts/query", json={**conditions, "columns": []})
+            assert response.status_code == 200, response.text
+            assert response.json()["total"] == 1
+            assert [row["id"] for row in response.json()["rows"]] == [str(assigned.id)]
+            response = await client.post(
+                f"{PATH}/accounts/facets", json={**conditions, "blocks": ["proxy_country"]}
+            )
+            assert response.status_code == 200, response.text
+            assert response.json() == {
+                "total": 1,
+                "blocks": {"proxy_country": {"DE": 1, "PL": 0, "none": 1}},
+                "timed_out": False,
+            }
+
+            for endpoint in ("query", "facets"):
+                response = await client.post(
+                    f"{PATH}/accounts/{endpoint}", json={"filters": {"proxy_country": ["de"]}}
+                )
+                assert response.status_code == 422, response.text
 
 
 async def test_account_list_permissions_and_invalid_input(api_client):
