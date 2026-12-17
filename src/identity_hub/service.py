@@ -10,6 +10,7 @@ from __future__ import annotations
 import inspect
 import ipaddress
 import re
+import warnings
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import InitVar, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -339,7 +340,9 @@ class Service(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unp
                 not isinstance(value, str) or value not in self.credentials.model_fields
             ):
                 raise ValidationFailed(f"{name}: укажите имя поля схемы credentials")
-        if profile_encrypted is not None:
+        if profile_encrypted is False:
+            warnings.warn("profile_encrypted устарел; уберите параметр", DeprecationWarning, stacklevel=3)
+        elif profile_encrypted is not None:
             raise ValidationFailed(
                 "profile_encrypted удалён; уберите параметр и переведите базу на версии 1.x"
             )

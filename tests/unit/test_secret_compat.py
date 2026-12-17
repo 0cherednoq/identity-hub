@@ -9,6 +9,7 @@ from identity_hub import (
     FileSecretsProvider,
     IdentityHub,
     SecretValue,
+    Service,
     StaticSecretsProvider,
     ValidationFailed,
 )
@@ -47,3 +48,12 @@ async def test_hub_accepts_legacy_options() -> None:
 def test_secret_value_is_a_string() -> None:
     value = SecretValue("строка")
     assert isinstance(value, str) and value == value.reveal() == "строка"
+
+
+def test_service_accepts_legacy_plaintext_option() -> None:
+    with pytest.warns(DeprecationWarning, match="profile_encrypted"):
+        assert Service("legacy", "Legacy", profile_encrypted=False).name == "legacy"
+    with pytest.raises(
+        ValidationFailed, match=r"profile_encrypted удалён; уберите параметр и переведите базу на версии 1\.x"
+    ):
+        Service("legacy", "Legacy", profile_encrypted=True)
