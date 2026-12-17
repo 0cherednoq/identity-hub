@@ -1,13 +1,13 @@
 """Ревизия 0050: оставить один формат хранения доступов."""
 
+import hashlib
+import json
 from collections.abc import Callable
 from typing import Any
 
 import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB
-
-from identity_hub.domain.fingerprint import fingerprint_value, sha256, value_fingerprint
 
 revision = "0050"
 down_revision = "0049"
@@ -96,8 +96,18 @@ def _recalculate(name: str, column: str, fields: tuple[str, ...], fingerprint: C
         after = rows[-1].id
 
 
+def _sha256(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
 def _proxy_fingerprint(row: Any) -> str:
-    return sha256(fingerprint_value(row.scheme, row.host, row.port, row.payload.get("username")))
+    username = row.payload.get("username") or ""
+    return _sha256(f"proxy:v1|{row.scheme}|{row.host.lower()}|{row.port}|{username}")
+
+
+def _value_fingerprint(row: Any) -> str:
+    # payload уже декодирован из JSONB. Формат отпечатка зафиксирован для ревизии 0050.
+    return _sha256(json.dumps(row.payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
 
 
 def upgrade() -> None:
@@ -113,7 +123,7 @@ def upgrade() -> None:
     )
     _recalculate("ih_proxies", "fingerprint", ("scheme", "host", "port", "payload"), _proxy_fingerprint)
     for name in ("ih_credentials", "ih_sessions"):
-        _recalculate(name, "value_fingerprint", ("payload",), lambda row: value_fingerprint(row.payload))
+        _recalculate(name, "value_fingerprint", ("payload",), _value_fingerprint)
     bind.execute(_table("ih_operation_keys").delete())
     bind.execute(
         _table("ih_services", "idempotency_fingerprint").update().values(idempotency_fingerprint=None)

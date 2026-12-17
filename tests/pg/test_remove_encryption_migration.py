@@ -1,7 +1,11 @@
 """Ревизия 0050 переносит открытые строки 0049 и отклоняет шифртекст."""
 
+import ast
+import json
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from importlib import import_module
+from inspect import getsource
 from uuid import uuid4
 
 import httpx
@@ -21,6 +25,7 @@ from identity_hub import (
     SecretRef,
 )
 from identity_hub.dispatch.webhooks import verify_signature
+from identity_hub.domain.fingerprint import fingerprint_value, sha256, value_fingerprint
 from identity_hub.postgres.migrate import alembic_config, migrate
 from tests.fixtures.services import FAKE_EXCHANGE
 
@@ -247,3 +252,47 @@ async def test_downgrade_requires_empty_access_tables(engine: AsyncEngine, schem
     async with engine.connect() as conn:
         with pytest.raises(RuntimeError, match="пустой таблицы"):
             await conn.run_sync(lambda sync: command.downgrade(alembic_config(schema, sync), "0049"))
+
+
+def test_migration_does_not_import_application_code() -> None:
+    migration = import_module("identity_hub.postgres.migrations.versions.0050_remove_encryption")
+    for node in ast.walk(ast.parse(getsource(migration))):
+        if isinstance(node, ast.ImportFrom):
+            assert not (node.module or "").startswith("identity_hub")
+        if isinstance(node, ast.Import):
+            assert all(not alias.name.startswith("identity_hub") for alias in node.names)
+
+
+async def test_upgrade_recalculates_canonical_fingerprints(engine: AsyncEngine, schema: str) -> None:
+    await _seed(engine, schema)
+    credentials = {"password": "пароль", "extra": {"б": [1, {"a": True}], "а": None}}
+    session = {"cookies": [{"domain": "пример.рф", "value": "сеанс"}], "origins": [{"local": {"я": "ю"}}]}
+    async with engine.begin() as conn:
+        for table, key, payload in (
+            ("ih_credentials", "name", credentials),
+            ("ih_sessions", "slot", session),
+        ):
+            await conn.execute(
+                text(f"""UPDATE "{schema}".{table} SET payload=CAST(:payload AS jsonb)
+                         WHERE {key} = 'default'"""),
+                {"payload": json.dumps(payload)},
+            )
+        await conn.execute(
+            text(f"""UPDATE "{schema}".ih_proxies SET host='Proxy.TEST', payload=CAST(:payload AS jsonb)
+                     WHERE fingerprint='keyed'"""),
+            {"payload": json.dumps({"username": "пользователь", "password": "секрет"})},
+        )
+    await migrate(engine, db_schema=schema)
+    async with engine.connect() as conn:
+        for table, key, payload in (
+            ("ih_credentials", "name", credentials),
+            ("ih_sessions", "slot", session),
+        ):
+            digest = await conn.scalar(
+                text(f"""SELECT value_fingerprint FROM "{schema}".{table} WHERE {key} = 'default'""")
+            )
+            assert digest == value_fingerprint(payload)
+        digest = await conn.scalar(
+            text(f"""SELECT fingerprint FROM "{schema}".ih_proxies WHERE host='Proxy.TEST'""")
+        )
+        assert digest == sha256(fingerprint_value("http", "Proxy.TEST", 8080, "пользователь"))
