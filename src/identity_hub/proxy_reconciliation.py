@@ -43,7 +43,7 @@ async def reconcile(
     subject = binding.allocation_id if binding else rows[0].id
     assert subject is not None
     current_service = await space.hub.resolve_service(identity.service)
-    fresh = pool._for_service(current_service)
+    fresh = await pool._for_service(current_service, tx=tx)
     primary = await tx.proxy_group(fresh.proxy_policy.group) if fresh.proxy_policy else None
     if request_base(fresh, primary) != request_base(pool, primary):
         raise ProxyAssignmentConflict("policy_changed", subject)

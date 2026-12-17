@@ -1342,7 +1342,7 @@ async def acquire(
     """
     # Resolve at the async boundary so a long-lived Pool observes a runtime
     # definition being disabled or revised by another process.
-    pool = pool._for_service(
+    pool = await pool._for_service(
         cast(
             "Service[TCreds, TSession]",
             await pool.space.hub.resolve_service(pool.service.name),

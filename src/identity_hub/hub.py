@@ -102,6 +102,7 @@ if TYPE_CHECKING:
 
     from identity_hub.lease import Lease
     from identity_hub.postgres.read_schema import ReadSchema
+    from identity_hub.proxy_rules import SavedProxyRules
     from identity_hub.read.overview import SpaceInfo, SpacesMatrix
 
 __all__ = ["IdentityHub", "Retention", "SpaceBase", "SpaceHandle", "Spaces"]
@@ -240,6 +241,7 @@ class IdentityHub:
         for template in service_templates:
             self.register_service_template(template)
         self._runtime_service_revisions: dict[str, int] = {}
+        self._proxy_rules_cache: dict[str, tuple[float, SavedProxyRules]] = {}
         self.service_definitions = ServiceDefinitions(self)
         self._spaces: dict[str, SpaceRef] = {}
         self._lease_losses: Counter[tuple[str, str]] = Counter()

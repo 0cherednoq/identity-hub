@@ -21,8 +21,9 @@ from identity_hub.errors import ValidationFailed
 from identity_hub.events import EventDraft
 from identity_hub.metrics import record_metric
 from identity_hub.protocols import TCreds, TSession
+from identity_hub.proxy_rules import ProxyRuleSnapshot, SavedProxyRules, load_saved_rules, resolve_rules
 from identity_hub.service import Pacing, ProxyDownPolicy, ProxyPolicy, Service
-from identity_hub.store.base import CandidateQuery, IdentityRow, LeaseOptions, QuotaCharge
+from identity_hub.store.base import CandidateQuery, IdentityRow, LeaseOptions, QuotaCharge, StoreTx
 
 if TYPE_CHECKING:
     from sqlalchemy import Select
@@ -157,6 +158,7 @@ class Pool(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpara
     _capacity_state: str = field(default="ok", init=False, repr=False)
     _proxy_override: ProxyPolicy | None = field(default=None, init=False, repr=False)
     _proxy_composed: ProxyPolicy | None = field(default=None, init=False, repr=False)
+    _proxy_rules: ProxyRuleSnapshot = field(init=False, repr=False)
     _capacity_owner: Pool[TCreds, TSession] | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -201,21 +203,56 @@ class Pool(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpara
 
         self._proxy_override = self.proxy_policy
         try:
-            self.proxy_policy = compose_proxy_policy(self.service.proxy_policy, self.proxy_policy)
+            composed = compose_proxy_policy(self.service.proxy_policy, self.proxy_policy)
         except ValueError as exc:
             raise ValidationFailed(str(exc)) from None
-        self.service.validate_proxy_policy(self.proxy_policy)
+        self.service.validate_proxy_policy(composed)
+        self._set_proxy_rules(
+            resolve_rules(
+                self.service.proxy_policy,
+                self._proxy_override,
+                SavedProxyRules(),
+                binding=composed.binding if composed is not None else None,
+            )
+        )
+
+    def _set_proxy_rules(self, snapshot: ProxyRuleSnapshot) -> None:
+        self._proxy_rules = snapshot
+        self.proxy_policy = None
+        if snapshot.rules.groups:
+            assignment = snapshot.rules.assignment
+            assert assignment is not None
+            if assignment.mode == "unbound" and snapshot.binding is not None:
+                raise ValidationFailed("режим без привязки несовместим с ProxyBindingPolicy")
+            self.proxy_policy = ProxyPolicy(
+                group=snapshot.rules.groups[0],
+                sticky=assignment.mode != "unbound",
+                max_identities=snapshot.max_identities,
+                on_proxy_down=snapshot.on_proxy_down,
+                binding=snapshot.binding,
+            )
         self._proxy_composed = self.proxy_policy
 
-    def _for_service(self, service: Service[TCreds, TSession]) -> Pool[TCreds, TSession]:
+    def _declared_proxy_policy(self) -> ProxyPolicy | None:
+        return self._proxy_override if self.proxy_policy is self._proxy_composed else self.proxy_policy
+
+    async def _for_service(
+        self, service: Service[TCreds, TSession], *, tx: StoreTx | None = None
+    ) -> Pool[TCreds, TSession]:
         """Снимок выдачи: параллельный acquire не меняет Service/policy уже выданной аренды."""
-        override = self._proxy_override if self.proxy_policy is self._proxy_composed else self.proxy_policy
+        override = self._declared_proxy_policy()
         snapshot = replace(self, service=service, proxy_policy=override)
+        saved = await load_saved_rules(self.space, service.name, tx=tx)
+        if saved.revision:
+            snapshot._set_proxy_rules(
+                resolve_rules(service.proxy_policy, override, saved, binding=snapshot._proxy_rules.binding)
+            )
         snapshot._capacity_owner = self._capacity_owner or self
         snapshot._service_revision = self.space.hub._runtime_service_revisions.get(service.name)
         if self._capacity_owner is None:
             self.service, self.proxy_policy = service, snapshot.proxy_policy
             self._proxy_override, self._proxy_composed = override, snapshot.proxy_policy
+            self._proxy_rules = snapshot._proxy_rules
         return snapshot
 
     @property

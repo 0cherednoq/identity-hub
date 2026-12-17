@@ -61,7 +61,7 @@ async def confirm_assignment(
     assert identity is not None
     try:
         service = await space.hub.resolve_service(identity.service)
-        fresh = pool._for_service(service)
+        fresh = await pool._for_service(service, tx=tx)
     except (NotFound, OperationNotAllowed, ValidationFailed):
         raise ProxyAssignmentConflict("policy_changed", allocation_id) from None
     policy = fresh.proxy_policy

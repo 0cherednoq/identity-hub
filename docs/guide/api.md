@@ -467,6 +467,18 @@ await space.proxies.recheck_due(checker)
 При пропущенном `ProxyPolicy.on_proxy_down` закреплённый включённый прокси сохраняется независимо
 от здоровья. `Proxy.checked_at` доступен при чтении прокси; `None` у нового прокси соответствует
 отображаемому статусу «Не проверен».
+
+`proxies.get_rules` принимает `service` и необязательный `pool`, возвращает `ProxyRuleSnapshot` с итоговыми
+правилами, картой `sources` и ревизией сохранённых правил (0 до первого сохранения).
+`proxies.save_rules` принимает `service`, `rules`, `revision`, `actor` и необязательный `pool`,
+заменяет переданные блоки
+целиком. Устаревшая ревизия даёт `ConcurrentModification`, блок из кода — `ValidationFailed`.
+Указанный `pool` добавляет его переопределения к проверке и итоговому снимку.
+
+`ProxyRules` содержит блоки `ProxyRuleBlock` и принимает `ProxyAssignmentRule`, список
+групп, `ProxyFilters`, `ProxyAccountStatusRules`, `ProxyReplacementRule` и `ProxyAfterUnbindRule`.
+`ProxyRuleSource` принимает `pool`, `service`, `saved`, `pool_initial`, `service_initial`
+и `default`. Сохранённая ревизия общая для сервиса во всех пространствах.
 Условия строятся через `RegionIn(region, states={...}, key=...)`, `AllOf(*rules)`, `AnyOf(*rules)`.
 Пустые композиции запрещены; неизвестный факт не удовлетворяет условию. У `auth` ключ по умолчанию
 `default`, у `verification` обязателен объявленный фактор. Правила поддерживают строгий JSON roundtrip

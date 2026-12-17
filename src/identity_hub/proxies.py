@@ -38,6 +38,7 @@ from identity_hub.events import EventDraft
 from identity_hub.identities import UNSET, _Unset
 from identity_hub.proxy_metadata import (
     COUNTRY_SOURCE_PRIORITY,
+    SCHEMES,
     normalize_country,
     validate_country_source,
     validate_kind,
@@ -54,7 +55,6 @@ __all__ = [
     "parse_proxy_url",
 ]
 
-SCHEMES = frozenset({"http", "https", "socks4", "socks5", "socks5h", "mtproxy"})
 ProxyChecker = Callable[[str], Awaitable[bool]]
 """Проверка прокси пользователем: URL с логином и паролем → работает ли."""
 
