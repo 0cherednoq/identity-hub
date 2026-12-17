@@ -11,6 +11,8 @@ from tests.fixtures.services import FAKE_TG
 from identity_hub import (
     ApiKey,
     BrowserSession,
+    Cookie,
+    Cookies,
     IdentityCreate,
     IdentityHub,
     Service,
@@ -89,6 +91,29 @@ async def test_access_page_and_detail(hub_under_test: IdentityHub, space: SpaceH
         await space.secrets.access_page([uuid4() for _ in range(501)])
     foreign = hub_under_test.space("foreign-access", create=True)
     assert not await foreign.secrets.access_page([identity_id])
+
+
+async def test_access_page_counts_two_cookies_in_saved_browser_session(
+    hub_under_test: IdentityHub, space: SpaceHandle
+) -> None:
+    service = replace(FAKE_TG, name="cookie_access", session=BrowserSession)
+    hub_under_test.register_service(service)
+    await hub_under_test.start()
+    identity = await space.identities.create(IdentityCreate(service=service, external_ref="a"), actor="test")
+    session = BrowserSession(
+        cookies=Cookies(
+            [
+                Cookie(name="sid", value="session-token", domain="site.test"),
+                Cookie(name="csrf", value="csrf-token", domain="site.test"),
+            ]
+        )
+    )
+    await space.secrets.replace_session(identity.id, session, actor="test", mode="replace")
+
+    page = await space.secrets.access_page([identity.id])
+    (summary,) = page[identity.id].sessions
+    assert summary.slot == "default"
+    assert summary.cookie_count == 2
 
 
 async def test_page_ranking_matches_login_candidate_on_random_data(space: SpaceHandle) -> None:
