@@ -115,10 +115,14 @@ def _space_info(ref: SpaceRef) -> SpaceInfo:
 
 
 async def list_spaces(
-    hub: IdentityHub, allowed_spaces: Collection[str] | None = None
+    hub: IdentityHub, allowed_spaces: Collection[str] | None = None, *, literal_scope: bool = False
 ) -> tuple[SpaceInfo, ...]:
     """List spaces after applying the caller's authorization scope."""
-    allowed = None if allowed_spaces is None or "*" in allowed_spaces else frozenset(allowed_spaces)
+    allowed = (
+        None
+        if allowed_spaces is None or (not literal_scope and "*" in allowed_spaces)
+        else frozenset(allowed_spaces)
+    )
     refs = await hub._store.list_spaces(allowed)
     return tuple(_space_info(ref) for ref in refs)
 
@@ -128,11 +132,12 @@ async def spaces_matrix(
     allowed_spaces: Collection[str] | None = None,
     *,
     service: str | None = None,
+    literal_scope: bool = False,
 ) -> SpacesMatrix:
     """Build current overviews only for already-authorized spaces."""
     if service is not None:
         hub.service(service)
-    spaces = await list_spaces(hub, allowed_spaces)
+    spaces = await list_spaces(hub, allowed_spaces, literal_scope=literal_scope)
     overviews: list[SpaceOverview] = []
     for space in spaces:
         handle = hub.space(space.slug, space.title, space_id=space.id)

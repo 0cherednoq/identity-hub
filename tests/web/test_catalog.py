@@ -128,6 +128,16 @@ async def test_catalog_sections(api_client, options, enabled):
                 "/v1/spaces/{space}/webhooks/deliveries/{id}/retry",
             }
         )
+    if "include" not in options:
+        expected.update(
+            {
+                "/v1/spaces/{space}/overview",
+                "/v1/spaces/{space}/overview/pool-capacity",
+                "/v1/spaces/matrix",
+                "/v1/spaces/create",
+                "/v1/background",
+            }
+        )
     assert set(schema["paths"]) == expected
     if enabled:
         models = schema["components"]["schemas"]

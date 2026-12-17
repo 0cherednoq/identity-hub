@@ -508,11 +508,12 @@ class IdentityHub:
         allowed_spaces: Collection[str] | None = None,
         *,
         service: str | None = None,
+        literal_scope: bool = False,
     ) -> SpacesMatrix:
         """Return current overview rows for authorized spaces."""
         from identity_hub.read.overview import spaces_matrix
 
-        return await spaces_matrix(self, allowed_spaces, service=service)
+        return await spaces_matrix(self, allowed_spaces, service=service, literal_scope=literal_scope)
 
     async def service_catalog(
         self, allowed_spaces: Collection[str] | None = None
@@ -522,10 +523,12 @@ class IdentityHub:
 
         return await service_catalog(self, allowed_spaces)
 
-    async def background_snapshot(self, allowed_spaces: Collection[str] | None = None) -> BackgroundSnapshot:
+    async def background_snapshot(
+        self, allowed_spaces: Collection[str] | None = None, *, literal_scope: bool = False
+    ) -> BackgroundSnapshot:
         from identity_hub.read.background import background_snapshot
 
-        return await background_snapshot(self, allowed_spaces)
+        return await background_snapshot(self, allowed_spaces, literal_scope=literal_scope)
 
     # --------------------------------------------------------- агрегаты событий
 
