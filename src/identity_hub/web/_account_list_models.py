@@ -9,6 +9,7 @@ from typing import Any
 from pydantic import TypeAdapter, ValidationError
 
 from identity_hub import AccountFacets, AccountProjectionPage, AccountViewOptions, SpaceHandle
+from identity_hub.domain.payloads import json_value
 from identity_hub.domain.query import REGION_KEYS, SearchQuery, parse_query
 from identity_hub.errors import ValidationFailed
 from identity_hub.read.access import AccessSummary
@@ -137,6 +138,8 @@ def _column_value(value: Any) -> Any:
         return asdict(value)
     if isinstance(value, tuple):
         return [_column_value(item) for item in value]
+    if isinstance(value, bytes | dict | list):
+        return json_value(value)
     return value
 
 

@@ -12,7 +12,6 @@ from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel
-from pydantic_core import to_jsonable_python
 
 from identity_hub._space import SpaceBase
 from identity_hub.domain.credentials import (
@@ -27,7 +26,7 @@ from identity_hub.domain.credentials import (
 from identity_hub.domain.data import validate_json_payload, validate_model
 from identity_hub.domain.fingerprint import value_fingerprint as hash_payload
 from identity_hub.domain.idempotency import SECRETS_FAMILY, command_fingerprint, namespace
-from identity_hub.domain.payloads import payload_dict, reveal
+from identity_hub.domain.payloads import json_value, model_from_payload, payload_dict, reveal
 from identity_hub.domain.regions import Command
 from identity_hub.enums import AuthState
 from identity_hub.errors import NotFound, TransitionNotAllowed, ValidationFailed
@@ -180,7 +179,7 @@ class SecretsAdminMixin(SpaceBase):
         fingerprint = command_fingerprint(
             operation,
             command,
-            {"value": to_jsonable_python(reveal(model.model_dump()))},
+            {"value": json_value(model.model_dump())},
         )
         claim = await tx.claim_idempotency_key(
             IdempotencyRequest(
@@ -208,16 +207,16 @@ class SecretsAdminMixin(SpaceBase):
             service = await self.hub.resolve_service(row.service)
             if kind == "credentials":
                 payload = await tx.get_credentials(identity_id)
-                value = service.credentials.model_validate(payload) if payload is not None else None
+                value = model_from_payload(service.credentials, payload) if payload is not None else None
             elif kind == "credential" and "/" in key:
                 cred_kind, _, cred_name = key.partition("/")
                 schema = service.credential_schema(cred_kind)
                 record = await tx.get_credential(identity_id, cred_kind, cred_name)
-                value = schema.model_validate(record[0]) if record else None
+                value = model_from_payload(schema, record[0]) if record else None
             elif kind == "session":
                 slot = key or "default"
                 found = await tx.get_session(identity_id, slot)
-                value = service.session_schema(slot).model_validate(found[0]) if found else None
+                value = model_from_payload(service.session_schema(slot), found[0]) if found else None
             elif kind == "evidence" and key:
                 spec = service.verification(key)
                 ver = await tx.load_verification(identity_id, key)

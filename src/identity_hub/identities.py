@@ -22,7 +22,7 @@ from identity_hub.domain.data import (
     validate_tags,
 )
 from identity_hub.domain.fingerprint import value_fingerprint as hash_payload
-from identity_hub.domain.payloads import payload_dict
+from identity_hub.domain.payloads import json_value, model_payload, payload_dict
 from identity_hub.domain.regions import Command, RegionState
 from identity_hub.enums import AuthState, ChangeSource, Lifecycle, Standing
 from identity_hub.errors import AlreadyExists, NotFound, ValidationFailed
@@ -100,13 +100,13 @@ def prepare_identity(
         raise ValidationFailed(f"lifecycle: неизвестное значение {lifecycle!r}")
     identity_id = identity_id or new_id()
 
-    attrs = validate_model(service.attributes, attributes or {}, "attributes").model_dump(mode="json")
+    attrs = model_payload(validate_model(service.attributes, attributes or {}, "attributes"))
     profile_model = validate_model(service.profile, profile or {}, "profile")
-    open_profile = profile_model.model_dump(mode="json", exclude_none=True)
+    open_profile = model_payload(profile_model, exclude_none=True)
     clean_labels = validate_labels(labels or {})
     clean_tags = validate_tags(tags)
     validate_json_payload(attrs, "attributes")
-    validate_json_payload(profile_model.model_dump(mode="json"), "profile")
+    validate_json_payload(open_profile, "profile")
     validate_json_payload(clean_labels, "labels")
 
     creds_payload = None
@@ -497,13 +497,13 @@ class IdentitiesMixin(SpaceBase):
     ) -> IdentityRow:
         """Технические параметры, валидируются схемой сервиса (FR-3.1)."""
         validate_json_payload(
-            attributes.model_dump(mode="json") if isinstance(attributes, BaseModel) else dict(attributes),
+            model_payload(attributes) if isinstance(attributes, BaseModel) else json_value(dict(attributes)),
             "attributes",
         )
 
         def mutate(row: IdentityRow, _: dict[str, Any]) -> dict[str, Any]:
             schema = self.hub.service(row.service).attributes
-            return {"attributes": validate_model(schema, attributes, "attributes").model_dump(mode="json")}
+            return {"attributes": model_payload(validate_model(schema, attributes, "attributes"))}
 
         return await self._mutate(identity_id, actor, mutate)
 
@@ -517,7 +517,7 @@ class IdentitiesMixin(SpaceBase):
     ) -> IdentityRow:
         """Профиль персоны (FR-3.2): слияние с текущим (или замена), валидация схемой сервиса."""
         validate_json_payload(
-            changes.model_dump(mode="json") if isinstance(changes, BaseModel) else dict(changes), "profile"
+            model_payload(changes) if isinstance(changes, BaseModel) else json_value(dict(changes)), "profile"
         )
 
         def mutate(row: IdentityRow, current: dict[str, Any]) -> dict[str, Any]:
@@ -527,8 +527,8 @@ class IdentitiesMixin(SpaceBase):
             )
             merged = incoming if replace else {**current, **incoming}
             merged = {k: v for k, v in merged.items() if v is not None}
-            model = validate_model(service.profile, merged, "profile")
-            open_part = model.model_dump(mode="json", exclude_none=True)
+            model = validate_model(service.profile, merged, "profile", stored=not replace)
+            open_part = model_payload(model, exclude_none=True)
             return {"profile": open_part}
 
         return await self._mutate(identity_id, actor, mutate)
@@ -554,7 +554,7 @@ class IdentitiesMixin(SpaceBase):
             profile.model_dump(exclude_unset=True) if isinstance(profile, BaseModel) else profile
         )
         if profile_changes is not None:
-            validate_json_payload(profile_changes, "profile")
+            validate_json_payload(json_value(profile_changes), "profile")
         if labels is not None:
             validate_json_payload(dict(labels), "labels")
 
@@ -573,8 +573,8 @@ class IdentitiesMixin(SpaceBase):
             if profile_changes is not None:
                 service = self.hub.service(row.service)
                 merged = {k: v for k, v in {**current, **profile_changes}.items() if v is not None}
-                model = validate_model(service.profile, merged, "profile")
-                values["profile"] = model.model_dump(mode="json", exclude_none=True)
+                model = validate_model(service.profile, merged, "profile", stored=True)
+                values["profile"] = model_payload(model, exclude_none=True)
             return values
 
         return await self._mutate(identity_id, actor, mutate)

@@ -15,14 +15,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-import pydantic_core
 from pydantic import BaseModel
 
 from identity_hub._ids import new_id
 from identity_hub._space import SpaceBase, logger, require_actor_and_reason
 from identity_hub.acceptance import AcceptPolicy
 from identity_hub.domain.credentials import CredentialInput
-from identity_hub.domain.payloads import payload_dict, reveal
+from identity_hub.domain.payloads import payload_dict, restore_binary, reveal
 from identity_hub.domain.regions import Observation
 from identity_hub.enums import AuthState, ChangeSource, Lifecycle, SessionStatus
 from identity_hub.errors import IdentityHubError, ValidationFailed, describe_error
@@ -1230,7 +1229,7 @@ def _record_payload(record: ImportRecord) -> dict[str, Any]:
             {
                 "kind": item.kind,
                 "name": item.name,
-                "value": pydantic_core.to_jsonable_python(reveal(item.value)),
+                "value": reveal(item.value.model_dump() if isinstance(item.value, BaseModel) else item.value),
                 "public_value": dict(item.public_value) if item.public_value is not None else None,
                 "expires_at": item.expires_at.isoformat() if item.expires_at is not None else None,
             }
@@ -1240,6 +1239,7 @@ def _record_payload(record: ImportRecord) -> dict[str, Any]:
 
 
 def _payload_record(value: Mapping[str, Any]) -> ImportRecord:
+    value = restore_binary(dict(value))
     raw_id = value.get("id")
     return ImportRecord(
         external_ref=str(value["external_ref"]),
@@ -1273,17 +1273,11 @@ def _session_payload(value: BaseModel | Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(value, Cookies):
         value = BrowserSession(cookies=value)
     if isinstance(value, BaseModel):
-        converted = pydantic_core.to_jsonable_python(reveal(value.model_dump()))
+        converted = reveal(value.model_dump())
         if not isinstance(converted, dict):
             raise ValidationFailed("сессия импорта должна сериализоваться в JSON-объект")
         return converted
     return dict(value)
-
-
-def _to_json(value: Any) -> bytes:
-    import pydantic_core
-
-    return pydantic_core.to_json(value)
 
 
 async def _aiter(

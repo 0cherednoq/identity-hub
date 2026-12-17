@@ -20,6 +20,7 @@ from uuid import UUID
 
 from identity_hub._space import SpaceBase
 from identity_hub.domain.fields import FieldInfo
+from identity_hub.domain.payloads import restore_binary
 from identity_hub.domain.profile_query import (
     TYPED_EQUALITY_KINDS,
     ProfileCondition,
@@ -509,7 +510,7 @@ class SearchMixin(SpaceBase):
                     ),
                     tags=tuple(row.tags),
                     labels=dict(row.labels),
-                    profile=dict(row.profile),
+                    profile=restore_binary(dict(row.profile)),
                     has_override=any(
                         state.pinned_until is not None and state.pinned_until > now for _, _, state in regions
                     ),
@@ -522,7 +523,7 @@ class SearchMixin(SpaceBase):
                     created_at=row.created_at,
                     updated_at=row.updated_at,
                     revision=row.revision,
-                    attributes=dict(row.attributes),
+                    attributes=restore_binary(dict(row.attributes)),
                     note=row.note,
                 )
             )

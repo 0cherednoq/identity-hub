@@ -9,6 +9,7 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
+from identity_hub.domain.payloads import json_value, model_payload
 from identity_hub.identity_data import DataRecord
 from identity_hub.read.access import AccessDetail
 from identity_hub.read.cards import IdentityCard
@@ -23,9 +24,7 @@ class DataValueResponse:
 
     @classmethod
     def from_record(cls, record: DataRecord[BaseModel]) -> DataValueResponse:
-        return cls(
-            record.value.model_dump(mode="json"), record.schema_version, record.version, record.updated_at
-        )
+        return cls(model_payload(record.value), record.schema_version, record.version, record.updated_at)
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,8 +100,8 @@ class AccountCardResponse:
             auth=item.auth_state,
             availability=item.availability,
             availability_until=item.availability_until,
-            profile=item.profile,
-            attributes=item.attributes,
+            profile=json_value(item.profile),
+            attributes=json_value(item.attributes),
             labels=item.labels,
             tags=item.tags,
             note=item.note,
@@ -129,11 +128,13 @@ class AccountCardResponse:
             eligible=card.eligible,
             blockers=card.blockers,
             credentials=[
-                CredentialValueResponse(asdict(entry.record), entry.state, entry.value)
+                CredentialValueResponse(asdict(entry.record), entry.state, json_value(entry.value))
                 for entry in access.credentials
             ],
             sessions=[
-                SessionValueResponse(entry.id, entry.slot, entry.state, entry.expires_at, entry.value)
+                SessionValueResponse(
+                    entry.id, entry.slot, entry.state, entry.expires_at, json_value(entry.value)
+                )
                 for entry in access.sessions
             ],
         )

@@ -691,7 +691,8 @@
               "date",
               "datetime",
               "list",
-              "object"
+              "object",
+              "binary"
             ],
             "type": "string"
           },
