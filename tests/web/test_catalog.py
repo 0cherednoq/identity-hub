@@ -1,0 +1,268 @@
+"""HTTP-контракт каталога, в том числе для динамических сервисов."""
+
+from typing import Annotated
+
+import pytest
+from pydantic import BaseModel, SecretStr
+from tests._backends import selected_backends
+from tests.fixtures.services import FAKE_TG
+
+from identity_hub import (
+    DataField,
+    IdentityCreate,
+    IdentityHub,
+    RuntimeServiceCreate,
+    RuntimeServiceDefinition,
+    Service,
+)
+from identity_hub.testing import MemoryStore
+from identity_hub.web import Principal, create_identity_api
+
+CATALOG_URLS = (
+    "/v1/spaces",
+    "/v1/spaces/visible/services",
+    "/v1/spaces/visible/services/fake_tg",
+    "/v1/spaces/visible/services/fake_tg/fields",
+)
+CATALOG_PATHS = {
+    "/v1/spaces",
+    "/v1/spaces/{space}/services",
+    "/v1/spaces/{space}/services/{service}",
+    "/v1/spaces/{space}/services/{service}/fields",
+}
+
+
+@pytest.mark.parametrize(
+    ("options", "enabled"),
+    [
+        ({}, True),
+        ({"include": {"catalog"}}, True),
+        ({"include": set()}, False),
+        ({"exclude": {"catalog"}}, False),
+        ({"exclude": set()}, True),
+    ],
+)
+async def test_catalog_sections(api_client, options, enabled):
+    async with IdentityHub(store=MemoryStore(), services=[FAKE_TG]) as hub:
+        await hub.spaces.ensure("visible")
+        app = create_identity_api(hub=hub, auth=lambda request: Principal("Оператор"), **options)
+        async with api_client(app) as client:
+            assert (await client.get("/v1/me")).status_code == 200
+            for url in CATALOG_URLS:
+                response = await client.get(url)
+                assert response.status_code == (200 if enabled else 404)
+                if not enabled:
+                    assert response.json() == {
+                        "error": {"code": "not_found", "message": "Ручка не найдена", "details": []}
+                    }
+            schema = (await client.get("/schema")).json()
+
+    assert set(schema["paths"]) == ({"/v1/me"} | CATALOG_PATHS if enabled else {"/v1/me"})
+    if enabled:
+        models = schema["components"]["schemas"]
+        assert set(models["SpaceResponse"]["properties"]) == {"id", "slug", "title", "timezone"}
+        assert set(models["ServiceResponse"]["properties"]) == {
+            "name",
+            "title",
+            "url",
+            "total",
+            "spaces",
+            "fields",
+            "schemas",
+            "operations",
+            "verifications",
+            "tiers",
+            "standing_codes",
+            "proxy_policy",
+            "capabilities",
+        }
+        assert set(models["CatalogFieldResponse"]["properties"]) == {
+            "key",
+            "source",
+            "namespace",
+            "path",
+            "kind",
+            "title",
+            "unit",
+            "description",
+            "choices",
+            "filterable",
+            "sortable",
+            "aggregate",
+            "history",
+        }
+        assert all(schema["paths"][path]["get"]["tags"] == ["catalog"] for path in CATALOG_PATHS)
+
+
+async def test_catalog_permissions_and_space_scope(api_client):
+    def auth(request):
+        return {
+            "restricted": Principal("Оператор", spaces=frozenset({"visible", "missing"})),
+            "all": Principal("Оператор"),
+            "empty": Principal("Оператор", spaces=frozenset()),
+            "asterisk": Principal("Оператор", spaces=frozenset({"*"})),
+            "writer": Principal("Оператор", permissions=frozenset({"write"})),
+        }.get(request.headers.get("x-user"))
+
+    async with IdentityHub(store=MemoryStore(), services=[FAKE_TG]) as hub:
+        visible = await hub.spaces.ensure("visible", "Доступное")
+        await hub.spaces.ensure("hidden")
+        star = await hub.spaces.ensure("*")
+        await visible.identities.create(
+            IdentityCreate(service="fake_tg", external_ref="visible"), actor="test"
+        )
+        await star.identities.create(IdentityCreate(service="fake_tg", external_ref="star"), actor="test")
+        app = create_identity_api(hub=hub, auth=auth)
+        async with api_client(app) as client:
+            for url in CATALOG_URLS:
+                denied = await client.get(url)
+                assert denied.status_code == 401
+                forbidden = await client.get(url, headers={"x-user": "writer"})
+                assert forbidden.status_code == 403
+
+            for user, slugs in [
+                ("restricted", ["visible"]),
+                ("all", ["*", "hidden", "visible"]),
+                ("empty", []),
+                ("asterisk", ["*"]),
+            ]:
+                response = await client.get("/v1/spaces", headers={"x-user": user})
+                assert response.status_code == 200
+                assert [item["slug"] for item in response.json()] == slugs
+                if user == "restricted":
+                    assert response.json() == [
+                        {
+                            "id": str((await visible.ref()).id),
+                            "slug": "visible",
+                            "title": "Доступное",
+                            "timezone": "UTC",
+                        }
+                    ]
+
+            response = await client.get("/v1/spaces/*/services/fake_tg", headers={"x-user": "asterisk"})
+            assert response.status_code == 200
+            assert response.json()["total"] == 1
+            assert response.json()["spaces"] == [{"space_slug": "*", "count": 1}]
+
+            for url in CATALOG_URLS[1:]:
+                for slug, status, code in [
+                    ("hidden", 403, "forbidden"),
+                    ("outside-scope", 403, "forbidden"),
+                    ("missing", 404, "not_found"),
+                    ("visible", 200, None),
+                ]:
+                    response = await client.get(
+                        url.replace("/visible/", f"/{slug}/"), headers={"x-user": "restricted"}
+                    )
+                    assert response.status_code == status
+                    if code is not None:
+                        assert response.json()["error"]["code"] == code
+
+            for url in CATALOG_URLS[2:]:
+                response = await client.get(
+                    url.replace("fake_tg", "missing"), headers={"x-user": "restricted"}
+                )
+                assert response.status_code == 404
+                assert response.json()["error"]["code"] == "not_found"
+
+
+class Wallet(BaseModel):
+    coins: Annotated[int, DataField("Монеты", unit="шт.", aggregate={"sum", "count"}, history=True)]
+    private_key: SecretStr
+
+
+class Config(BaseModel):
+    pass
+
+
+class WalletTemplate:
+    name = "wallet/v1"
+    config_schema = Config
+
+    def build(self, definition: RuntimeServiceDefinition) -> Service:
+        return Service(
+            name=definition.name, title=definition.title, url=definition.url, data={"wallet": Wallet}
+        )
+
+
+@pytest.fixture(
+    params=[
+        pytest.param(backend, marks=pytest.mark.pg) if backend == "postgres" else backend
+        for backend in selected_backends()
+    ]
+)
+def backend(request):
+    """Оба хаба используют одно хранилище, но каждый имеет свой кэш сервисов."""
+    if request.param == "postgres":
+        return {"sessionmaker": request.getfixturevalue("sessionmaker")}
+    return {"store": MemoryStore()}
+
+
+async def test_runtime_catalog_uses_durable_definitions(api_client, backend):
+    async with (
+        IdentityHub(**backend, services=[FAKE_TG], service_templates=[WalletTemplate()]) as reader,
+        IdentityHub(**backend, services=[FAKE_TG], service_templates=[WalletTemplate()]) as writer,
+    ):
+        visible = await writer.spaces.ensure("visible")
+        hidden = await writer.spaces.ensure("hidden")
+        app = create_identity_api(
+            hub=reader, auth=lambda request: Principal("Оператор", spaces=frozenset({"visible"}))
+        )
+        async with api_client(app) as client:
+            response = await client.get("/v1/spaces/visible/services")
+            assert response.status_code == 200
+            assert [item["name"] for item in response.json()] == ["fake_tg"]
+
+            definition = await writer.service_definitions.create(
+                RuntimeServiceCreate(name="farm", title="Ферма", url=None, template=WalletTemplate.name),
+                actor="test",
+            )
+            for space in (visible, hidden):
+                await space.identities.create(
+                    IdentityCreate(service="farm", external_ref=space.slug), actor="test"
+                )
+            response = await client.get("/v1/spaces/visible/services")
+            assert response.status_code == 200
+            telegram, farm = response.json()
+            assert (farm["name"], farm["title"], farm["total"]) == ("farm", "Ферма", 1)
+            assert farm["spaces"] == [{"space_slug": "visible", "count": 1}]
+            assert telegram["name"] == "fake_tg"
+            read_channel = next(item for item in telegram["operations"] if item["kind"] == "read_channel")
+            assert read_channel["quotas"][0]["limit"] == 100
+            assert (await client.get("/v1/spaces/visible/services/farm")).json() == farm
+
+            response = await client.get("/v1/spaces/visible/services/farm/fields")
+            assert response.status_code == 200
+            assert response.json() == farm["fields"]
+            fields = {field["key"]: field for field in response.json()}
+            assert fields["data.wallet.coins"] == {
+                "key": "data.wallet.coins",
+                "source": "data",
+                "namespace": "wallet",
+                "path": ["coins"],
+                "kind": "integer",
+                "title": "Монеты",
+                "unit": "шт.",
+                "description": None,
+                "choices": [],
+                "filterable": True,
+                "sortable": True,
+                "aggregate": ["count", "sum"],
+                "history": True,
+            }
+            assert "data.wallet.private_key" not in fields
+
+            updated = await writer.service_definitions.update(
+                "farm", title="Ферма 2", expected_revision=definition.revision, actor="test"
+            )
+            response = await client.get("/v1/spaces/visible/services/farm")
+            assert response.status_code == 200
+            assert response.json()["title"] == "Ферма 2"
+            await writer.service_definitions.disable("farm", expected_revision=updated.revision, actor="test")
+            response = await client.get("/v1/spaces/visible/services")
+            assert response.status_code == 200
+            assert [item["name"] for item in response.json()] == ["fake_tg"]
+            for suffix in ("", "/fields"):
+                response = await client.get(f"/v1/spaces/visible/services/farm{suffix}")
+                assert response.status_code == 409
+                assert response.json()["error"]["code"] == "operation_not_allowed"

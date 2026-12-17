@@ -235,17 +235,15 @@ async def service_catalog(
     hub: IdentityHub,
     allowed_spaces: Collection[str] | None = None,
 ) -> tuple[ServiceDescriptor, ...]:
-    matrix = await hub.spaces_matrix(allowed_spaces)
-    counts = {
-        service.name: {
-            space.space.slug: next(
-                (item.total for item in space.services if item.service == service.name),
-                0,
-            )
-            for space in matrix.spaces
-        }
-        for service in hub.services
-    }
+    services = await hub._active_services()
+    counts: dict[str, dict[str, int]] = {service.name: {} for service in services}
+    for space in await hub.list_spaces(allowed_spaces):
+        handle = hub.space(space.slug, space_id=space.id)
+        async with handle._tx(own=True) as tx:
+            snapshot = await tx.overview_snapshot()
+        totals = {row.service: row.total for row in snapshot.services}
+        for name, space_counts in counts.items():
+            space_counts[space.slug] = totals.get(name, 0)
     return tuple(
-        _descriptor(service, counts[service.name]) for service in sorted(hub.services, key=lambda x: x.name)
+        _descriptor(service, counts[service.name]) for service in sorted(services, key=lambda x: x.name)
     )
