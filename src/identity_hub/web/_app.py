@@ -18,8 +18,9 @@ from identity_hub.web._events import events_routes
 from identity_hub.web._imports import imports_routes
 from identity_hub.web._leases import leases_routes
 from identity_hub.web._notifications import notifications_routes
+from identity_hub.web._webhooks import webhooks_routes
 
-_SECTIONS = frozenset({"notifications", "events", "leases", "catalog", "accounts", "imports"})
+_SECTIONS = frozenset({"webhooks", "notifications", "events", "leases", "catalog", "accounts", "imports"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +71,8 @@ def create_identity_api(
         routes.append(events_routes(hub, auth))
     if "notifications" in sections:
         routes.append(notifications_routes(hub, auth))
+    if "webhooks" in sections:
+        routes.append(webhooks_routes(hub, auth))
     return Litestar(
         route_handlers=routes,
         exception_handlers={Exception: error_response},
