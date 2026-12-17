@@ -42,7 +42,7 @@ class WebhookEnabledRequest(EnabledRequest):
 
 class WebhookRotateRequest(IntegrationRequest):
     secret: Annotated[SecretStr, Field(min_length=1)]
-    overlap: timedelta = timedelta(hours=1)
+    overlap: timedelta = Field(default_factory=lambda: timedelta(hours=1))
 
 
 class WebhookTestResponse(SectionResponse):
