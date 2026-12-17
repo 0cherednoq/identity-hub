@@ -43,6 +43,24 @@ Publishing starts only after the GitHub Release is published. The workflow build
 wheel and source distribution, stores build provenance, attaches both files to the GitHub Release,
 and uploads the same files to PyPI.
 
+## Publish a pre-release from `next`
+
+The `next` branch carries the `2.0.0aN` line while `master` keeps `1.x`. The workflow does not depend on
+the branch, so the steps above apply with these differences:
+
+1. Before the first `2.0.0a1`, publish the stable `1.0.0` from `master` and pin existing projects to
+   `identity-hub>=1.0.0,<2`. While PyPI only has alphas, a plain `pip install identity-hub` selects the
+   newest one. A requirement that names an alpha, such as `>=1.0.0a12`, accepts `2.0.0a1` even after
+   `1.0.0` exists.
+2. Set the version to `2.0.0aN` on `next` and add its `CHANGELOG.md` section with the schema revision.
+3. Create the GitHub Release with target `next`, tag `v2.0.0aN`, and the **pre-release** option, so it is
+   not shown as the latest release.
+4. Never edit a migration that was part of a published pre-release. Fix it with a new migration.
+5. Do not add migrations to `master` while `next` is open. Merge every `1.0.x` fix into `next`.
+
+Projects that use `next` need their own database or `db_schema`: after its migrations, `1.x` processes
+refuse to start on the same schema.
+
 ## Verify the release
 
 1. Confirm both `.whl` and `.tar.gz` files appear on the GitHub Release and PyPI.
