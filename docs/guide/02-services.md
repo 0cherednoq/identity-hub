@@ -159,6 +159,7 @@ TELEGRAM = Service(
 | `verifications`, `tiers` | `()` | Факторы и уровни верификации → [верификация](06-verification.md) |
 | `quarantine_threshold` | `5.0` | Порог `error_score` для автоматического карантина |
 | `importers` | `()` | Ваши читатели файлов для `imports.run_files` |
+| `sources` | `()` | Источники аккаунтов для `imports.read_source`. Именованный параметр |
 | `default_accept` | `None` | Политика проверки новых импортированных аккаунтов через `hub.workers.acceptance` |
 | `disable_rejected_credentials` | `False` | Сразу переводить отмеченную адаптером отклонённую пару credentials в `disabled` |
 
@@ -349,6 +350,46 @@ TELEGRAM = Service(
 
 Подробно: [вход](05-login.md), [пробы](04-states.md#синхронизация-статусов-с-платформой),
 [классификатор ошибок](08-limits.md#классификатор-ошибок).
+
+## Источники аккаунтов
+
+`Service.sources` перечисляет способы прочитать аккаунты. Источник реализует `AccountSource`:
+`title` — название в интерфейсе, `accepts` — подсказки выбора файла (например, `(".zip",)`),
+`options` — схема Pydantic для параметров или `None`. Метод `read(upload, options)` асинхронно
+отдаёт `ImportRecord` и `ImportProblem`. `Upload.files` хранит пути с исходными именами,
+в том числе путь к целому архиву. Пустой кортеж подходит для источника, которому достаточно
+параметров. Последним в списке появляется источник «Файлы», если объявлены `Service.importers`.
+Его подсказки форматов пусты, потому что прежний интерфейс определяет поддержку по самому пути.
+
+Тяжёлую синхронную работу источник передаёт в `await run_source_sync(функция, *аргументы)`.
+Этот вызов выполняет один шаг в рабочем потоке. Для постепенной выдачи записей выполняйте
+отдельный шаг на запись или файл. После отмены уже начавшийся синхронный шаг может закончиться
+в потоке, поэтому открывайте ресурсы для такого шага внутри рабочей функции.
+
+```python
+from collections.abc import AsyncIterator
+
+from pydantic import BaseModel
+
+from identity_hub import ImportRecord, Service, Upload
+
+
+class Selection(BaseModel):
+    ref: str
+
+
+class ExampleSource:
+    title = "Один аккаунт"
+    accepts = ()
+    options = Selection
+
+    async def read(self, upload: Upload, options: BaseModel | None) -> AsyncIterator[ImportRecord]:
+        assert isinstance(options, Selection)
+        yield ImportRecord(external_ref=options.ref)
+
+
+example = Service(name="example", title="Example", sources=(ExampleSource(),))
+```
 
 ## Регистрация в хабе и изменение сервиса
 

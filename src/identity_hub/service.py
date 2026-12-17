@@ -44,6 +44,7 @@ from identity_hub.protocols import (
     _MappingClassifier,
 )
 from identity_hub.proxy_assignment import ProxyBindingPolicy, predicate_regions
+from identity_hub.sources import AccountSource, _FilesSource
 
 __all__ = [
     "PROBE_OPERATION",
@@ -276,6 +277,7 @@ class Service(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unp
     diagnostics: DiagnosticPolicy | None = None
     login_field: str | None = field(default=None, kw_only=True)
     password_field: str | None = field(default=None, kw_only=True)
+    sources: tuple[AccountSource, ...] = field(default=(), kw_only=True)
 
     def diagnostic_policy(self) -> DiagnosticPolicy:
         """Политика диагностического допуска сервиса или политика по умолчанию."""
@@ -360,6 +362,11 @@ class Service(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unp
                 object.__setattr__(self, "error_classifier", _MappingClassifier(self.error_classifier))
         if errors:
             raise ValidationFailed(f"сервис {self.name!r} объявлен некорректно", errors)
+        # При dataclasses.replace адаптер строится заново из актуальных importers.
+        sources = tuple(source for source in self.sources if not isinstance(source, _FilesSource))
+        if self.importers:
+            sources = (*sources, _FilesSource(self.importers))
+        object.__setattr__(self, "sources", sources)
         object.__setattr__(self, "data", MappingProxyType(dict(self.data)))
         object.__setattr__(self, "fields", build_catalog(self.profile, self.attributes, self.data))
         self.validate_proxy_policy(self.proxy_policy)

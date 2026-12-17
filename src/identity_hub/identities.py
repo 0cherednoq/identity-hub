@@ -93,9 +93,12 @@ def prepare_identity(
     lifecycle: Lifecycle | str = Lifecycle.PROVISIONING,
     auth_state: AuthState | str | None = None,
     credential_records: Iterable[CredentialInput] = (),
+    _normalized_ref: str | None = None,
 ) -> PreparedIdentity:
     """Валидация схемами сервиса и подготовка данных (FR-2.4: до обращения к БД)."""
-    normalized_ref = service.normalize_external_ref(external_ref)  # IMP-08: до поиска и вставки
+    normalized_ref = (
+        service.normalize_external_ref(external_ref) if _normalized_ref is None else _normalized_ref
+    )
     if str(lifecycle) not in set(Lifecycle):
         raise ValidationFailed(f"lifecycle: неизвестное значение {lifecycle!r}")
     identity_id = identity_id or new_id()

@@ -328,3 +328,36 @@ def test_account_card_and_bulk_library_api_is_public_and_documented() -> None:
     assert callable(Identities.apply_many)
     guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
     assert all(f"`{name}`" in guide for name in ("load_declared", "apply_many", "require_complete"))
+
+
+def test_import_problem_is_public_and_documented() -> None:
+    from identity_hub.importing import ImportProblem
+
+    assert "ImportProblem" in identity_hub.__all__
+    assert identity_hub.ImportProblem is ImportProblem
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert "`ImportProblem`" in guide
+
+
+def test_import_check_is_public_and_documented() -> None:
+    from identity_hub.api.imports import Imports
+
+    names = {"ImportCheckReport", "ImportCheckRecord", "ImportFieldError"}
+    assert names <= set(identity_hub.__all__)
+    assert callable(Imports.check)
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert all(f"`{name}`" in guide for name in (*names, "imports.check"))
+
+
+def test_account_sources_are_public_and_documented() -> None:
+    import inspect
+
+    from identity_hub.api.imports import Imports
+
+    names = {"AccountSource", "Upload", "run_source_sync"}
+    assert names <= set(identity_hub.__all__)
+    assert callable(Imports.read_source)
+    param = inspect.signature(identity_hub.Service).parameters["sources"]
+    assert param.kind is inspect.Parameter.KEYWORD_ONLY and param.default == ()
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert all(f"`{name}`" in guide for name in (*names, "imports.read_source", "Service.sources"))

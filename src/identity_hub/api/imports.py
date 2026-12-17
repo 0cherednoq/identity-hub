@@ -7,16 +7,26 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Iterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
+
+from pydantic import BaseModel
 
 from identity_hub.acceptance import AcceptPolicy
 from identity_hub.api._base import Namespace
 from identity_hub.errors import NotFound
-from identity_hub.importing import BatchHook, ImportRecord, ImportReport, OnExisting
+from identity_hub.importing import (
+    BatchHook,
+    ImportCheckReport,
+    ImportProblem,
+    ImportRecord,
+    ImportReport,
+    OnExisting,
+)
 from identity_hub.service import Service
+from identity_hub.sources import Upload, _read_source
 
 if TYPE_CHECKING:
     from identity_hub.read.admin_state import ImportRunInfo
@@ -33,7 +43,7 @@ class Imports(Namespace):
         self,
         *,
         service: Service | str,
-        records: Iterable[ImportRecord] | AsyncIterable[ImportRecord],
+        records: Iterable[ImportRecord | ImportProblem] | AsyncIterable[ImportRecord | ImportProblem],
         batch_size: int = 500,
         on_existing: OnExisting | str = OnExisting.SKIP,
         merge_sessions: str = "keep",
@@ -58,7 +68,8 @@ class Imports(Namespace):
 
         Повтор идемпотентен: существующие попадают в `skipped` (или обновляют сессии при
         `on_existing="update_session"`, или падают в `failed` при `"fail"`). Негодная запись —
-        в `failed` с причиной, остальные импортируются. `max_identities` — ёмкость прокси,
+        в `failed` с причиной, остальные импортируются. `ImportProblem` добавляется в `failed`
+        парой `(source, message)`. `max_identities` — ёмкость прокси,
         создаваемых из `ImportRecord.proxy`; запись сверх ёмкости прокси отклоняется.
         """
         return await self._space._import_many(
@@ -77,6 +88,16 @@ class Imports(Namespace):
             proxy_binding=proxy_binding,
             proxy_binding_reason=proxy_binding_reason,
         )
+
+    async def check(
+        self,
+        *,
+        service: Service | str,
+        records: Iterable[ImportRecord | ImportProblem] | AsyncIterable[ImportRecord | ImportProblem],
+        on_existing: OnExisting | str = OnExisting.SKIP,
+    ) -> ImportCheckReport:
+        """Проверить записи и совпадения без записи. Повторы и связи проверяются во всём списке."""
+        return await self._space._check_import(service=service, records=records, on_existing=on_existing)
 
     async def run_files(
         self,
@@ -121,6 +142,25 @@ class Imports(Namespace):
             on_batch=on_batch,
             proxy_binding=proxy_binding,
             proxy_binding_reason=proxy_binding_reason,
+        )
+
+    def read_source(
+        self,
+        *,
+        service: Service | str,
+        source: int | str,
+        upload: Upload | None = None,
+        options: Mapping[str, Any] | BaseModel | None = None,
+        timeout: float | None = 60.0,
+    ) -> AsyncGenerator[ImportRecord | ImportProblem, None]:
+        """Читать источник по индексу с нуля или названию. Предел чтения задаётся в секундах."""
+        return _read_source(
+            self._space.hub,
+            service=service,
+            source=source,
+            upload=upload or Upload(),
+            options=options,
+            read_timeout=timeout,
         )
 
     async def stage(

@@ -129,7 +129,15 @@ from identity_hub.formats import (
     WebGl,
 )
 from identity_hub.hub import IdentityHub, Retention, SpaceHandle
-from identity_hub.importing import ImportRecord, ImportReport, OnExisting
+from identity_hub.importing import (
+    ImportCheckRecord,
+    ImportCheckReport,
+    ImportFieldError,
+    ImportProblem,
+    ImportRecord,
+    ImportReport,
+    OnExisting,
+)
 from identity_hub.lease import Lease
 from identity_hub.logging import LeaseContextFilter, LeaseLogPolicy, structlog_processor
 from identity_hub.maintenance import MaintenanceSchedule
@@ -195,12 +203,15 @@ from identity_hub.verifications import Verification
 
 __version__ = "1.0.0a13"
 
+from identity_hub.sources import AccountSource, Upload, run_source_sync
+
 __all__ = [
     "AcceptPolicy",
     "AccessDetail",
     "AccessSummary",
     "AccountFacets",
     "AccountProjectionPage",
+    "AccountSource",
     "AccountViewOptions",
     "AllOf",
     "AlreadyExists",
@@ -257,6 +268,10 @@ __all__ = [
     "IdentityHub",
     "IdentityHubError",
     "IdentityRef",
+    "ImportCheckRecord",
+    "ImportCheckReport",
+    "ImportFieldError",
+    "ImportProblem",
     "ImportRecord",
     "ImportReport",
     "JsonValue",
@@ -373,6 +388,7 @@ __all__ = [
     "TokenSession",
     "TransitionNotAllowed",
     "UpdateManyResult",
+    "Upload",
     "UserAgentData",
     "ValidationFailed",
     "Verification",
@@ -389,5 +405,6 @@ __all__ = [
     "current_lease",
     "exit_code",
     "http_status",
+    "run_source_sync",
     "structlog_processor",
 ]
