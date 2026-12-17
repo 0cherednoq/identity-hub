@@ -1229,7 +1229,11 @@ def _record_payload(record: ImportRecord) -> dict[str, Any]:
             {
                 "kind": item.kind,
                 "name": item.name,
-                "value": reveal(item.value.model_dump() if isinstance(item.value, BaseModel) else item.value),
+                "value": reveal(
+                    item.value.model_dump(round_trip=True)
+                    if isinstance(item.value, BaseModel)
+                    else item.value
+                ),
                 "public_value": dict(item.public_value) if item.public_value is not None else None,
                 "expires_at": item.expires_at.isoformat() if item.expires_at is not None else None,
             }
@@ -1273,7 +1277,7 @@ def _session_payload(value: BaseModel | Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(value, Cookies):
         value = BrowserSession(cookies=value)
     if isinstance(value, BaseModel):
-        converted = reveal(value.model_dump())
+        converted = reveal(value.model_dump(round_trip=True))
         if not isinstance(converted, dict):
             raise ValidationFailed("сессия импорта должна сериализоваться в JSON-объект")
         return converted

@@ -523,7 +523,9 @@ class IdentitiesMixin(SpaceBase):
         def mutate(row: IdentityRow, current: dict[str, Any]) -> dict[str, Any]:
             service = self.hub.service(row.service)
             incoming = (
-                changes.model_dump(exclude_unset=True) if isinstance(changes, BaseModel) else dict(changes)
+                changes.model_dump(round_trip=True, exclude_unset=True)
+                if isinstance(changes, BaseModel)
+                else dict(changes)
             )
             merged = incoming if replace else {**current, **incoming}
             merged = {k: v for k, v in merged.items() if v is not None}
@@ -551,7 +553,9 @@ class IdentitiesMixin(SpaceBase):
         `None` в `labels` или в полях профиля удаляет ключ; `note=None` очищает заметку.
         """
         profile_changes = (
-            profile.model_dump(exclude_unset=True) if isinstance(profile, BaseModel) else profile
+            profile.model_dump(round_trip=True, exclude_unset=True)
+            if isinstance(profile, BaseModel)
+            else profile
         )
         if profile_changes is not None:
             validate_json_payload(json_value(profile_changes), "profile")

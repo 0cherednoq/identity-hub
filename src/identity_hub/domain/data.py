@@ -112,7 +112,7 @@ def validate_model(
     """Проверка данных схемой сервиса до обращения к БД (FR-2.4, FR-3.1, FR-3.2)."""
     if isinstance(data, schema):
         return data
-    raw = data.model_dump() if isinstance(data, BaseModel) else data
+    raw = data.model_dump(round_trip=True) if isinstance(data, BaseModel) else data
     try:
         return model_from_payload(schema, raw) if stored else schema.model_validate(raw)
     except PydanticValidationError as exc:

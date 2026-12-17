@@ -1,9 +1,11 @@
 """Двоичные поля схем на обоих хранилищах."""
 
 from dataclasses import replace
+from datetime import UTC, datetime
+from enum import Enum
 
 import pytest
-from pydantic import Base64Bytes, BaseModel
+from pydantic import Base64Bytes, BaseModel, ConfigDict, SecretBytes, SecretStr, computed_field
 from tests.fixtures.services import FAKE_TG
 
 from identity_hub import IdentityCreate, IdentityHub, ImportRecord, Service, SpaceHandle, ValidationFailed
@@ -167,3 +169,140 @@ def test_binary_fingerprint() -> None:
     assert value_fingerprint({"key": _RAW}) != value_fingerprint({"key": b"\x00\xff"})
     assert value_fingerprint({"key": _RAW}) != value_fingerprint({"key": _ENCODED})
     assert value_fingerprint({"key": _ENCODED}) == sha256('{"key":"AP/+"}')
+
+
+class StrictDocument(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    chunks: list[bytes]
+
+    @computed_field
+    @property
+    def size(self) -> int:
+        return sum(map(len, self.chunks))
+
+
+class StrictSession(StrictDocument):
+    token: SecretBytes
+
+
+async def test_computed_fields_are_not_stored(space: SpaceHandle, service: Service) -> None:
+    session = StrictSession(chunks=[_RAW, b""], token=SecretBytes(_RAW))
+    strict = replace(service, name="strict_binary", session=StrictSession, data={"strict": StrictDocument})
+    space.hub.register_service(strict)
+    await space.hub.start()
+    identity = await space.identities.create(
+        IdentityCreate(
+            service=strict, external_ref="strict", sessions={"default": session}, lifecycle="ready"
+        ),
+        actor="test",
+    )
+    assert session.size == 3
+    async with space._tx(own=True) as tx:
+        stored = await tx.get_session(identity.id, "default")
+    assert stored is not None
+    assert stored[0] == {
+        "chunks": [{"$identity_hub.base64": _ENCODED}, {"$identity_hub.base64": ""}],
+        "token": {"$identity_hub.base64": _ENCODED},
+    }
+    async with space.pools.define("strict", service=strict, holder="worker").lease() as lease:
+        assert await lease.session() == session
+    document = StrictDocument(chunks=[_RAW])
+    await space.data.save(identity.id, "strict", document, expected_version=None)
+    loaded = await space.data.load(identity.id, "strict", StrictDocument)
+    assert loaded is not None and loaded.value == document
+
+    run_id = await space.imports.stage(
+        service=strict,
+        records=[ImportRecord("strict-import", sessions={"default": session})],
+        source="binary",
+        actor="test",
+    )
+    assert await space.hub._import_runner.run_once() == 1
+    run = await space.imports.get(run_id)
+    assert (run.created, run.failed, run.state) == (1, 0, "succeeded")
+
+
+class TextCredentials(BaseModel):
+    login: str
+    password: SecretStr
+
+
+class TextSession(BaseModel):
+    token: SecretStr
+    issued: datetime
+
+
+class ProfileKind(Enum):
+    PRIMARY = "primary"
+
+
+class NestedProfile(BaseModel):
+    kind: ProfileKind
+    since: datetime
+    private: SecretStr
+
+
+class TextProfile(BaseModel):
+    nested: NestedProfile
+    note: str | None = None
+
+
+async def test_nonbinary_json_and_fingerprints_match_next(space: SpaceHandle) -> None:
+    issued = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    credentials = TextCredentials(login="agent", password=SecretStr("password"))
+    session = TextSession(token=SecretStr("session"), issued=issued)
+    profile = TextProfile(
+        nested=NestedProfile(kind=ProfileKind.PRIMARY, since=issued, private=SecretStr("private"))
+    )
+    text = Service(
+        name="text_fields",
+        title="Текстовые поля",
+        credentials=TextCredentials,
+        session=TextSession,
+        profile=TextProfile,
+    )
+    space.hub.register_service(text)
+    await space.hub.start()
+    identity = await space.identities.create(
+        IdentityCreate(
+            service=text,
+            external_ref="text",
+            credentials=credentials,
+            sessions={"default": session},
+            profile=profile,
+        ),
+        actor="test",
+    )
+    async with space._tx(own=True) as tx:
+        stored_credentials = await tx.get_credential(identity.id, "default", "default")
+        stored_session = await tx.get_session(identity.id, "default")
+        session_history = await tx.session_history(identity.id, "default")
+        stored_identity = await tx.get_identity(identity.id)
+
+    # Эталоны получены из сериализации и value_fingerprint на next (240077f).
+    assert stored_credentials is not None and stored_credentials[0] == {
+        "login": "agent",
+        "password": "password",
+    }
+    assert stored_session is not None and stored_session[0] == {
+        "token": "session",
+        "issued": "2026-01-02T03:04:05Z",
+    }
+    assert stored_identity is not None
+    assert stored_identity.profile == {
+        "nested": {"kind": "primary", "since": "2026-01-02T03:04:05Z", "private": "**********"}
+    }
+    assert (
+        stored_credentials[1].value_fingerprint
+        == "c3fcbd27b085ed8ce374c63dbd8fc1a39b5d9f87a0ad51999497e6219be92ba4"
+    )
+    assert (
+        session_history[-1].value_fingerprint
+        == "5a24e92acd20b56cd04b012ca926822af2fffefac615e2d188b1a44b53b42970"
+    )
+    assert value_fingerprint(profile) == "9b435c6aaf40e67f129ffd17be1989c021260b7c1a34197b7ee2b3645c40d1c5"
+    assert (
+        value_fingerprint(stored_identity.profile)
+        == "7ec0e1edf7662c1f37f6ea3f9ebf4bde4f1ef3a8390740a401a4a19dea027405"
+    )
