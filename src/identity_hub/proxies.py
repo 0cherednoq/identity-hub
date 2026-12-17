@@ -176,7 +176,7 @@ class ProxiesMixin(SpaceBase):
         port: int | None = None,
         username: str | None = None,
         password: str | None = None,
-        max_identities: int | None = None,
+        max_identities: int | None = 3,
         id: UUID | None = None,
     ) -> tuple[UUID, bool]:
         """Добавить прокси в пул; повтор с тем же fingerprint возвращает существующий (id, False)."""
@@ -186,7 +186,7 @@ class ProxiesMixin(SpaceBase):
         return result
 
     async def _add_proxies(
-        self, urls: Iterable[str], *, pool: str, max_identities: int | None = None
+        self, urls: Iterable[str], *, pool: str, max_identities: int | None = 3
     ) -> list[tuple[UUID, bool]]:
         rows = [
             self._prepare_proxy(u, pool, None, None, None, None, None, max_identities, None) for u in urls

@@ -472,7 +472,10 @@ await space.proxies.recheck_due(checker)
 
 `Proxy` и административная карточка прокси показывают `kind`, `country`, `country_source`,
 `down_since`, `resting_until`. `create`, `ensure` и записи `ProxyCreate` принимают тип,
-страну и источник. `update` изменяет эти три поля, а также `max_identities`; для очистки поля
+страну и источник. В `create`, `ensure` и `create_many` общий предел по умолчанию равен 3.
+Запись `ProxyCreate` с пропущенным `max_identities` наследует предел пачки.
+Явное `max_identities=None` создаёт прокси без общего предела.
+`update` изменяет эти три поля, а также `max_identities`; для очистки поля
 передайте `None`. При изменении адреса прежняя страна сбрасывается. `list` и `ProxyFilters`
 фильтруют по `kind` и `country`. Для неограниченного прокси `max_identities`,
 `available_capacity` и `capacity_utilization` равны `None`. Ёмкость группы также

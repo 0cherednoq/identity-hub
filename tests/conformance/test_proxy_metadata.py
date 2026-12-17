@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -72,7 +73,12 @@ async def test_group_metadata_and_defaults(space: SpaceHandle) -> None:
 
 async def test_country_priority_reset_and_read_projections(space: SpaceHandle) -> None:
     proxy = await space.proxies.create(
-        "http://gate.example:80", group="gate", kind="residential", country="de", country_source="proxy_ip"
+        "http://gate.example:80",
+        group="gate",
+        max_identities=None,
+        kind="residential",
+        country="de",
+        country_source="proxy_ip",
     )
     assert (proxy.country, proxy.country_source) == ("DE", "proxy_ip")
     assert proxy.down_since is None and proxy.resting_until is None
@@ -106,11 +112,39 @@ async def test_country_priority_reset_and_read_projections(space: SpaceHandle) -
     assert (changed.country, changed.country_source) == ("DE", "proxy_ip")
 
 
+async def test_proxy_creation_capacity_defaults(space: SpaceHandle) -> None:
+    default = await space.proxies.create("http://gate.example:80", group="gate")
+    assert default.max_identities == 3
+    ensured, created = await space.proxies.ensure("http://gate.example:81", group="gate")
+    assert created and ensured.max_identities == 3
+    unlimited, created = await space.proxies.ensure(
+        "http://gate.example:82", group="gate", max_identities=None
+    )
+    assert created and unlimited.max_identities is None
+
+    batch = await space.proxies.create_many(
+        [
+            "http://gate.example:83",
+            ProxyCreate.from_url("http://gate.example:84"),
+            ProxyCreate("http", "gate.example", 85, max_identities=None),
+            ProxyCreate.from_url("http://gate.example:86", max_identities=None),
+        ],
+        group="gate",
+    )
+    assert [item.max_identities for item in batch.created] == [3, 3, None, None]
+    batch = await space.proxies.create_many(
+        [ProxyCreate("http", "gate.example", 87), ProxyCreate.from_url("http://gate.example:88")],
+        group="gate",
+        max_identities=None,
+    )
+    assert [item.max_identities for item in batch.created] == [None, None]
+
+
 @pytest.mark.parametrize("managed", [False, True])
 async def test_unlimited_proxy_accepts_more_than_three_bindings(space: SpaceHandle, managed: bool) -> None:
     if managed:
         await space.proxies.create_group("gate")
-    proxy = await space.proxies.create("http://gate.example:80", group="gate")
+    proxy = await space.proxies.create("http://gate.example:80", group="gate", max_identities=None)
     for index in range(4):
         identity = await register(space, service="fake_tg", external_ref=f"test-{index}")
         await space.proxies.rebind(identity.identity_id, proxy.id, reason="тест", actor="op")
@@ -126,23 +160,50 @@ async def test_unlimited_proxy_accepts_more_than_three_bindings(space: SpaceHand
     assert (await space.proxies.update(proxy.id, max_identities=None, actor="op")).max_identities is None
 
 
-async def test_import_creates_unlimited_proxy_with_group_kind(space: SpaceHandle) -> None:
+@pytest.mark.parametrize("unlimited", [False, True])
+async def test_import_proxy_capacity_and_group_kind(space: SpaceHandle, unlimited: bool) -> None:
     service = replace(
         space.hub.service("fake_tg"), name="metadata_import", proxy_policy=ProxyPolicy(group="gate")
     )
     space.hub.register_service(service)
     await space.hub.start()
     await space.proxies.create_group("gate", default_kind="datacenter")
+    capacity: dict[str, int | None] = {"max_identities": None} if unlimited else {}
     report = await space.imports.run(
         service=service,
         records=[ImportRecord(f"import-{index}", proxy="http://import.example:80") for index in range(4)],
         proxy_binding="trusted",
         proxy_binding_reason="перенос",
         actor="op",
+        **capacity,
     )
-    assert not report.failed
+    assert len(report.created) == (4 if unlimited else 3)
+    assert len(report.failed) == (0 if unlimited else 1)
     (proxy,) = (await space.proxies.list(group="gate")).items
-    assert (proxy.bound_count, proxy.kind, proxy.max_identities) == (4, "datacenter", None)
+    assert proxy.kind == "datacenter"
+    assert (proxy.bound_count, proxy.max_identities) == ((4, None) if unlimited else (3, 3))
+
+
+class _ProxyFileImporter:
+    def can_import(self, path: Path) -> bool:
+        return path.suffix == ".txt"
+
+    def read(self, path: Path) -> list[ImportRecord]:
+        return [ImportRecord(path.stem, proxy=path.read_text(encoding="utf-8"))]
+
+
+@pytest.mark.parametrize("unlimited", [False, True])
+async def test_import_files_proxy_capacity(space: SpaceHandle, tmp_path: Path, unlimited: bool) -> None:
+    service = replace(space.hub.service("fake_tg"), name="file_import", importers=(_ProxyFileImporter(),))
+    space.hub.register_service(service)
+    await space.hub.start()
+    path = tmp_path / "import.txt"
+    path.write_text("http://import.example:80", encoding="utf-8")
+    capacity: dict[str, int | None] = {"max_identities": None} if unlimited else {}
+    report = await space.imports.run_files(service=service, paths=[path], actor="op", **capacity)
+    assert len(report.created) == 1 and not report.failed
+    (proxy,) = (await space.proxies.list()).items
+    assert proxy.max_identities == (None if unlimited else 3)
 
 
 async def test_policy_revision_is_global_and_atomic(space: SpaceHandle) -> None:

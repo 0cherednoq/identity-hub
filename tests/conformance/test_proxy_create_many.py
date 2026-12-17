@@ -34,7 +34,7 @@ async def test_items_map_input_to_ids_in_order(space: SpaceHandle) -> None:
     assert [p.id for p in result.created] == [ids[0], ids[1], ids[3]]
     assert result.skipped == [existing.id, own_id]
     by_id = {p.id: p for p in result.created}
-    assert by_id[ids[3]].max_identities == 7 and by_id[ids[0]].max_identities is None
+    assert by_id[ids[3]].max_identities == 7 and by_id[ids[0]].max_identities == 3
     assert "u1:p1@" in await space.proxies.url(ids[0], actor="test", reason="проверка")
     assert "u2:p2@" in await space.proxies.url(ids[1], actor="test", reason="проверка")
 

@@ -186,7 +186,8 @@ class RecheckReport:
 class ProxyCreate:
     """Прокси для `proxies.create_many`: адрес по частям, необязательные свой `id` и ёмкость.
 
-    `max_identities=None` — значение из параметра `create_many`. Пароль не попадает в `repr`.
+    По умолчанию ёмкость берётся из `create_many`. Явное `max_identities=None` снимает
+    общий предел. Пароль не попадает в `repr`.
     """
 
     scheme: str
@@ -194,7 +195,7 @@ class ProxyCreate:
     port: int
     username: str | None = None
     password: str | None = field(default=None, repr=False)
-    max_identities: int | None = None
+    max_identities: int | _Unset | None = UNSET
     id: UUID | None = None
     kind: str | None = None
     country: str | None = None
@@ -206,7 +207,7 @@ class ProxyCreate:
         url: str,
         *,
         id: UUID | None = None,
-        max_identities: int | None = None,
+        max_identities: int | _Unset | None = UNSET,
         kind: str | None = None,
         country: str | None = None,
         country_source: str | None = None,
@@ -444,7 +445,7 @@ class Proxies(Namespace):
         port: int | None = None,
         username: str | None = None,
         password: str | None = None,
-        max_identities: int | None = None,
+        max_identities: int | None = 3,
         id: UUID | None = None,
         kind: str | None = None,
         country: str | None = None,
@@ -478,7 +479,7 @@ class Proxies(Namespace):
         port: int | None = None,
         username: str | None = None,
         password: str | None = None,
-        max_identities: int | None = None,
+        max_identities: int | None = 3,
         id: UUID | None = None,
         kind: str | None = None,
         country: str | None = None,
@@ -507,7 +508,7 @@ class Proxies(Namespace):
         items: Iterable[str | ProxyCreate],
         *,
         group: str,
-        max_identities: int | None = None,
+        max_identities: int | None = 3,
         on_conflict: OnConflict | str = OnConflict.FAIL,
     ) -> ProxyCreateManyResult:
         """Атомарно добавить прокси одной транзакцией: URL и `ProxyCreate` вперемешку, до 1000.
@@ -537,7 +538,7 @@ class Proxies(Namespace):
             raise ValidationFailed("прокси: нужен URL или ProxyCreate")
         if item.password and not item.username:
             raise ValidationFailed("прокси: пароль без логина не задаётся")
-        capacity = max_identities if item.max_identities is None else item.max_identities
+        capacity = max_identities if isinstance(item.max_identities, _Unset) else item.max_identities
         return self._space._prepare_proxy(
             None,
             group,
