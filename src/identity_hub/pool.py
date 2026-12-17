@@ -14,7 +14,7 @@ from uuid import UUID
 
 from identity_hub.domain.admissibility import compile_rule
 from identity_hub.domain.data import normalize_tag, validate_labels
-from identity_hub.domain.profile_query import expand_profile_filter
+from identity_hub.domain.profile_query import TYPED_EQUALITY_KINDS, expand_profile_filter, profile_equality
 from identity_hub.domain.redaction import sanitize_text
 from identity_hub.enums import Lifecycle, Standing
 from identity_hub.errors import ValidationFailed
@@ -264,6 +264,14 @@ class Pool(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpara
         merged_labels = {**self.labels, **validate_labels(labels or {})}
         merged_profile = {**self.profile, **(profile or {})}
         _check_profile_filter(self.service, merged_profile)
+        profile_equals = []
+        profile_contains = {}
+        for key, value in merged_profile.items():
+            field = self.service.fields.get(f"profile.{key}")
+            if value is not None and field is not None and field.kind in TYPED_EQUALITY_KINDS:
+                profile_equals.append(profile_equality(self.service.profile, field, value))
+            else:
+                profile_contains[key] = value
         return CandidateQuery(
             service=self.service.name,
             standing=frozenset(standing),
@@ -272,7 +280,8 @@ class Pool(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpara
             required_factors=frozenset(factors),
             tags=self.tags | frozenset(normalize_tag(tag) for tag in tags),
             labels=merged_labels or None,
-            profile=_expand_profile_filter(merged_profile) or None,
+            profile=_expand_profile_filter(profile_contains) or None,
+            profile_equals=tuple(profile_equals),
             among=among,
             exclude=frozenset(exclude),
             max_holders=self.service.max_holders,

@@ -18,7 +18,7 @@ from uuid import UUID
 
 from identity_hub.clock import Clock
 from identity_hub.domain.credentials import is_login_candidate
-from identity_hub.domain.profile_query import ProfileSort
+from identity_hub.domain.profile_query import ProfileCondition, ProfileEquality, ProfileSort
 from identity_hub.domain.regions import RegionState
 from identity_hub.enums import LeaseEndReason
 from identity_hub.events import Event, EventDraft, event_data
@@ -452,6 +452,7 @@ class CandidateQuery:
     not_target_of: tuple[str, str | None] | None = None
     is_target_of: tuple[str, str | None] | None = None
     automatic_login: bool = False
+    profile_equals: tuple[ProfileEquality, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1038,7 +1039,7 @@ class SearchFilter:
     sort_by: str = "created_at"
     sort_desc: bool = True
     profile_sort: ProfileSort | None = None
-    profile_contains: dict[str, tuple[tuple[dict[str, Any], ...], ...]] | None = None
+    profile_conditions: dict[str, tuple[tuple[ProfileCondition, ...], ...]] | None = None
 
 
 @dataclass(frozen=True, slots=True)

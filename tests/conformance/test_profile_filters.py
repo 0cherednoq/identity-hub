@@ -16,6 +16,7 @@ from identity_hub import (
     SpaceHandle,
     ValidationFailed,
 )
+from identity_hub.domain.query import SearchQuery
 from identity_hub.read.search import AccountSearchOptions
 from identity_hub.testing import MemoryStore
 
@@ -29,6 +30,7 @@ class Fingerprint(BaseModel):
 
 class Profile(BaseModel):
     age: int | None = None
+    ratio: float | None = None
     fingerprint: Fingerprint | None = None
     vip: bool | None = None
     day: date | None = None
@@ -50,7 +52,7 @@ async def profile_space(backend_sessionmaker: async_sessionmaker[AsyncSession] |
                 title="Shop",
                 profile=Profile,
                 filterable_profile=frozenset(
-                    {"age", "fingerprint.browser", "fingerprint.balance", "vip", "day", "changed"}
+                    {"age", "ratio", "fingerprint.browser", "fingerprint.balance", "vip", "day", "changed"}
                 ),
             ),
             Service(name="other", title="Other", profile=OtherProfile, filterable_profile=frozenset({"age"})),
@@ -180,3 +182,57 @@ async def test_date_and_datetime_sort(profile_space: SpaceHandle) -> None:
         )
     assert await _refs(profile_space, "day", desc=False, limit=2) == ["a", "c", "b", "broken"]
     assert await _refs(profile_space, "changed", desc=False, limit=2) == ["a", "b", "c", "broken"]
+
+
+async def test_profile_filter_compares_typed_values(profile_space: SpaceHandle) -> None:
+    profiles = {
+        "utc": {"fingerprint": {"balance": "10.50"}, "changed": "2026-02-28T12:00:00Z"},
+        "naive": {"fingerprint": {"balance": "10.500"}, "changed": "2026-02-28T12:00:00"},
+        "different": {
+            "fingerprint": {"balance": "10.5000000000000000001"},
+            "changed": "2026-02-28T12:00:01Z",
+        },
+        "invalid": {"fingerprint": {"balance": "1e999999"}, "changed": "2026-02-30T12:00:00Z"},
+        "null": {"fingerprint": {"balance": None}, "changed": None},
+        "missing": {},
+    }
+    for ref, raw_profile in profiles.items():
+        identity = await profile_space.identities.create(
+            IdentityCreate(service="shop", external_ref=ref), actor="test"
+        )
+        async with profile_space._tx() as tx:
+            assert await tx.update_identity(identity.id, {"profile": raw_profile})
+
+    for key, value, refs in (
+        ("fingerprint.balance", Decimal("10.5"), {"utc", "naive"}),
+        ("changed", datetime.fromisoformat("2026-02-28T15:00:00+03:00"), {"utc", "naive"}),
+        ("changed", datetime(2026, 2, 28, 12), {"utc", "naive"}),
+        ("fingerprint.balance", None, {"null"}),
+        ("changed", None, {"null"}),
+    ):
+        where = IdentityFilter(service="shop", profile={key: value})
+        query = SearchQuery(services=frozenset({"shop"}), profile={key: value})
+        assert await profile_space.identities.count(where) == len(refs)
+        assert {item.external_ref for item in (await profile_space.identities.list(where)).items} == refs
+        page = await profile_space.admin.identity_page(query)
+        assert {item.external_ref for item in page.items} == refs
+        assert page.total == len(refs)
+        selection = await profile_space.admin.selection_snapshot(query)
+        assert {entry.external_ref for entry in selection.entries} == refs
+        pool = profile_space.pools.define("profile", service="shop", profile={key: value})
+        assert (await pool.eligible_count(for_operation="probe")).eligible == len(refs)
+
+
+async def test_numeric_filter_matches_json_ones_in_both_directions(profile_space: SpaceHandle) -> None:
+    for ref, raw_value in (("int", 1), ("float", 1.0), ("bool", True), ("str", "1")):
+        identity = await profile_space.identities.create(
+            IdentityCreate(service="shop", external_ref=ref), actor="test"
+        )
+        async with profile_space._tx() as tx:
+            assert await tx.update_identity(identity.id, {"profile": {"age": raw_value, "ratio": raw_value}})
+
+    for field in ("age", "ratio"):
+        for value in (1, 1.0):
+            where = IdentityFilter(service="shop", profile={field: value})
+            page = await profile_space.identities.list(where)
+            assert {item.external_ref for item in page.items} == {"int", "float"}

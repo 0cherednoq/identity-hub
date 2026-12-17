@@ -22,6 +22,7 @@ from identity_hub._ids import new_id
 from identity_hub.clock import Clock, SystemClock
 from identity_hub.domain.credentials import is_login_candidate
 from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEGACY_FINGERPRINT_VERSION
+from identity_hub.domain.profile_query import ProfileEquality
 from identity_hub.domain.provider_operations import CLAIMABLE as CLAIMABLE_OPERATIONS
 from identity_hub.domain.provider_operations import TERMINAL as TERMINAL_OPERATIONS
 from identity_hub.domain.provider_operations import resolve_outcome, resolve_recovery
@@ -1106,6 +1107,8 @@ class MemoryTx(StoreTx):
         if query.labels and any(k not in row.labels or row.labels[k] != v for k, v in query.labels.items()):
             return False
         if query.profile and not self._contains(row.profile, query.profile):
+            return False
+        if not all(item.matches(row.profile) for item in query.profile_equals):
             return False
         if query.exclude and row.id in query.exclude:
             return False
@@ -2589,10 +2592,16 @@ class MemoryTx(StoreTx):
             value = getattr(row, source)
             if not any(self._contains(value, variant) for variant in variants):
                 return False
-        if flt.profile_contains is not None:
-            groups = flt.profile_contains.get(row.service)
+        if flt.profile_conditions is not None:
+            groups = flt.profile_conditions.get(row.service)
             if groups is None or not all(
-                any(self._contains(row.profile, variant) for variant in group) for group in groups
+                any(
+                    variant.matches(row.profile)
+                    if isinstance(variant, ProfileEquality)
+                    else self._contains(row.profile, variant)
+                    for variant in group
+                )
+                for group in groups
             ):
                 return False
         haystack = row.search_text.casefold()
