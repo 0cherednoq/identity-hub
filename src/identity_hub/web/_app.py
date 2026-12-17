@@ -7,6 +7,7 @@ from typing import Any
 from litestar import Litestar, Request, get
 from litestar.openapi.config import OpenAPIConfig
 from litestar.openapi.datastructures import ResponseSpec
+from litestar.openapi.plugins import JsonRenderPlugin
 
 from identity_hub import IdentityHub
 from identity_hub.web._auth import Auth, require_principal
@@ -57,7 +58,12 @@ def create_identity_api(
         route_handlers=[me],
         exception_handlers={Exception: error_response},
         logging_config=None,
-        openapi_config=OpenAPIConfig(title="Identity Hub", version="1.0", path="/schema")
+        openapi_config=OpenAPIConfig(
+            title="Identity Hub",
+            version="1.0",
+            path="/schema",
+            render_plugins=[JsonRenderPlugin(path=["/", "/openapi.json"])],
+        )
         if openapi
         else None,
     )

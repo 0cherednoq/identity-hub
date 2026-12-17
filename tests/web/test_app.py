@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock
 import pytest
 from litestar import Request, post
 from litestar.params import JSONBody
-from litestar.testing import AsyncTestClient
 
 from identity_hub import IdentityHub
 from identity_hub.errors import (
@@ -47,20 +46,20 @@ def memory_hub() -> IdentityHub:
         ),
     ],
 )
-async def test_me(memory_hub, principal, status, payload):
+async def test_me(memory_hub, api_client, principal, status, payload):
     def auth(request: Request[Any, Any, Any]) -> Principal | None:
         assert isinstance(request, Request)
         assert request.headers["x-project"] == "test"
         return principal
 
     app = create_identity_api(hub=memory_hub, auth=auth, include=set())
-    async with AsyncTestClient(app) as client:
+    async with api_client(app) as client:
         response = await client.get("/v1/me", headers={"x-project": "test"})
     assert response.status_code == status
     assert response.json() == payload
 
 
-async def test_write_permission_and_request_parsing(memory_hub):
+async def test_write_permission_and_request_parsing(memory_hub, api_client):
     async def auth(request: Request[Any, Any, Any]) -> Principal:
         return Principal("Оператор", frozenset({request.headers["x-permission"]}))
 
@@ -71,7 +70,7 @@ async def test_write_permission_and_request_parsing(memory_hub):
 
     app = create_identity_api(hub=memory_hub, auth=auth)
     app.register(write)
-    async with AsyncTestClient(app) as client:
+    async with api_client(app) as client:
         response = await client.post("/v1/test", headers={"x-permission": "read"}, json={"value": 1})
         assert response.status_code == 403
         assert response.json() == {
@@ -116,12 +115,12 @@ async def test_write_permission_and_request_parsing(memory_hub):
         (RuntimeError("сбой приложения"), 500, "internal", []),
     ],
 )
-async def test_error_response(memory_hub, caplog, exc, status, code, details):
+async def test_error_response(memory_hub, api_client, caplog, exc, status, code, details):
     def auth(_request):
         raise exc
 
     app = create_identity_api(hub=memory_hub, auth=auth)
-    async with AsyncTestClient(app, raise_server_exceptions=False) as client:
+    async with api_client(app) as client:
         response = await client.get("/v1/me")
     assert response.status_code == status
     message = "Внутренняя ошибка" if status == 500 else str(exc)
@@ -140,15 +139,16 @@ def test_invalid_sections(memory_hub, options):
 
 
 @pytest.mark.parametrize("enabled", [True, False])
-async def test_openapi(memory_hub, enabled):
+async def test_openapi(memory_hub, api_client, enabled):
     auth = AsyncMock(side_effect=AssertionError("Описание открывается без входа"))
     app = create_identity_api(hub=memory_hub, auth=auth, openapi=enabled)
-    async with AsyncTestClient(app) as client:
-        ui = await client.get("/schema")
+    async with api_client(app) as client:
+        root = await client.get("/schema")
         schema = await client.get("/schema/openapi.json")
     if enabled:
-        assert ui.status_code == schema.status_code == 200
+        assert root.status_code == schema.status_code == 200
         document = schema.json()
+        assert root.json() == document
         assert set(document["paths"]) == {"/v1/me"}
         assert set(document["components"]["schemas"]["MeResponse"]["properties"]) == {
             "name",
@@ -156,7 +156,7 @@ async def test_openapi(memory_hub, enabled):
             "spaces",
         }
     else:
-        for response in (ui, schema):
+        for response in (root, schema):
             assert response.status_code == 404
             assert response.json() == {
                 "error": {"code": "not_found", "message": "Ручка не найдена", "details": []}
@@ -164,14 +164,36 @@ async def test_openapi(memory_hub, enabled):
     auth.assert_not_called()
 
 
-async def test_project_owns_hub_lifespan(memory_hub, monkeypatch):
+@pytest.mark.parametrize("api_client", ["litestar", "starlette"], indirect=True)
+async def test_project_route_and_schema_are_separate(memory_hub, api_client):
+    def auth(request):
+        if request.headers.get("x-identity-token") == "identity-key":
+            return Principal("Оператор")
+        return None
+
+    app = create_identity_api(hub=memory_hub, auth=auth)
+    async with api_client(app) as client:
+        project_url = "http://testserver.local/project"
+        project_auth = {"x-project-token": "project-key"}
+        identity_auth = {"x-identity-token": "identity-key"}
+        assert (await client.get(project_url, headers=identity_auth)).status_code == 401
+        assert (await client.get("/v1/me", headers=project_auth)).status_code == 401
+        assert (await client.get(project_url, headers=project_auth)).json() == {"owner": "project"}
+        assert (await client.get("/v1/me", headers=identity_auth)).json()["name"] == "Оператор"
+        parent_schema = (await client.get("http://testserver.local/schema/openapi.json")).json()
+        identity_schema = (await client.get("/schema")).json()
+        assert set(parent_schema["paths"]) == {"/project"}
+        assert set(identity_schema["paths"]) == {"/v1/me"}
+
+
+async def test_project_owns_hub_lifespan(memory_hub, api_client, monkeypatch):
     await memory_hub.start()
     start = AsyncMock(wraps=memory_hub.start)
     close = AsyncMock(wraps=memory_hub.aclose)
     monkeypatch.setattr(memory_hub, "start", start)
     monkeypatch.setattr(memory_hub, "aclose", close)
     app = create_identity_api(hub=memory_hub, auth=lambda request: Principal("Оператор"))
-    async with AsyncTestClient(app) as client:
+    async with api_client(app) as client:
         assert (await client.get("/v1/me")).status_code == 200
     start.assert_not_called()
     close.assert_not_called()
