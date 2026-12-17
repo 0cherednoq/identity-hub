@@ -2148,6 +2148,14 @@ class MemoryTx(StoreTx):
         )
         return found[0] if found else None
 
+    async def proxy_matches(self, fingerprints: Sequence[str]) -> dict[str, tuple[UUID, str]]:
+        wanted = set(fingerprints)
+        return {
+            row.fingerprint: (row.id, row.pool)
+            for row in self.state.proxies.values()
+            if row.space_id == self.space.id and row.fingerprint in wanted
+        }
+
     async def set_proxy_secret(self, proxy_id: UUID, fingerprint: str, secret: dict[str, Any]) -> bool:
         await validate_proxy_change(self, proxy_id, {"credentials": True})
         row = await self.get_proxy(proxy_id)

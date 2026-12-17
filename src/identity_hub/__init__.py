@@ -22,6 +22,8 @@ from identity_hub.api.identities import (
 )
 from identity_hub.api.proxies import (
     Proxy,
+    ProxyCheckItem,
+    ProxyCheckResult,
     ProxyCreate,
     ProxyCreated,
     ProxyCreateManyResult,
@@ -333,6 +335,8 @@ __all__ = [
     "ProxyAssignment",
     "ProxyAssignmentConflict",
     "ProxyBindingPolicy",
+    "ProxyCheckItem",
+    "ProxyCheckResult",
     "ProxyCreate",
     "ProxyCreateManyResult",
     "ProxyCreated",

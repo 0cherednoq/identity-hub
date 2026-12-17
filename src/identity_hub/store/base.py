@@ -2011,6 +2011,10 @@ class StoreTx(ABC):
         """Прокси пространства с любым из отпечатков (теги разными ключами кольца, D-207)."""
 
     @abstractmethod
+    async def proxy_matches(self, fingerprints: Sequence[str]) -> dict[str, tuple[UUID, str]]:
+        """Совпадения в пространстве: отпечаток → (id прокси, группа)."""
+
+    @abstractmethod
     async def set_proxy_secret(self, proxy_id: UUID, fingerprint: str, secret: dict[str, Any]) -> bool:
         """Заменить логин и пароль прокси вместе с отпечатком."""
 
