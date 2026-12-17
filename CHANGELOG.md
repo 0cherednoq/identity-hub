@@ -30,6 +30,8 @@
 ### Removed
 
 - Ключи запуска, шифрование и команды его обслуживания.
+- Старая админка (папка `admin/`, пакет `identity-hub-admin`) в ветке 2.x. HTTP API теперь в самой
+  библиотеке: `identity-hub[litestar]`, `identity_hub.web.create_identity_api`.
 
 ### Fixed
 
