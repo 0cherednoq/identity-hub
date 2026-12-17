@@ -262,13 +262,14 @@ class ProxyCheckResult:
 class ProxyCreateManyResult:
     """Итог `proxies.create_many`.
 
-    `items` — исход каждой записи в порядке входа. `created` — новые прокси, `skipped` — id уже
-    существовавших и повторов внутри пачки (при `on_conflict="skip"`).
+    `items` — исход каждой записи в порядке входа. `created` — новые прокси, `updated` —
+    изменённые, `skipped` — id прокси для пропущенных строк.
     """
 
     created: list[Proxy]
     skipped: list[UUID]
     items: list[ProxyCreated] = field(default_factory=list)
+    updated: list[Proxy] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -531,25 +532,38 @@ class Proxies(Namespace):
         group: str,
         max_identities: int | None = 3,
         on_conflict: OnConflict | str = OnConflict.FAIL,
+        on_existing: Literal["update"] | None = None,
+        actor: str = "import",
     ) -> ProxyCreateManyResult:
         """Атомарно добавить прокси одной транзакцией: URL и `ProxyCreate` вперемешку, до 1000.
 
         `on_conflict` — `OnConflict.FAIL` (существующий адрес или повтор в пачке откатывает всё)
-        или `SKIP`. `result.items` сопоставляет каждую запись входа с id прокси. Число запросов
-        не зависит от размера пачки.
+        или `SKIP`. При `on_existing="update"` первая строка с данным отпечатком может обновить
+        пароль, тип и страну существующего прокси. Повторы пропускаются. `result.items`
+        сопоставляет каждую запись входа с id прокси.
         """
         try:
             on_conflict = OnConflict(on_conflict)
         except ValueError:
             raise ValidationFailed("on_conflict: fail или skip") from None
+        if on_existing not in (None, "update"):
+            raise ValidationFailed("on_existing: update или None")
         rows = [self._prepare(item, group, max_identities) for item in items]
         if len(rows) > MAX_BATCH:
             raise ValidationFailed(f"пачка: не больше {MAX_BATCH} элементов")
-        results = await self._space._create_proxies(rows, fail_existing=on_conflict is OnConflict.FAIL)
+        if on_existing == "update":
+            results = await self._space._import_proxies(rows, actor=actor)
+        else:
+            inserted = await self._space._create_proxies(rows, fail_existing=on_conflict is OnConflict.FAIL)
+            results = [(row, "created" if is_new else "skipped") for row, is_new in inserted]
         return ProxyCreateManyResult(
-            [Proxy.from_row(row) for row, is_new in results if is_new],
-            [row.id for row, is_new in results if not is_new],
-            [ProxyCreated(index, row.id, is_new) for index, (row, is_new) in enumerate(results)],
+            created=[Proxy.from_row(row) for row, outcome in results if outcome == "created"],
+            skipped=[row.id for row, outcome in results if outcome == "skipped"],
+            items=[
+                ProxyCreated(index, row.id, outcome == "created")
+                for index, (row, outcome) in enumerate(results)
+            ],
+            updated=[Proxy.from_row(row) for row, outcome in results if outcome == "updated"],
         )
 
     async def check(

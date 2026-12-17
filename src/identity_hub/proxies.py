@@ -13,7 +13,7 @@ import random
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, unquote, urlsplit
 from uuid import UUID
 
@@ -269,6 +269,67 @@ class ProxiesMixin(SpaceBase):
             if fail_existing and existing:
                 raise AlreadyExists("proxy", ", ".join(existing))
             return results
+
+    async def _import_proxies(
+        self, rows: list[NewProxy], *, actor: str
+    ) -> list[tuple[ProxyRow, Literal["created", "updated", "skipped"]]]:
+        first: dict[str, NewProxy] = {}
+        for row in rows:
+            first.setdefault(row.fingerprint, row)
+        if not first:
+            return []
+
+        async with self._tx() as tx:
+            matches = await tx.proxy_matches(list(first))
+            existing = {fingerprint: proxy_id for fingerprint, (proxy_id, _group) in matches.items()}
+            pending = [first[fingerprint] for fingerprint in sorted(first.keys() - existing.keys())]
+            outcomes: dict[str, tuple[ProxyRow, Literal["created", "updated", "skipped"]]] = {}
+            for row, (found, created) in zip(pending, await tx.insert_proxies(pending), strict=True):
+                if created:
+                    outcomes[row.fingerprint] = (found, "created")
+                else:
+                    existing[row.fingerprint] = found.id
+
+            if existing:
+                await tx.proxy_lock_rows(sorted(set(existing.values())))
+            for fingerprint, proxy_id in existing.items():
+                current = await tx.get_proxy(proxy_id)
+                if current is None or current.fingerprint != fingerprint:
+                    raise ConcurrentModification("proxy", proxy_id)
+                updated = await self._apply_proxy_import(tx, current, first[fingerprint], actor=actor)
+                outcomes[fingerprint] = (current, "skipped") if updated is None else (updated, "updated")
+
+            results: list[tuple[ProxyRow, Literal["created", "updated", "skipped"]]] = []
+            for row in rows:
+                stored, outcome = outcomes[row.fingerprint]
+                results.append((stored, outcome if first[row.fingerprint] is row else "skipped"))
+            return results
+
+    async def _apply_proxy_import(
+        self, tx: StoreTx, current: ProxyRow, incoming: NewProxy, *, actor: str
+    ) -> ProxyRow | None:
+        values: dict[str, Any] = {}
+        if incoming.kind is not None and incoming.kind != current.kind:
+            values["kind"] = incoming.kind
+        if incoming.country is not None:
+            country, source = _updated_country(current, False, incoming.country, incoming.country_source)
+            if country != current.country:
+                values["country"] = country
+            if source != current.country_source:
+                values["country_source"] = source
+
+        fields = list(values)
+        password = incoming.secret.get("password")
+        if password is not None and password != current.secret.get("password"):
+            secret = current.secret | {"password": password}
+            await tx.set_proxy_secret(current.id, current.fingerprint, secret)
+            fields.insert(0, "credentials")
+        if not fields:
+            return None
+        if values:
+            await tx.update_proxy(current.id, values)
+        await self._proxy_updated(tx, current, actor, fields)
+        return await self._proxy(tx, current.id)
 
     @staticmethod
     async def _insert_into(tx: StoreTx, rows: list[NewProxy], fail_existing: bool) -> list[tuple[UUID, bool]]:

@@ -400,4 +400,4 @@ def test_proxy_import_check_is_public_and_documented() -> None:
     assert names <= set(identity_hub.__all__)
     assert callable(Proxies.check)
     guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
-    assert all(f"`{name}`" in guide for name in (*names, "proxies.check"))
+    assert all(f"`{name}`" in guide for name in (*names, "proxies.check", 'on_existing="update"'))
