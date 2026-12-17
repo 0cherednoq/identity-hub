@@ -2,7 +2,7 @@
 
 Строка `service:instagram status:active country:UA farm:3 olena` разбирается `parse_query`;
 ключ из `filterable_profile` сервиса идёт в `profile @>`, иначе — в `labels @>` (D-105).
-Пагинация — keyset `(created_at, id)`, счётчик ограничен 1000 («1000+»).
+Пагинация — keyset. Общий поиск ограничивает счётчик 1000 («1000+»), страница админки считает точно.
 """
 
 from __future__ import annotations
@@ -10,6 +10,8 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -28,12 +30,15 @@ from identity_hub.domain.profile_query import (
     profile_filter_value,
 )
 from identity_hub.domain.query import SearchQuery, parse_query
+from identity_hub.enums import ProxyStatus
 from identity_hub.errors import ValidationFailed
 from identity_hub.service import Service
-from identity_hub.store.base import IdentityRow, SearchFilter
+from identity_hub.store.base import VERIFIED_BUCKETS, IdentityRow, SearchFilter
+from identity_hub.store.facets import REGION_COLUMNS, FacetFilters
 
 __all__ = [
     "COUNT_LIMIT",
+    "AccountFacets",
     "AccountLeaseInfo",
     "AccountListItem",
     "AccountPage",
@@ -50,12 +55,6 @@ __all__ = [
 
 COUNT_LIMIT = 1000
 MAX_PAGE = 500
-REGION_COLUMNS = {
-    "lifecycle": "lifecycle",
-    "standing": "standing",
-    "auth": "auth_state",
-    "availability": "availability",
-}
 ACCOUNT_SORT_FIELDS = {
     "auth": "auth_state",
     "availability": "availability",
@@ -114,6 +113,21 @@ class AccountSearchOptions:
     standing_changed_to: datetime | None = None
     sort_by: str = "created_at"
     sort_desc: bool = True
+    has_proxy: bool | None = None
+    proxy_status: frozenset[str] = frozenset()
+    credentials_rejected: bool | None = None
+    verified: frozenset[str] = frozenset()
+    auth_lost_from: datetime | None = None
+    auth_lost_to: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AccountFacets:
+    """Точное число аккаунтов и числа по блокам, если подсчёт уложился в срок."""
+
+    total: int
+    blocks: dict[str, dict[str, int]] | None
+    timed_out: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,9 +198,7 @@ class AccountPage:
 
     @property
     def total_label(self) -> str | None:
-        if self.total is None:
-            return None
-        return f"{COUNT_LIMIT}+" if self.total > COUNT_LIMIT else str(self.total)
+        return None if self.total is None else str(self.total)
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,6 +315,24 @@ def _label_variants(key: str, value: str) -> tuple[dict[str, Any], ...]:
 
 
 class SearchMixin(SpaceBase):
+    async def _account_facets(
+        self,
+        query: str | SearchQuery,
+        *,
+        options: AccountSearchOptions | None,
+        blocks: Sequence[str],
+        timeout_seconds: float,
+    ) -> AccountFacets:
+        if not 0 < timeout_seconds <= 2_147_483.647:
+            raise ValidationFailed("timeout должен быть положительным и не превышать предел PostgreSQL")
+        q = parse_query(query) if isinstance(query, str) else query
+        flt = await self._search_filter(q, options)
+        facets = FacetFilters.split(flt, blocks)
+        total, counts = await self.hub._store.account_facet_counts(
+            await self.ref(), facets, timeout_ms=math.ceil(timeout_seconds * 1000)
+        )
+        return AccountFacets(total=total, blocks=counts, timed_out=counts is None)
+
     async def _account_selection_snapshot(
         self,
         query: str | SearchQuery = "",
@@ -382,7 +412,7 @@ class SearchMixin(SpaceBase):
                 flt,
                 limit=limit + 1,
                 after=cursor,
-                count_limit=COUNT_LIMIT if count else None,
+                count_limit="exact" if count else None,
             )
             page_rows = rows[:limit]
             page_ids = [row.id for row in page_rows]
@@ -507,6 +537,12 @@ class SearchMixin(SpaceBase):
         self, q: SearchQuery, options: AccountSearchOptions | None = None
     ) -> SearchFilter:
         options = options or AccountSearchOptions()
+        for name, values, allowed in (
+            ("proxy_status", options.proxy_status, frozenset(ProxyStatus)),
+            ("verified", options.verified, VERIFIED_BUCKETS),
+        ):
+            if unknown := values - allowed:
+                raise ValidationFailed(f"неизвестные значения {name}: {', '.join(sorted(unknown))}")
         profile_key = options.sort_by.partition(":")[2] if options.sort_by.startswith("profile:") else None
         available = (
             await self.hub._active_services()
@@ -575,6 +611,12 @@ class SearchMixin(SpaceBase):
             tier_factors=tier_factors,
             sort_tiers=sort_tiers,
             proxy=options.proxy,
+            has_proxy=options.has_proxy,
+            proxy_status=options.proxy_status,
+            credentials_rejected=options.credentials_rejected,
+            verified=options.verified,
+            auth_lost_from=options.auth_lost_from,
+            auth_lost_to=options.auth_lost_to,
             linked=options.linked,
             credential_unverified=options.credential_unverified,
             session_unverified=options.session_unverified,

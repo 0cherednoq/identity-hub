@@ -165,6 +165,7 @@ from identity_hub.read.access import (
     SessionAccess,
     SessionSummary,
 )
+from identity_hub.read.search import AccountFacets
 from identity_hub.revalidation import (
     AuthRevalidationResult,
     CredentialVerdict,
@@ -197,6 +198,7 @@ __all__ = [
     "AcceptPolicy",
     "AccessDetail",
     "AccessSummary",
+    "AccountFacets",
     "AllOf",
     "AlreadyExists",
     "AnyOf",

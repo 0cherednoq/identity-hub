@@ -26,7 +26,12 @@ if TYPE_CHECKING:
     from identity_hub.read.leases import LeaseDashboard, LeaseFilters, LeaseGroup, LeaseHistoryPage
     from identity_hub.read.overview import PoolCapacity, SpaceOverview
     from identity_hub.read.proxies import ProxyDetail, ProxyFilters, ProxyPage
-    from identity_hub.read.search import AccountPage, AccountSearchOptions, AccountSelectionSnapshot
+    from identity_hub.read.search import (
+        AccountFacets,
+        AccountPage,
+        AccountSearchOptions,
+        AccountSelectionSnapshot,
+    )
     from identity_hub.store.base import LeaseHistoryRow
 
 __all__ = ["Admin"]
@@ -81,7 +86,20 @@ class Admin(Namespace):
             kind=kind, service=service, urgency=urgency, limit=limit, after=after
         )
 
-    async def identity_page(
+    async def account_facets(
+        self,
+        query: str | SearchQuery = "",
+        *,
+        options: AccountSearchOptions | None = None,
+        blocks: Sequence[str],
+        timeout: float = 2.0,  # noqa: ASYNC109 — предел применяется к SQL-запросу
+    ) -> AccountFacets:
+        """Точное число аккаунтов и числа по запрошенным блокам фильтров."""
+        return await self._space._account_facets(
+            query, options=options, blocks=blocks, timeout_seconds=timeout
+        )
+
+    async def account_page(
         self,
         query: str | SearchQuery = "",
         *,
@@ -94,6 +112,8 @@ class Admin(Namespace):
         return await self._space._account_search(
             query, options=options, limit=limit, after=after, count=count
         )
+
+    identity_page = account_page
 
     async def import_runs(self, *, limit: int = 100) -> tuple[ImportRunInfo, ...]:
         """Последние фоновые прогоны импорта без входных данных и секретов."""
