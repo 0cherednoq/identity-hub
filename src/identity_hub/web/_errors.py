@@ -1,11 +1,13 @@
 """Ошибки HTTP API и их сериализация."""
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from litestar import Request, Response
+from litestar import MediaType, Request, Response
 from litestar.exceptions import HTTPException
+from litestar.openapi.datastructures import ResponseSpec
 
 from identity_hub.errors import (
     AlreadyExists,
@@ -47,23 +49,51 @@ class ErrorResponse:
     error: ErrorBody
 
 
+def _error(
+    status: int,
+    code: str,
+    message: str,
+    *,
+    details: list[Any] | None = None,
+    headers: Mapping[str, str] | None = None,
+) -> Response[ErrorResponse]:
+    return Response(
+        ErrorResponse(ErrorBody(code, message, details or [])),
+        status_code=status,
+        headers=headers,
+        media_type=MediaType.JSON,
+    )
+
+
+def error_specs(*statuses: int) -> dict[int, ResponseSpec]:
+    descriptions = {
+        400: "Некорректный запрос",
+        401: "Требуется вход",
+        403: "Доступ запрещён",
+        404: "Объект не найден",
+        409: "Конфликт",
+        500: "Внутренняя ошибка",
+    }
+    return {status: ResponseSpec(ErrorResponse, description=descriptions[status]) for status in statuses}
+
+
+def schema_response(response: Response[Any]) -> Response[Any]:
+    """Для неизвестного адреса внутри /schema используется общий ответ API."""
+    if response.status_code == 404:
+        code, message = _HTTP_ERRORS[404]
+        return _error(404, code, message)
+    return response
+
+
 def error_response(_request: Request[Any, Any, Any], exc: Exception) -> Response[ErrorResponse]:
     if isinstance(exc, NotFound):
-        return Response(ErrorResponse(ErrorBody(exc.code, str(exc), [])), status_code=404)
+        return _error(404, exc.code, str(exc))
     if isinstance(exc, ValidationFailed):
-        details = exc.context["errors"]
-        return Response(ErrorResponse(ErrorBody(exc.code, str(exc), details)), status_code=422)
+        return _error(422, exc.code, str(exc), details=exc.context["errors"])
     if isinstance(exc, _CONFLICTS):
-        return Response(ErrorResponse(ErrorBody(exc.code, str(exc), [])), status_code=409)
+        return _error(409, exc.code, str(exc))
     if isinstance(exc, HTTPException) and 400 <= exc.status_code < 500:
         code, message = _HTTP_ERRORS.get(exc.status_code, ("bad_request", "Некорректный запрос"))
-        return Response(
-            ErrorResponse(ErrorBody(code, message, [])),
-            status_code=exc.status_code,
-            headers=exc.headers,
-        )
+        return _error(exc.status_code, code, message, headers=exc.headers)
     _logger.error("Необработанная ошибка HTTP API Identity Hub", exc_info=exc)
-    return Response(
-        ErrorResponse(ErrorBody("internal", "Внутренняя ошибка", [])),
-        status_code=500,
-    )
+    return _error(500, "internal", "Внутренняя ошибка")

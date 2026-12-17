@@ -5,10 +5,9 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any
 
 import pytest
-from httpx import AsyncClient
+from httpx import ASGITransport, AsyncClient
 from litestar import Litestar, Request, asgi, get
 from litestar.exceptions import NotAuthorizedException
-from litestar.testing import AsyncTestClient
 from litestar.types import Receive, Scope, Send
 
 ClientFactory = Callable[[Litestar], AbstractAsyncContextManager[AsyncClient]]
@@ -23,6 +22,7 @@ def api_client(request: pytest.FixtureRequest) -> ClientFactory:
     async def client(api: Litestar) -> AsyncIterator[AsyncClient]:
         prefix = ""
         app = api
+        owner = api
         if mode != "standalone":
 
             @get("/project")
@@ -35,9 +35,11 @@ def api_client(request: pytest.FixtureRequest) -> ClientFactory:
                 prefix = "/internal/accounts"
                 mount = asgi(prefix, is_mount=True, copy_scope=True)(api.__call__)
                 app = Litestar([project, mount], logging_config=None)
+                owner = app
             else:
                 prefix = "/tools/identity"
                 parent = Litestar([project], logging_config=None)
+                owner = parent
 
                 async def starlette_mount(scope: Scope, receive: Receive, send: Send) -> None:
                     # Mount дописывает префикс в root_path, сохраняя полный path.
@@ -50,11 +52,14 @@ def api_client(request: pytest.FixtureRequest) -> ClientFactory:
 
                 app = starlette_mount
 
-        async with AsyncTestClient(
-            app,
-            base_url=f"http://testserver.local{prefix}/",
-            raise_server_exceptions=False,
-        ) as http:
+        # Запросы и фикстуры PostgreSQL работают в одном цикле asyncio.
+        async with (
+            owner.lifespan(),
+            AsyncClient(
+                transport=ASGITransport(app),
+                base_url=f"http://testserver.local{prefix}/",
+            ) as http,
+        ):
             yield http
 
     return client

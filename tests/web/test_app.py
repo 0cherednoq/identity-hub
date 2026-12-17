@@ -141,10 +141,13 @@ def test_invalid_sections(memory_hub, options):
 @pytest.mark.parametrize("enabled", [True, False])
 async def test_openapi(memory_hub, api_client, enabled):
     auth = AsyncMock(side_effect=AssertionError("Описание открывается без входа"))
-    app = create_identity_api(hub=memory_hub, auth=auth, openapi=enabled)
+    app = create_identity_api(hub=memory_hub, auth=auth, include=set(), openapi=enabled)
     async with api_client(app) as client:
         root = await client.get("/schema")
         schema = await client.get("/schema/openapi.json")
+        missing = await client.get("/schema/missing")
+    assert missing.status_code == 404
+    assert missing.json() == {"error": {"code": "not_found", "message": "Ручка не найдена", "details": []}}
     if enabled:
         assert root.status_code == schema.status_code == 200
         document = schema.json()
@@ -171,7 +174,7 @@ async def test_project_route_and_schema_are_separate(memory_hub, api_client):
             return Principal("Оператор")
         return None
 
-    app = create_identity_api(hub=memory_hub, auth=auth)
+    app = create_identity_api(hub=memory_hub, auth=auth, include=set())
     async with api_client(app) as client:
         project_url = "http://testserver.local/project"
         project_auth = {"x-project-token": "project-key"}

@@ -19,7 +19,7 @@ if [ "${IH_TEST_SHARDS:-0}" = "1" ]; then
   IH_STORE_COVERAGE_FINAL=0 uv run pytest -m "not load" -q -rfE "$@" tests/conformance/test_[a-o]*.py
   IH_STORE_COVERAGE_FINAL=0 uv run pytest -m "not load" -q -rfE "$@" tests/conformance/test_[p-z]*.py
   IH_STORE_COVERAGE_FINAL=1 uv run pytest -m "not load" -q -rfE "$@" \
-    tests/pg tests/unit tests/test_*.py
+    tests/pg tests/unit tests/web tests/test_*.py
 else
   uv run pytest -m "not load" -q -rfE "$@"
 fi
