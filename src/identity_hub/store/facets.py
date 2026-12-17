@@ -62,6 +62,7 @@ _BLOCKS = {
         {"yes": SearchFilter(has_override=True), "no": SearchFilter(has_override=False)},
         fields=("has_override",),
     ),
+    "proxy_country": _Block({}, fields=("proxy_country",)),
 }
 
 
@@ -74,6 +75,11 @@ class FacetFilters:
     common: SearchFilter
     selected: dict[str, SearchFilter]
     choices: dict[str, dict[str, SearchFilter]]
+
+    @property
+    def proxy_country_keys(self) -> set[str]:
+        """Обязательные значения динамического блока, в том числе с нулевым числом."""
+        return {"none", *self.full.proxy_country}
 
     @classmethod
     def split(cls, flt: SearchFilter, blocks: Sequence[str]) -> FacetFilters:

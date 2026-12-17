@@ -98,6 +98,8 @@ def _column_catalog(service: Service) -> tuple[FieldInfo, ...]:
 def view_options(service: Service) -> AccountViewOptions:
     columns = _column_catalog(service)
     blocks = dict.fromkeys(FACET_BLOCKS, True) | dict.fromkeys(_EXTRA_BLOCKS, False)
+    if service.proxy_policy is None:
+        del blocks["proxy_country"]
     defaults = tuple(
         block
         for block in blocks

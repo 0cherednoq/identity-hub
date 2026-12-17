@@ -313,6 +313,14 @@ def test_account_facets_api_is_public_and_documented() -> None:
     assert all(f"`{name}`" in guide for name in ("AccountFacets", "account_page", "account_facets"))
 
 
+def test_account_proxy_country_filter_is_public_and_documented() -> None:
+    from identity_hub.read.search import AccountSearchOptions
+
+    assert AccountSearchOptions().proxy_country == frozenset()
+    guide = (ROOT / "docs" / "guide" / "api.md").read_text(encoding="utf-8")
+    assert "`AccountSearchOptions.proxy_country`" in guide
+
+
 def test_account_view_api_is_public_and_documented() -> None:
     from identity_hub.api.admin import Admin
 

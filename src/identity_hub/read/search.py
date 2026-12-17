@@ -122,6 +122,7 @@ class AccountSearchOptions:
     verified: frozenset[str] = frozenset()
     auth_lost_from: datetime | None = None
     auth_lost_to: datetime | None = None
+    proxy_country: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -623,6 +624,7 @@ class SearchMixin(SpaceBase):
             proxy=options.proxy,
             has_proxy=options.has_proxy,
             proxy_status=options.proxy_status,
+            proxy_country=options.proxy_country,
             credentials_rejected=options.credentials_rejected,
             verified=options.verified,
             auth_lost_from=options.auth_lost_from,

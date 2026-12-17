@@ -34,6 +34,7 @@ MEASUREMENT_TIMEOUT = 60.0
 SERVICE = Service(name="bench_accounts", title="Аккаунты для замера")
 STATUS_QUERY = parse_query("lifecycle:ready standing:good")
 PROXY_FILTER = AccountSearchOptions(proxy_status=frozenset({ProxyStatus.ALIVE}))
+PROXY_COUNTRIES = ("DE", "PL", "UA", None)
 
 _COPY_COLUMNS = {
     "ih_identities": (
@@ -65,6 +66,8 @@ _COPY_COLUMNS = {
         "error_score",
         "fail_streak",
         "status_source",
+        "country",
+        "country_source",
         "max_identities",
         "bound_count",
         "payload",
@@ -120,7 +123,7 @@ _COPY_COLUMNS = {
 }
 
 
-async def _seed(engine: AsyncEngine, schema: str, space_id: UUID, size: int) -> None:
+async def _seed(engine: AsyncEngine, schema: str, space_id: UUID, size: int) -> set[str]:
     rng = Random(SEED)
     rows: dict[str, list[tuple[Any, ...]]] = {table: [] for table in _COPY_COLUMNS}
 
@@ -240,8 +243,12 @@ async def _seed(engine: AsyncEngine, schema: str, space_id: UUID, size: int) -> 
                     )
                 )
 
+        countries = {"none"}
         for index, (proxy_id, bound) in enumerate(Counter(binding[2] for binding in bindings).items()):
             status = rng.choices(tuple(ProxyStatus), (78, 15, 7))[0]
+            country = PROXY_COUNTRIES[index % len(PROXY_COUNTRIES)]
+            if country is not None:
+                countries.add(country)
             rows["ih_proxies"].append(
                 (
                     proxy_id,
@@ -255,6 +262,8 @@ async def _seed(engine: AsyncEngine, schema: str, space_id: UUID, size: int) -> 
                     0.0,
                     0,
                     "probe",
+                    country,
+                    "manual" if country is not None else None,
                     5,
                     bound,
                     "{}",
@@ -272,9 +281,10 @@ async def _seed(engine: AsyncEngine, schema: str, space_id: UUID, size: int) -> 
     async with engine.begin() as conn:
         for table in _COPY_COLUMNS:
             await conn.exec_driver_sql(f'ANALYZE "{schema}".{table}')
+    return countries
 
 
-async def _verify(space: SpaceHandle, size: int) -> int:
+async def _verify(space: SpaceHandle, size: int, countries: set[str]) -> int:
     facets = await space.admin.account_facets(
         STATUS_QUERY, options=PROXY_FILTER, blocks=FACET_BLOCKS, timeout=MEASUREMENT_TIMEOUT
     )
@@ -299,6 +309,8 @@ async def _verify(space: SpaceHandle, size: int) -> int:
             expected = set(REGION_KEYS[block])
         elif block == "proxy":
             expected = {"none", *ProxyStatus}
+        elif block == "proxy_country":
+            expected = countries
         else:
             expected = {"yes", "no"}
         if counts.keys() != expected:
@@ -318,6 +330,8 @@ async def _verify(space: SpaceHandle, size: int) -> int:
                 )
             elif block == "leased":
                 options = replace(options, leased=value == "yes")
+            elif block == "proxy_country":
+                options = replace(options, proxy_country=frozenset({value}))
             elif block == "has_override":
                 options = replace(options, has_override=value == "yes")
             total = (await space.admin.account_page(query, options=options, limit=1)).total
@@ -376,7 +390,7 @@ async def _explain(engine: AsyncEngine, operation: Callable[[], Awaitable[Any]],
 
 
 async def _measure_size(
-    engine: AsyncEngine, space: SpaceHandle, size: int, repeats: int, *, explain: bool
+    engine: AsyncEngine, space: SpaceHandle, size: int, repeats: int, *, countries: set[str], explain: bool
 ) -> dict[str, Latency]:
     admin = space.admin
     status_blocks = tuple(REGION_COLUMNS)
@@ -393,7 +407,9 @@ async def _measure_size(
     scenarios: dict[str, Callable[[], Awaitable[Any]]] = {
         "a. Четыре статуса без фильтров": lambda: facets("", status_blocks),
         "b. Четыре статуса, два фильтра": lambda: facets(STATUS_QUERY, status_blocks),
-        "c. Семь блоков, три фильтра": lambda: facets(STATUS_QUERY, FACET_BLOCKS, PROXY_FILTER),
+        "c. Семь блоков + страна прокси, три фильтра": lambda: facets(
+            STATUS_QUERY, FACET_BLOCKS, PROXY_FILTER
+        ),
         "d. Страница без total": lambda: admin.account_page(STATUS_QUERY, options=PROXY_FILTER, count=False),
         "e. Страница с точным total": lambda: admin.account_page(STATUS_QUERY, options=PROXY_FILTER),
     }
@@ -410,7 +426,7 @@ async def _measure_size(
         results[label] = await measure(operation, iterations=repeats, warmup=WARMUP)
     with _force_slow_facets(engine):
         results["f. Вызов с тайм-аутом 1 мс"] = await measure(timed_out, iterations=repeats, warmup=WARMUP)
-    print(f"{size:_}: сверено значений — {await _verify(space, size)}, timed_out=True", flush=True)
+    print(f"{size:_}: сверено значений — {await _verify(space, size, countries)}, timed_out=True", flush=True)
     if explain:
         for label, operation in scenarios.items():
             plan = await _explain(engine, operation, (await space.ref()).slug)
@@ -446,8 +462,15 @@ async def run(url: str, sizes: list[int], repeats: int, *, explain: bool = False
                 )
                 await hub.start()
                 space = hub.space("bench", create=True)
-                await _seed(engine, schema, (await space.ref()).id, size)
-                results.append((size, await _measure_size(engine, space, size, repeats, explain=explain)))
+                countries = await _seed(engine, schema, (await space.ref()).id, size)
+                results.append(
+                    (
+                        size,
+                        await _measure_size(
+                            engine, space, size, repeats, countries=countries, explain=explain
+                        ),
+                    )
+                )
             finally:
                 async with engine.begin() as conn:
                     await conn.execute(DropSchema(schema, cascade=True, if_exists=True))

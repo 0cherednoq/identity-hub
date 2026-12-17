@@ -126,6 +126,11 @@ page = await space.identities.search("service:telegram standing:banned farm:eu-1
 
 - `has_proxy` проверяет наличие назначения, `proxy_status` выбирает одно или несколько состояний
   назначенного прокси из `ProxyStatus`.
+- `proxy_country` выбирает по «или» страны назначенного прокси. Например,
+  `frozenset({"DE", "none"})` включает аккаунты с прокси из Германии, без прокси и с прокси без
+  указанной страны. Каждый код должен состоять из двух заглавных латинских букв. Неверный формат
+  даёт `ValidationFailed`. В HTTP-запросах `accounts/query` и `accounts/facets` передавайте массив
+  `filters.proxy_country`, например `["DE", "none"]`.
 - `credentials_rejected` проверяет наличие записи credentials, для которой текущее состояние
   доступа — «отклонено». Отключённые, отозванные и просроченные записи исключаются.
 - `verified` выбирает давность последней успешной проверки по всем неотозванным credentials
@@ -154,8 +159,10 @@ facets = await space.admin.account_facets(
 (`options.proxy`) применяется ко всем блокам.
 
 Допустимые блоки — `lifecycle`, `standing`, `auth`, `availability`, `proxy`, `leased`,
-`has_override`. У `proxy` есть `none` и состояния из `ProxyStatus`, у последних двух — значения
-`yes` и `no`. Возвращаются все значения запрошенных блоков, включая нули. Пустой список
+`has_override`, `proxy_country`. У `proxy` есть `none` и состояния из `ProxyStatus`,
+у `leased` и `has_override` — `yes` и `no`. Блок `proxy_country` возвращает страны прокси,
+назначенных аккаунтам пространства, выбранные коды и `none`, включая значения с нулём.
+В `view-options` этот блок доступен сервисам с политикой прокси. Пустой список
 блоков даёт только точный `total` и пустой словарь `blocks`. Неизвестный блок даёт
 `ValidationFailed`.
 
