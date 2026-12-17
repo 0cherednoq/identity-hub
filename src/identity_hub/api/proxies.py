@@ -6,10 +6,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterator, Iterable, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from identity_hub._space import require_actor_and_reason
@@ -17,13 +19,14 @@ from identity_hub.api._base import Namespace
 from identity_hub.api.batch import MAX_BATCH, BatchResult
 from identity_hub.api.identities import OnConflict, Page
 from identity_hub.enums import ProxyStatus
-from identity_hub.errors import NotFound, RevisionConflict, ValidationFailed
+from identity_hub.errors import AlreadyExists, NotFound, RevisionConflict, ValidationFailed
 from identity_hub.events import EventDraft
 from identity_hub.identities import UNSET, _Unset
 from identity_hub.proxies import parse_proxy_url
+from identity_hub.proxy_metadata import normalize_country, validate_kind
 from identity_hub.read.search import decode_cursor, encode_cursor
 from identity_hub.service import ProxyPolicy, Service
-from identity_hub.store.base import NewProxy, ProxyReadRow, ProxyRow
+from identity_hub.store.base import NewProxy, ProxyGroupRow, ProxyReadRow, ProxyRow
 
 if TYPE_CHECKING:
     from identity_hub.hub import SpaceHandle
@@ -49,6 +52,54 @@ class ProxyGroup:
     name: str
     capacity_accounting: str
     revision: int
+    title: str = ""
+    access: tuple[str, ...] | None = None
+    provider_url: str | None = None
+    default_kind: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    @classmethod
+    def _from_row(cls, row: ProxyGroupRow) -> ProxyGroup:
+        return cls(
+            row.name,
+            row.capacity_accounting,
+            row.revision,
+            row.title,
+            row.access,
+            row.provider_url,
+            row.default_kind,
+            row.created_at,
+            row.updated_at,
+        )
+
+
+def _group_access(access: Iterable[str] | None) -> tuple[str, ...] | None:
+    if access is None:
+        return None
+    if isinstance(access, str):
+        raise ValidationFailed("доступ к группе: нужен список сервисов")
+    services = tuple(access)
+    if any(
+        not isinstance(service, str) or not 1 <= len(service) <= 64 or service.strip() != service
+        for service in services
+    ):
+        raise ValidationFailed("доступ к группе: неверное имя сервиса")
+    return tuple(sorted(set(services)))
+
+
+def _validate_group_metadata(title: str, provider_url: str | None, default_kind: str | None) -> None:
+    if not isinstance(title, str) or not title.strip() or len(title) > 200:
+        raise ValidationFailed("название группы: от 1 до 200 символов")
+    validate_kind(default_kind)
+    if provider_url is not None:
+        try:
+            url = urlsplit(provider_url)
+            valid = url.scheme in {"http", "https"} and bool(url.hostname)
+        except (ValueError, TypeError):
+            valid = False
+        if not valid:
+            raise ValidationFailed("ссылка на поставщика: нужен HTTP(S) URL")
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,7 +120,7 @@ class Proxy:
     fail_streak: int
     next_check_at: datetime | None
     pinned_until: datetime | None
-    max_identities: int
+    max_identities: int | None
     created_at: datetime
     bound_count: int | None = None
     enabled: bool = True
@@ -82,6 +133,11 @@ class Proxy:
     available_capacity: int | None = None
     capacity_accounting: str | None = None
     cleanup_pending_count: int | None = None
+    kind: str | None = None
+    country: str | None = None
+    country_source: str | None = None
+    down_since: datetime | None = None
+    resting_until: datetime | None = None
 
     @classmethod
     def from_row(cls, row: ProxyRow | ProxyReadRow) -> Proxy:
@@ -107,10 +163,15 @@ class Proxy:
             draining_count=row.draining_count if isinstance(row, ProxyReadRow) else None,
             occupied_count=row.occupied_count if isinstance(row, ProxyReadRow) else None,
             available_capacity=max(0, row.max_identities - row.occupied_count)
-            if isinstance(row, ProxyReadRow)
+            if isinstance(row, ProxyReadRow) and row.max_identities is not None
             else None,
             capacity_accounting=row.capacity_accounting if isinstance(row, ProxyReadRow) else None,
             cleanup_pending_count=row.cleanup_pending_count if isinstance(row, ProxyReadRow) else None,
+            kind=row.kind,
+            country=row.country,
+            country_source=row.country_source,
+            down_since=row.down_since,
+            resting_until=row.resting_until,
         )
 
 
@@ -135,13 +196,34 @@ class ProxyCreate:
     password: str | None = field(default=None, repr=False)
     max_identities: int | None = None
     id: UUID | None = None
+    kind: str | None = None
+    country: str | None = None
+    country_source: str | None = None
 
     @classmethod
-    def from_url(cls, url: str, *, id: UUID | None = None, max_identities: int | None = None) -> ProxyCreate:
+    def from_url(
+        cls,
+        url: str,
+        *,
+        id: UUID | None = None,
+        max_identities: int | None = None,
+        kind: str | None = None,
+        country: str | None = None,
+        country_source: str | None = None,
+    ) -> ProxyCreate:
         """Запись из URL `схема://логин:пароль@хост:порт`; ошибка разбора — `ValidationFailed`."""
         parsed = parse_proxy_url(url)
         return cls(
-            parsed.scheme, parsed.host, parsed.port, parsed.username, parsed.password, max_identities, id
+            parsed.scheme,
+            parsed.host,
+            parsed.port,
+            parsed.username,
+            parsed.password,
+            max_identities,
+            id,
+            kind,
+            country,
+            country_source,
         )
 
 
@@ -189,7 +271,95 @@ class Proxies(Namespace):
             row = await tx.proxy_group(name)
             if row is None:
                 raise NotFound("proxy_group", name)
-            return ProxyGroup(row.name, row.capacity_accounting, row.revision)
+            return ProxyGroup._from_row(row)
+
+    async def list_groups(self) -> list[ProxyGroup]:
+        """Вернуть группы пространства по ключу, включая пустые."""
+        async with self._space._tx() as tx:
+            return [ProxyGroup._from_row(row) for row in await tx.proxy_list_groups()]
+
+    @asynccontextmanager
+    async def _group_transaction(self) -> AsyncIterator[StoreTx]:
+        if self._space._session is not None or self._space._batch_tx is not None:
+            raise ValidationFailed("proxy group configuration requires its own transaction")
+        ref = await self._space.ref()
+        async with self._space.hub._store.transaction(ref, proxy_configuration=True) as tx:
+            yield tx
+
+    async def create_group(
+        self,
+        name: str,
+        *,
+        title: str | None = None,
+        access: Iterable[str] | None = None,
+        provider_url: str | None = None,
+        default_kind: str | None = None,
+    ) -> ProxyGroup:
+        """Создать пустую группу со строгим учётом мест."""
+        from identity_hub.proxy_allocator import validate_group_configuration
+
+        validate_group_configuration(name, "allocations")
+        title = name if title is None else title
+        _validate_group_metadata(title, provider_url, default_kind)
+        services = _group_access(access)
+        async with self._group_transaction() as tx:
+            if await tx.proxy_group(name) is not None:
+                raise AlreadyExists("proxy_group", name)
+            now = await tx.now()
+            row = ProxyGroupRow(
+                tx.space.id,
+                name,
+                "allocations",
+                title=title,
+                access=services,
+                provider_url=provider_url,
+                default_kind=default_kind,
+                created_at=now,
+                updated_at=now,
+            )
+            await tx.proxy_store_group(row)
+            return ProxyGroup._from_row(row)
+
+    async def update_group(
+        self,
+        name: str,
+        *,
+        title: str | _Unset = UNSET,
+        access: Iterable[str] | _Unset | None = UNSET,
+        provider_url: str | _Unset | None = UNSET,
+        default_kind: str | _Unset | None = UNSET,
+    ) -> ProxyGroup:
+        """Изменить метаданные группы с постоянным ключом."""
+        from identity_hub.proxy_allocator import validate_group_configuration
+
+        validate_group_configuration(name, "bindings")
+        async with self._group_transaction() as tx:
+            row = await tx.proxy_group(name)
+            if row is None:
+                raise NotFound("proxy_group", name)
+            updated = replace(
+                row,
+                title=row.title if isinstance(title, _Unset) else title,
+                access=row.access if isinstance(access, _Unset) else _group_access(access),
+                provider_url=row.provider_url if isinstance(provider_url, _Unset) else provider_url,
+                default_kind=row.default_kind if isinstance(default_kind, _Unset) else default_kind,
+            )
+            _validate_group_metadata(updated.title, updated.provider_url, updated.default_kind)
+            if updated != row:
+                updated = replace(updated, updated_at=await tx.now())
+                await tx.proxy_store_group(updated)
+            return ProxyGroup._from_row(updated)
+
+    async def delete_group(self, name: str) -> None:
+        """Удалить пустую группу."""
+        from identity_hub.proxy_allocator import validate_group_configuration
+
+        validate_group_configuration(name, "bindings")
+        async with self._group_transaction() as tx:
+            if await tx.proxy_group(name) is None:
+                raise NotFound("proxy_group", name)
+            if not await tx.proxy_delete_group(name):
+                raise ValidationFailed("группа прокси не пуста")
 
     async def configure_group(
         self, name: str, *, capacity_accounting: str, actor: str, reason: str
@@ -199,10 +369,7 @@ class Proxies(Namespace):
 
         actor, reason = require_actor_and_reason(actor, reason, "proxy group configuration")
         validate_group_configuration(name, capacity_accounting)
-        if self._space._session is not None or self._space._batch_tx is not None:
-            raise ValidationFailed("proxy group configuration requires its own transaction")
-        ref = await self._space.ref()
-        async with self._space.hub._store.transaction(ref, proxy_configuration=True) as tx:
+        async with self._group_transaction() as tx:
             previous = await tx.proxy_group(name)
             row, changed = await configure_group(tx, name, capacity_accounting)
             if changed:
@@ -220,7 +387,7 @@ class Proxies(Namespace):
                         },
                     ),
                 )
-            return ProxyGroup(row.name, row.capacity_accounting, row.revision)
+            return ProxyGroup._from_row(row)
 
     async def get(self, proxy_id: UUID) -> Proxy:
         """Прокси этого пространства или `NotFound`."""
@@ -232,12 +399,16 @@ class Proxies(Namespace):
         group: str | None = None,
         status: ProxyStatus | str | None = None,
         enabled: bool | None = None,
+        kind: str | None = None,
+        country: str | None = None,
         limit: int = 50,
         after: str | None = None,
     ) -> Page[Proxy]:
         """Страница прокси (от новых к старым) с числом привязанных identity."""
         if not 1 <= limit <= MAX_PROXY_PAGE:
             raise ValidationFailed(f"limit: от 1 до {MAX_PROXY_PAGE}")
+        validate_kind(kind)
+        country = normalize_country(country)
         before = decode_cursor(after) if after else None
         async with self._space._tx(own=True) as tx:
             rows = await tx.proxy_read_page(
@@ -247,6 +418,8 @@ class Proxies(Namespace):
                 status=str(status) if status is not None else None,
                 capacity=None,
                 enabled=enabled,
+                kind=kind,
+                country=country,
             )
         page = rows[:limit]
         next_cursor = encode_cursor(page[-1].created_at, page[-1].id) if len(rows) > limit else None
@@ -271,12 +444,26 @@ class Proxies(Namespace):
         port: int | None = None,
         username: str | None = None,
         password: str | None = None,
-        max_identities: int = 3,
+        max_identities: int | None = None,
         id: UUID | None = None,
+        kind: str | None = None,
+        country: str | None = None,
+        country_source: str | None = None,
     ) -> Proxy:
         """Добавить прокси в группу; тот же адрес уже есть — `AlreadyExists`."""
         row = self._space._prepare_proxy(
-            url, group, scheme, host, port, username, password, max_identities, id
+            url,
+            group,
+            scheme,
+            host,
+            port,
+            username,
+            password,
+            max_identities,
+            id,
+            kind=kind,
+            country=country,
+            country_source=country_source,
         )
         ((created, _is_new),) = await self._space._create_proxies([row], fail_existing=True)
         return Proxy.from_row(created)
@@ -291,12 +478,26 @@ class Proxies(Namespace):
         port: int | None = None,
         username: str | None = None,
         password: str | None = None,
-        max_identities: int = 3,
+        max_identities: int | None = None,
         id: UUID | None = None,
+        kind: str | None = None,
+        country: str | None = None,
+        country_source: str | None = None,
     ) -> tuple[Proxy, bool]:
         """Вернуть существующий прокси с тем же адресом (`False`) или добавить (`True`)."""
         row = self._space._prepare_proxy(
-            url, group, scheme, host, port, username, password, max_identities, id
+            url,
+            group,
+            scheme,
+            host,
+            port,
+            username,
+            password,
+            max_identities,
+            id,
+            kind=kind,
+            country=country,
+            country_source=country_source,
         )
         ((found, created),) = await self._space._create_proxies([row])
         return Proxy.from_row(found), created
@@ -306,7 +507,7 @@ class Proxies(Namespace):
         items: Iterable[str | ProxyCreate],
         *,
         group: str,
-        max_identities: int = 3,
+        max_identities: int | None = None,
         on_conflict: OnConflict | str = OnConflict.FAIL,
     ) -> ProxyCreateManyResult:
         """Атомарно добавить прокси одной транзакцией: URL и `ProxyCreate` вперемешку, до 1000.
@@ -329,7 +530,7 @@ class Proxies(Namespace):
             [ProxyCreated(index, row.id, is_new) for index, (row, is_new) in enumerate(results)],
         )
 
-    def _prepare(self, item: str | ProxyCreate, group: str, max_identities: int) -> NewProxy:
+    def _prepare(self, item: str | ProxyCreate, group: str, max_identities: int | None) -> NewProxy:
         if isinstance(item, str):
             return self._space._prepare_proxy(item, group, None, None, None, None, None, max_identities, None)
         if not isinstance(item, ProxyCreate):
@@ -338,7 +539,18 @@ class Proxies(Namespace):
             raise ValidationFailed("прокси: пароль без логина не задаётся")
         capacity = max_identities if item.max_identities is None else item.max_identities
         return self._space._prepare_proxy(
-            None, group, item.scheme, item.host, item.port, item.username, item.password, capacity, item.id
+            None,
+            group,
+            item.scheme,
+            item.host,
+            item.port,
+            item.username,
+            item.password,
+            capacity,
+            item.id,
+            kind=item.kind,
+            country=item.country,
+            country_source=item.country_source,
         )
 
     # ------------------------------------------------------------------ изменение и удаление
@@ -362,6 +574,10 @@ class Proxies(Namespace):
         port: int | None = None,
         username: str | _Unset | None = UNSET,
         password: str | _Unset | None = UNSET,
+        kind: str | _Unset | None = UNSET,
+        country: str | _Unset | None = UNSET,
+        country_source: str | _Unset | None = UNSET,
+        max_identities: int | _Unset | None = UNSET,
         actor: str,
     ) -> Proxy:
         """Сменить адрес прокси (схему, хост, порт); статус, группа и привязки остаются.
@@ -378,6 +594,10 @@ class Proxies(Namespace):
                 port=port,
                 username=username,
                 password=password,
+                kind=kind,
+                country=country,
+                country_source=country_source,
+                max_identities=max_identities,
                 actor=actor,
             )
         )

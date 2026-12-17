@@ -36,6 +36,12 @@ from identity_hub.errors import (
 )
 from identity_hub.events import EventDraft
 from identity_hub.identities import UNSET, _Unset
+from identity_hub.proxy_metadata import (
+    COUNTRY_SOURCE_PRIORITY,
+    normalize_country,
+    validate_country_source,
+    validate_kind,
+)
 from identity_hub.store.base import NewProxy, ProxyRow, StoreTx
 
 __all__ = [
@@ -131,6 +137,32 @@ def _region_state(row: ProxyRow) -> RegionState:
     )
 
 
+def _validate_capacity(value: int | None) -> None:
+    if value is not None and (type(value) is not int or value < 1):
+        raise ValidationFailed("max_identities ≥ 1")
+
+
+def _updated_country(
+    row: ProxyRow, address_changed: bool, country: str | _Unset | None, source: str | _Unset | None
+) -> tuple[str | None, str | None]:
+    previous = (None, None) if address_changed else (row.country, row.country_source)
+    if isinstance(country, _Unset) and isinstance(source, _Unset):
+        return previous
+    code = previous[0] if isinstance(country, _Unset) else normalize_country(country)
+    if isinstance(source, _Unset):
+        source = "manual" if code is not None else None
+    validate_country_source(source)
+    if (code is None) != (source is None):
+        raise ValidationFailed("код и источник страны задаются и очищаются вместе")
+    if (
+        source is not None
+        and previous[1] is not None
+        and COUNTRY_SOURCE_PRIORITY[source] < COUNTRY_SOURCE_PRIORITY[previous[1]]
+    ):
+        return previous
+    return code, source
+
+
 class ProxiesMixin(SpaceBase):
     # --------------------------------------------------------- добавление
 
@@ -144,7 +176,7 @@ class ProxiesMixin(SpaceBase):
         port: int | None = None,
         username: str | None = None,
         password: str | None = None,
-        max_identities: int = 3,
+        max_identities: int | None = None,
         id: UUID | None = None,
     ) -> tuple[UUID, bool]:
         """Добавить прокси в пул; повтор с тем же fingerprint возвращает существующий (id, False)."""
@@ -154,7 +186,7 @@ class ProxiesMixin(SpaceBase):
         return result
 
     async def _add_proxies(
-        self, urls: Iterable[str], *, pool: str, max_identities: int = 3
+        self, urls: Iterable[str], *, pool: str, max_identities: int | None = None
     ) -> list[tuple[UUID, bool]]:
         rows = [
             self._prepare_proxy(u, pool, None, None, None, None, None, max_identities, None) for u in urls
@@ -170,8 +202,12 @@ class ProxiesMixin(SpaceBase):
         port: int | None,
         username: str | None,
         password: str | None,
-        max_identities: int,
+        max_identities: int | None,
         proxy_id: UUID | None,
+        *,
+        kind: str | None = None,
+        country: str | None = None,
+        country_source: str | None = None,
     ) -> NewProxy:
         if url is not None:
             parsed = parse_proxy_url(url)
@@ -182,8 +218,12 @@ class ProxiesMixin(SpaceBase):
             parsed = replace(parsed, username=username, password=password)
         if not pool or len(pool) > 128:
             raise ValidationFailed("пул прокси: от 1 до 128 символов")
-        if max_identities < 1:
-            raise ValidationFailed("max_identities ≥ 1")
+        _validate_capacity(max_identities)
+        validate_kind(kind)
+        country = normalize_country(country)
+        validate_country_source(country_source)
+        if country is None and country_source is not None:
+            raise ValidationFailed("для источника страны нужен код страны")
         proxy_id = proxy_id or new_id()
         secret = ProxySecret(
             username=parsed.username, password=SecretStr(parsed.password) if parsed.password else None
@@ -199,6 +239,9 @@ class ProxiesMixin(SpaceBase):
             fingerprint=fingerprint,
             max_identities=max_identities,
             secret=payload,
+            kind=kind,
+            country=country,
+            country_source=(country_source or "manual") if country is not None else None,
         )
 
     async def _insert_proxies(
@@ -648,13 +691,19 @@ class ProxiesMixin(SpaceBase):
         port: int | None,
         username: str | _Unset | None,
         password: str | _Unset | None,
+        kind: str | _Unset | None,
+        country: str | _Unset | None,
+        country_source: str | _Unset | None,
+        max_identities: int | _Unset | None,
         actor: str,
     ) -> ProxyRow:
         """Сменить адрес и, если заданы, логин и пароль; привязки, статус и счётчики остаются.
 
         Отпечаток пересчитывается; та же пара «адрес, логин» у другого прокси — `AlreadyExists`.
         """
-        if scheme is None and host is None and port is None and username is UNSET and password is UNSET:
+        if all(value is None for value in (scheme, host, port)) and all(
+            value is UNSET for value in (username, password, kind, country, country_source, max_identities)
+        ):
             raise ValidationFailed("прокси: укажите, что изменить")
         async with self._tx() as tx:
             await tx.proxy_lock_rows([proxy_id])
@@ -670,32 +719,56 @@ class ProxiesMixin(SpaceBase):
                 f"{row.scheme if scheme is None else scheme}://"
                 f"{f'[{new_host}]' if ':' in new_host else new_host}:{row.port if port is None else port}"
             )
-            fields = [
-                name for name in ("scheme", "host", "port") if getattr(address, name) != getattr(row, name)
-            ]
-            if (new_username or None, new_password or None) != (current.username, old_password):
+            values = {
+                name: getattr(address, name)
+                for name in ("scheme", "host", "port")
+                if getattr(address, name) != getattr(row, name)
+            }
+            address_changed = bool(values)
+            credentials_changed = (new_username or None, new_password or None) != (
+                current.username,
+                old_password,
+            )
+            fields = list(values)
+            if credentials_changed:
                 fields.append("credentials")
+            if not isinstance(kind, _Unset):
+                validate_kind(kind)
+                if kind != row.kind:
+                    values["kind"] = kind
+                    fields.append("kind")
+            if not isinstance(max_identities, _Unset):
+                _validate_capacity(max_identities)
+                if max_identities != row.max_identities:
+                    values["max_identities"] = max_identities
+                    fields.append("max_identities")
+            new_country, new_source = _updated_country(row, address_changed, country, country_source)
+            for name, value in (("country", new_country), ("country_source", new_source)):
+                if value != getattr(row, name):
+                    values[name] = value
+                    fields.append(name)
             if not fields:
                 return row
-            fingerprint = sha256(fingerprint_value(address.scheme, address.host, address.port, new_username))
-            other = await tx.proxy_by_fingerprint([fingerprint])
-            if other is not None and other != proxy_id:
-                raise AlreadyExists("proxy", f"{address.scheme}://{address.host}:{address.port}")
-            secret = ProxySecret(
-                username=new_username or None, password=SecretStr(new_password) if new_password else None
-            )
-            if fields != ["credentials"]:
-                await tx.update_proxy(
-                    proxy_id, {"scheme": address.scheme, "host": address.host, "port": address.port}
+            if address_changed or credentials_changed:
+                fingerprint = sha256(
+                    fingerprint_value(address.scheme, address.host, address.port, new_username)
                 )
-            await tx.set_proxy_secret(proxy_id, fingerprint, payload_dict(secret))
+                other = await tx.proxy_by_fingerprint([fingerprint])
+                if other is not None and other != proxy_id:
+                    raise AlreadyExists("proxy", f"{address.scheme}://{address.host}:{address.port}")
+                secret = ProxySecret(
+                    username=new_username or None, password=SecretStr(new_password) if new_password else None
+                )
+                await tx.set_proxy_secret(proxy_id, fingerprint, payload_dict(secret))
+            if values:
+                await tx.update_proxy(proxy_id, values)
             data: dict[str, Any] = {
                 "fields": fields,
                 "pool": row.pool,
                 "host": address.host,
                 "port": address.port,
             }
-            if fields != ["credentials"]:
+            if address_changed:
                 data |= {"from_scheme": row.scheme, "from_host": row.host, "from_port": row.port}
             await self._emit(tx, EventDraft("proxy.updated", actor=actor, proxy_id=proxy_id, data=data))
             return await self._proxy(tx, proxy_id)

@@ -462,7 +462,22 @@ await space.proxies.recheck_due(checker)
 через `ProxyBindingPolicy.to_dict()` / `ProxyBindingPolicy.from_dict()`; неизвестные поля отвергаются.
 Для `immediate` нельзя задавать `bind_when`, а `binding` требует `sticky=True` и эксклюзивную аренду.
 
-`await space.proxies.get_group(name)` возвращает `ProxyGroup(name, capacity_accounting, revision)`.
+`await space.proxies.get_group(name)` возвращает `ProxyGroup` с полями `name`, `capacity_accounting`,
+`revision`, `title`, `access`, `provider_url`, `default_kind`, `created_at` и `updated_at`.
+`create_group` принимает ключ и необязательные `title`, `access`, `provider_url`, `default_kind`.
+`update_group` принимает ключ и те же поля метаданных, оставляя пропущенные поля как есть.
+`list_groups` возвращает группы пространства по ключу. `delete_group` удаляет пустую группу,
+для непустой возвращает `ValidationFailed`. Команды изменения групп используют собственную
+транзакцию. Ревизия группы отражает смену режима учёта.
+
+`Proxy` и административная карточка прокси показывают `kind`, `country`, `country_source`,
+`down_since`, `resting_until`. `create`, `ensure` и записи `ProxyCreate` принимают тип,
+страну и источник. `update` изменяет эти три поля, а также `max_identities`; для очистки поля
+передайте `None`. При изменении адреса прежняя страна сбрасывается. `list` и `ProxyFilters`
+фильтруют по `kind` и `country`. Для неограниченного прокси `max_identities`,
+`available_capacity` и `capacity_utilization` равны `None`. Ёмкость группы также
+неограниченна, если в ней есть хотя бы один такой прокси.
+
 `configure_group(name, capacity_accounting="bindings" | "allocations", actor=..., reason=...)`
 сохраняет общий режим группы; изменение режима требует drain аренд пространства и собственной
 транзакции. Вызов через `using(session)` запрещён. Повтор того же режима не меняет revision и

@@ -369,3 +369,14 @@ def test_account_sources_are_public_and_documented() -> None:
     assert param.kind is inspect.Parameter.KEYWORD_ONLY and param.default == ()
     guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
     assert all(f"`{name}`" in guide for name in (*names, "imports.read_source", "Service.sources"))
+
+
+def test_proxy_group_commands_and_metadata_are_public_and_documented() -> None:
+    from identity_hub.api.proxies import Proxies
+
+    commands = ("create_group", "update_group", "delete_group", "list_groups")
+    fields = ("kind", "country", "country_source", "down_since", "resting_until")
+    assert all(callable(getattr(Proxies, name)) for name in commands)
+    assert all(hasattr(identity_hub.Proxy, name) for name in fields)
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert all(f"`{name}`" in guide for name in (*commands, *fields))

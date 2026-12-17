@@ -40,6 +40,7 @@ from identity_hub.enums import (
 )
 from identity_hub.errors import (
     AlreadyExists,
+    ConcurrentModification,
     ConsumerCursorExpired,
     IdempotencyConflict,
     LeaseOwnershipLost,
@@ -127,6 +128,7 @@ from identity_hub.store.base import (
     QuotaWindow,
     RuntimeServiceRow,
     SearchFilter,
+    ServiceProxyPolicyRow,
     ServiceRow,
     SessionAccessRow,
     SessionHistoryRow,
@@ -228,6 +230,7 @@ class _MemoryState:
     proxy_load: dict[UUID, int] = field(default_factory=dict)
     bindings: dict[UUID, UUID] = field(default_factory=dict)
     proxy_groups: dict[tuple[UUID, str], ProxyGroupRow] = field(default_factory=dict)
+    service_proxy_policies: dict[str, ServiceProxyPolicyRow] = field(default_factory=dict)
     proxy_allocations: dict[UUID, ProxyAllocationRow] = field(default_factory=dict)
     binding_allocations: dict[UUID, UUID] = field(default_factory=dict)
     binding_times: dict[UUID, datetime] = field(default_factory=dict)
@@ -1718,8 +1721,10 @@ class MemoryTx(StoreTx):
             self.state.sessions[current.id] = replace(current, status=status, updated_at=self._now)
 
     async def insert_proxy(self, row: NewProxy) -> tuple[UUID, bool]:
-        if await self.proxy_group(row.pool) is None:
-            await self.proxy_store_group(ProxyGroupRow(self.space.id, row.pool))
+        group = await self.proxy_group(row.pool)
+        if group is None:
+            group = ProxyGroupRow(self.space.id, row.pool)
+            await self.proxy_store_group(group)
         known = await self.proxy_by_fingerprint([row.fingerprint])
         if known is not None:
             return known, False
@@ -1741,6 +1746,9 @@ class MemoryTx(StoreTx):
             pinned_until=None,
             pending_observation=None,
             max_identities=row.max_identities,
+            kind=row.kind if row.kind is not None else group.default_kind,
+            country=row.country,
+            country_source=row.country_source,
             created_at=self._now,
             secret=row.secret,
         )
@@ -1769,7 +1777,39 @@ class MemoryTx(StoreTx):
     async def proxy_store_group(self, row: ProxyGroupRow) -> None:
         if row.space_id != self.space.id:
             raise SpaceMismatch("proxy group belongs to another space")
-        self.state.proxy_groups[(self.space.id, row.name)] = row
+        current = await self.proxy_group(row.name)
+        self.state.proxy_groups[(self.space.id, row.name)] = replace(
+            row,
+            title=row.title or row.name,
+            created_at=current.created_at if current is not None else row.created_at or self._now,
+            updated_at=row.updated_at or self._now,
+        )
+
+    async def proxy_list_groups(self) -> list[ProxyGroupRow]:
+        return sorted(
+            (group for group in self.state.proxy_groups.values() if group.space_id == self.space.id),
+            key=lambda group: group.name,
+        )
+
+    async def proxy_delete_group(self, name: str) -> bool:
+        if any(row.space_id == self.space.id and row.pool == name for row in self.state.proxies.values()):
+            return False
+        return self.state.proxy_groups.pop((self.space.id, name), None) is not None
+
+    async def get_service_proxy_policy(self, service: str) -> ServiceProxyPolicyRow | None:
+        return deepcopy(self.state.service_proxy_policies.get(service))
+
+    async def put_service_proxy_policy(
+        self, service: str, settings: dict[str, Any], *, expected_revision: int, actor: str
+    ) -> ServiceProxyPolicyRow:
+        if service not in self.state.services and service not in self.state.runtime_services:
+            raise NotFound("service", service)
+        current = self.state.service_proxy_policies.get(service)
+        if (current.revision if current is not None else 0) != expected_revision:
+            raise ConcurrentModification("service_proxy_policy", service)
+        row = ServiceProxyPolicyRow(service, settings, expected_revision + 1, actor, self._now)
+        self.state.service_proxy_policies[service] = deepcopy(row)
+        return row
 
     async def proxy_group_proxies(self, group: str) -> list[ProxyRow]:
         return [
@@ -2145,7 +2185,7 @@ class MemoryTx(StoreTx):
                 proxy.space_id == self.space.id
                 and proxy.pool == pool
                 and proxy.issuable
-                and load < capacity
+                and (capacity is None or load < capacity)
                 and (proxy_id is None or proxy.id == proxy_id)
             ):
                 candidates.append(proxy)
@@ -2188,7 +2228,7 @@ class MemoryTx(StoreTx):
         if previous == proxy_id:
             return previous, target
         load = self.state.proxy_load.get(proxy_id, 0)
-        if not target.issuable or load >= target.max_identities:
+        if not target.issuable or (target.max_identities is not None and load >= target.max_identities):
             return None
         self.state.proxy_load[proxy_id] = load + 1
         await self.bind_proxy(identity_id, proxy_id, previous)
@@ -2229,6 +2269,8 @@ class MemoryTx(StoreTx):
         status: str | None,
         capacity: str | None,
         enabled: bool | None = None,
+        kind: str | None = None,
+        country: str | None = None,
     ) -> list[ProxyReadRow]:
         result = []
         for proxy in self.state.proxies.values():
@@ -2248,9 +2290,17 @@ class MemoryTx(StoreTx):
                 continue
             if enabled is not None and proxy.enabled != enabled:
                 continue
-            if capacity == "available" and occupied >= proxy.max_identities:
+            if kind is not None and proxy.kind != kind:
                 continue
-            if capacity == "full" and occupied < proxy.max_identities:
+            if country is not None and proxy.country != country:
+                continue
+            if (
+                capacity == "available"
+                and proxy.max_identities is not None
+                and occupied >= proxy.max_identities
+            ):
+                continue
+            if capacity == "full" and (proxy.max_identities is None or occupied < proxy.max_identities):
                 continue
             if capacity == "unbound" and bound_count != 0:
                 continue
@@ -2274,6 +2324,11 @@ class MemoryTx(StoreTx):
                     pinned_until=proxy.pinned_until,
                     pending_observation=proxy.pending_observation,
                     max_identities=proxy.max_identities,
+                    kind=proxy.kind,
+                    country=proxy.country,
+                    country_source=proxy.country_source,
+                    down_since=proxy.down_since,
+                    resting_until=proxy.resting_until,
                     bound_count=bound_count,
                     in_lease_count=in_lease_count,
                     created_at=proxy.created_at,
@@ -2330,6 +2385,7 @@ class MemoryTx(StoreTx):
 
     async def proxy_pool_capacities(self) -> list[ProxyPoolCapacityRow]:
         pools: dict[str, dict[str, int]] = {}
+        unlimited: set[str] = set()
         for proxy in self.state.proxies.values():
             if proxy.space_id != self.space.id:
                 continue
@@ -2353,7 +2409,10 @@ class MemoryTx(StoreTx):
             values["proxies"] += 1
             values["disabled"] += 0 if proxy.enabled else 1
             values[proxy.status if proxy.status in {"alive", "quarantined", "dead"} else "other"] += 1
-            values["max_identities"] += proxy.max_identities
+            if proxy.max_identities is None:
+                unlimited.add(proxy.pool)
+            else:
+                values["max_identities"] += proxy.max_identities
             config = await self.proxy_group(proxy.pool)
             values["bound_count"] += (
                 proxy.bound_count
@@ -2372,7 +2431,8 @@ class MemoryTx(StoreTx):
                 capacity_accounting=config.capacity_accounting
                 if (config := await self.proxy_group(pool))
                 else "bindings",
-                **values,
+                max_identities=None if pool in unlimited else values["max_identities"],
+                **{key: value for key, value in values.items() if key != "max_identities"},
             )
             for pool, values in sorted(pools.items())
         ]

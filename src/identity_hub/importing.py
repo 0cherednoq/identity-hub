@@ -269,7 +269,7 @@ class ImportingMixin(SpaceBase):
         on_batch_committed: BatchHook | None = None,
         actor: str = "import",
         run_id: UUID | None = None,
-        max_identities: int = 3,
+        max_identities: int | None = None,
         on_batch: BatchHook | None = None,
         proxy_binding: Literal["policy", "trusted"] = "policy",
         proxy_binding_reason: str | None = None,
@@ -294,7 +294,7 @@ class ImportingMixin(SpaceBase):
         mode = OnExisting(on_existing)
         if merge_sessions not in {"keep", "replace"}:
             raise ValidationFailed("merge_sessions: keep или replace")
-        if max_identities < 1:
+        if max_identities is not None and max_identities < 1:
             raise ValidationFailed("max_identities ≥ 1")
         report = ImportReport()
         batch: list[ImportRecord] = []
@@ -478,7 +478,7 @@ class ImportingMixin(SpaceBase):
         record: ImportRecord,
         seen: set[str],
         verify_sessions: bool,
-        max_identities: int,
+        max_identities: int | None,
         proxy_binding: Literal["policy", "trusted"],
         mode: OnExisting,
         current: IdentityRow | None = None,
@@ -676,7 +676,7 @@ class ImportingMixin(SpaceBase):
         mode: OnExisting,
         verify_sessions: bool,
         report: ImportReport,
-        max_identities: int,
+        max_identities: int | None,
         proxy_binding: Literal["policy", "trusted"],
         current: Mapping[str, IdentityRow],
     ) -> list[_Prepared]:
@@ -714,7 +714,7 @@ class ImportingMixin(SpaceBase):
         actor: str,
         report: ImportReport,
         run_id: UUID | None,
-        max_identities: int = 3,
+        max_identities: int | None = None,
         merge_sessions: str = "keep",
         *,
         on_batch: BatchHook | None = None,
@@ -918,7 +918,7 @@ class ImportingMixin(SpaceBase):
         batch: list[ImportRecord],
         verify_sessions: bool,
         report: ImportReport,
-        max_identities: int,
+        max_identities: int | None,
         proxy_binding: Literal["policy", "trusted"],
     ) -> tuple[list[_Prepared], dict[str, _ImportMatch]]:
         candidates: dict[str, _ImportCandidate] = {}
@@ -1256,7 +1256,7 @@ class ImportingMixin(SpaceBase):
             for item in fresh
             if item.prepared.row.id not in accepted
         }
-        remaining: dict[UUID, int] = {}
+        remaining: dict[UUID, int | None] = {}
         managed: dict[UUID, bool] = {}
         for item in fresh:
             identity = item.prepared.row
@@ -1270,14 +1270,18 @@ class ImportingMixin(SpaceBase):
                 occupied = proxy.bound_count
                 if managed[proxy_id]:
                     occupied += proxy.reserved_count + proxy.draining_count
-                remaining[proxy_id] = proxy.max_identities - occupied
+                remaining[proxy_id] = (
+                    proxy.max_identities - occupied if proxy.max_identities is not None else None
+                )
                 if managed[proxy_id] and not proxy.issuable:
                     remaining[proxy_id] = 0
             item.managed_proxy = managed[proxy_id]
-            if remaining[proxy_id] < 1:
-                rejected[identity.unique_ref] = "прокси: нет свободной ёмкости (max_identities)"
-            else:
-                remaining[proxy_id] -= 1
+            capacity = remaining[proxy_id]
+            if capacity is not None:
+                if capacity < 1:
+                    rejected[identity.unique_ref] = "прокси: нет свободной ёмкости (max_identities)"
+                else:
+                    remaining[proxy_id] = capacity - 1
         # Отказ ёмкости у цели связи отклоняет зависимые записи, сохраняя независимые.
         changed = True
         while changed:
