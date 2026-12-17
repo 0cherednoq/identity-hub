@@ -89,9 +89,8 @@ async def test_second_page_when_sorting_by_numeric_profile_field(space: SpaceHan
 
     refs = await _refs(space, "profile:level")
 
-    # поле профиля сортируется как текст: "100" < "25" < "30" < "4"; без значения — в конце
-    assert refs == ["c", "d", "a", "b", "e"]
-    assert await _refs(space, "profile:level", desc=True) == ["b", "a", "d", "c", "e"]
+    assert refs == ["b", "d", "a", "c", "e"]
+    assert await _refs(space, "profile:level", desc=True) == ["c", "a", "d", "b", "e"]
 
 
 async def test_boolean_profile_field_sorts_the_same_on_both_backends(space: SpaceHandle) -> None:

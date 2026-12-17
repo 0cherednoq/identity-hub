@@ -24,9 +24,12 @@ import pydantic_core
 from sqlalchemy import (
     BigInteger,
     Column,
+    Date,
     DateTime,
     Integer,
+    Interval,
     MetaData,
+    Numeric,
     String,
     Table,
     Text,
@@ -34,6 +37,7 @@ from sqlalchemy import (
     any_,
     case,
     delete,
+    false,
     func,
     literal,
     or_,
@@ -63,6 +67,16 @@ from identity_hub.crypto.envelope import (
     credential_associated_data,
 )
 from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEGACY_FINGERPRINT_VERSION
+from identity_hub.domain.profile_query import (
+    DATE_PATTERN,
+    DATETIME_PATTERN,
+    DECIMAL_PATTERN,
+    NUMERIC_FRACTION_DIGITS,
+    NUMERIC_INTEGER_DIGITS,
+    NUMERIC_KINDS,
+    OFFSET_PATTERN,
+    ProfileSort,
+)
 from identity_hub.domain.provider_operations import CLAIMABLE as CLAIMABLE_OPERATIONS
 from identity_hub.domain.provider_operations import TERMINAL as TERMINAL_OPERATIONS
 from identity_hub.domain.provider_operations import resolve_outcome, resolve_recovery
@@ -296,6 +310,63 @@ NOT_NULL_SORTS = frozenset({"created_at", "error_score"})
 MAX_BIND_PARAMS = 8_000
 
 
+def _profile_sort_expression(profile: Any, service: Any, sort: ProfileSort) -> ColumnElement[Any]:
+    services_by_path: dict[tuple[str, ...], list[str]] = defaultdict(list)
+    for name, path in sort.paths.items():
+        services_by_path[path].append(name)
+    expressions = []
+    for path, names in services_by_path.items():
+        raw = profile[path]
+        value = raw.astext
+        json_type = func.jsonb_typeof(raw)
+        if sort.kind in NUMERIC_KINDS:
+            if sort.kind == "decimal":
+                number = _profile_decimal(value, json_type)
+            else:
+                number = case((json_type == "number", sa_cast(value, Numeric)))
+                if sort.kind == "integer":
+                    number = case((number == func.trunc(number), number))
+            expression = number
+        elif sort.kind == "date":
+            expression = case(
+                (and_(json_type == "string", value.op("~")(DATE_PATTERN)), sa_cast(value, Date))
+            )
+        elif sort.kind == "datetime":
+            expression = _profile_datetime(value, json_type)
+        else:
+            expression = value.collate("C")
+        expressions.append((service.in_(names), expression))
+    result = case(*expressions)
+    return result if sort.cursor_kind != "string" else result.collate("C")
+
+
+def _profile_decimal(value: Any, json_type: Any) -> ColumnElement[Any]:
+    parts = func.regexp_match(value, DECIMAL_PATTERN, type_=ARRAY(Text))
+    whole = func.length(parts[1])
+    fraction = func.length(func.coalesce(parts[2], ""))
+    shift = sa_cast(func.coalesce(parts[3], "0"), Numeric)
+    # CASE не даёт PostgreSQL привести произвольную строку или число вне диапазона numeric.
+    valid = and_(
+        json_type == "string",
+        whole + fraction > 0,
+        whole + shift <= NUMERIC_INTEGER_DIGITS,
+        fraction - shift <= NUMERIC_FRACTION_DIGITS,
+    )
+    return case((valid, sa_cast(value, Numeric)))
+
+
+def _profile_datetime(value: Any, json_type: Any) -> ColumnElement[Any]:
+    # Смещение применяем отдельно, чтобы обработать весь допустимый в Python диапазон.
+    offset = case(
+        (value.op("~")(OFFSET_PATTERN), sa_cast(func.right(value, 6), Interval)),
+        else_=sa_cast(literal("00:00"), Interval),
+    )
+    local = func.regexp_replace(value, rf"(?:Z$|{OFFSET_PATTERN})", "")
+    utc = func.timezone("UTC", sa_cast(local, DateTime) - offset, type_=DateTime(timezone=True))
+    parsed = case((and_(json_type == "string", value.op("~")(DATETIME_PATTERN)), utc))
+    return case((parsed.between(datetime.min.replace(tzinfo=UTC), datetime.max.replace(tzinfo=UTC)), parsed))
+
+
 def _in_chunks(rows: list[dict[str, Any]]) -> Iterator[list[dict[str, Any]]]:
     """Разбить строки для `INSERT ... VALUES` так, чтобы уложиться в лимит параметров."""
     if not rows:
@@ -367,7 +438,7 @@ LEASE_HISTORY_FIELDS = tuple(f.name for f in fields(LeaseHistoryRow))
 LEASE_READ_HISTORY_FIELDS = tuple(
     name for name in LEASE_HISTORY_FIELDS if name in LeaseReadRow.__dataclass_fields__
 )
-IDENTITY_FIELDS = tuple(f.name for f in fields(IdentityRow))
+IDENTITY_FIELDS = tuple(f.name for f in fields(IdentityRow) if f.name != "profile_sort_value")
 IMPORT_RUN_FIELDS = tuple(f.name for f in fields(ImportRunRow))
 PROVIDER_OPERATION_FIELDS = tuple(f.name for f in fields(ProviderOperationRow))
 REGION_FIELDS = tuple(f.name for f in fields(RegionState))
@@ -4195,6 +4266,19 @@ class PgTx(StoreTx):
             conditions.append(i.tags.contains(sorted(flt.tags)))
         for column, variants in flt.contains:
             conditions.append(or_(*(i[column].contains(v) for v in variants)))
+        if flt.profile_contains is not None:
+            conditions.append(
+                or_(
+                    false(),
+                    *(
+                        and_(
+                            i.service == service,
+                            *(or_(*(i.profile.contains(variant) for variant in group)) for group in groups),
+                        )
+                        for service, groups in flt.profile_contains.items()
+                    ),
+                )
+            )
         for term in flt.terms:
             escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             conditions.append(i.search_text.ilike(f"%{escaped}%", escape="\\"))
@@ -4380,8 +4464,8 @@ class PgTx(StoreTx):
             "service": i.service.collate("C"),
             "standing": i.standing.collate("C"),
         }
-        if flt.sort_by.startswith("profile:"):
-            sort_expr = i.profile[flt.sort_by.partition(":")[2]].astext.collate("C")
+        if flt.profile_sort is not None:
+            sort_expr = _profile_sort_expression(i.profile, i.service, flt.profile_sort)
         elif flt.sort_by == "eligible":
             sort_expr = case((eligible, 1), else_=0)
         elif flt.sort_by == "leased":
@@ -4434,8 +4518,11 @@ class PgTx(StoreTx):
         else:
             ordering = sort_expr.desc() if flt.sort_desc else sort_expr.asc()
         page = page.order_by(ordering, i.id.desc()).limit(limit)
+        if flt.profile_sort is not None:
+            page = page.add_columns(sort_expr.label("profile_sort_value"))
         rows = [
-            IdentityRow(**{f: r[f] for f in IDENTITY_FIELDS}) for r in (await self.execute(page)).mappings()
+            IdentityRow(**{f: r[f] for f in IDENTITY_FIELDS}, profile_sort_value=r.get("profile_sort_value"))
+            for r in (await self.execute(page)).mappings()
         ]
         total = None
         if count_limit is not None:

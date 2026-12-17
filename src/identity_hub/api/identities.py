@@ -247,12 +247,13 @@ class IdentityFilter:
             raise ValidationFailed(
                 f"метки совпадают с filterable_profile, фильтр неоднозначен: {', '.join(sorted(clash))}"
             )
-        filters = {key: frozenset({str(value)}) for key, value in {**self.labels, **self.profile}.items()}
+        filters = {key: frozenset({str(value)}) for key, value in self.labels.items()}
         return SearchQuery(
             services=self.services(),
             regions=regions,
             tags=frozenset(normalize_tag(tag) for tag in self.tags),
             filters=filters,
+            profile=dict(self.profile),
             without_link=_values(self.without_link),
             not_target_of=self.not_target_of,
             is_target_of=self.is_target_of,
@@ -364,11 +365,11 @@ class Identities(Namespace):
         count: bool = False,
     ) -> Page[Identity]:
         """Страница по структурированному фильтру; порядок — от новых к старым."""
-        return await self._page(self._query(where), limit, after, count)
+        return await self._page(await self._query(where), limit, after, count)
 
     async def count(self, where: IdentityFilter | None = None) -> int:
         """Число identity по фильтру: точное до `COUNT_CAP` (1 000 000), больше — `COUNT_CAP + 1`."""
-        flt = self._space._search_filter(self._query(where))
+        flt = await self._space._search_filter(await self._query(where))
         async with self._space._tx(own=True) as tx:
             _rows, total = await tx.search_identities(flt, limit=1, after=None, count_limit=COUNT_CAP)
         assert total is not None
@@ -564,7 +565,7 @@ class Identities(Namespace):
             except ValueError as exc:
                 raise ValidationFailed(f"неизвестный lifecycle: {lifecycle}") from exc
         if isinstance(target, IdentityFilter):
-            search_filter = self._space._search_filter(self._query(target))
+            search_filter = await self._space._search_filter(await self._query(target))
             ids = None
         else:
             search_filter = None
@@ -869,11 +870,12 @@ class Identities(Namespace):
         async with self._space._tx() as tx:
             return await self._view(tx, row)
 
-    def _query(self, where: IdentityFilter | None) -> SearchQuery:
+    async def _query(self, where: IdentityFilter | None) -> SearchQuery:
         if where is None:
             return SearchQuery()
         names = where.services()
-        services = [s for s in self._space.hub.services if not names or s.name in names]
+        available = await self._space.hub._active_services() if where.profile or where.labels else ()
+        services = [s for s in available if not names or s.name in names]
         filterable = frozenset().union(*(s.filterable_profile for s in services)) if services else frozenset()
         return where.to_query(frozenset(filterable))
 

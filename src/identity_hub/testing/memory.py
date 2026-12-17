@@ -36,7 +36,6 @@ from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEGACY_FINGERPR
 from identity_hub.domain.provider_operations import CLAIMABLE as CLAIMABLE_OPERATIONS
 from identity_hub.domain.provider_operations import TERMINAL as TERMINAL_OPERATIONS
 from identity_hub.domain.provider_operations import resolve_outcome, resolve_recovery
-from identity_hub.domain.query import profile_sort_text
 from identity_hub.domain.region_specs import AVAILABILITY, STANDING
 from identity_hub.domain.regions import RegionState
 from identity_hub.enums import (
@@ -2551,6 +2550,8 @@ class MemoryTx(StoreTx):
             )
         if isinstance(expected, list) and isinstance(container, list):
             return all(item in container for item in expected)
+        if isinstance(container, bool) != isinstance(expected, bool):
+            return False
         return bool(container == expected)
 
     def _matches_search(self, row: IdentityRow, flt: SearchFilter) -> bool:
@@ -2572,6 +2573,12 @@ class MemoryTx(StoreTx):
         for source, variants in flt.contains:
             value = getattr(row, source)
             if not any(self._contains(value, variant) for variant in variants):
+                return False
+        if flt.profile_contains is not None:
+            groups = flt.profile_contains.get(row.service)
+            if groups is None or not all(
+                any(self._contains(row.profile, variant) for variant in group) for group in groups
+            ):
                 return False
         haystack = row.search_text.casefold()
         if not all(term.casefold() in haystack for term in flt.terms):
@@ -2760,11 +2767,14 @@ class MemoryTx(StoreTx):
                     ):
                         remaining.append(row)
                 rows = remaining
-        return rows[:limit], count
+        page = rows[:limit]
+        if flt.profile_sort is not None:
+            page = [replace(row, profile_sort_value=self._search_sort_value(row, flt)) for row in page]
+        return page, count
 
     def _search_sort_value(self, row: IdentityRow, flt: SearchFilter) -> Any:
-        if flt.sort_by.startswith("profile:"):
-            return profile_sort_text(row.profile.get(flt.sort_by.partition(":")[2]))
+        if flt.profile_sort is not None:
+            return flt.profile_sort.value(row.service, row.profile)
         if flt.sort_by == "eligible":
             return int(
                 row.lifecycle == "ready"

@@ -23,6 +23,7 @@ from identity_hub.api.admin import Admin
 from identity_hub.api.analytics import Analytics
 from identity_hub.api.auth import Auth
 from identity_hub.api.data import IdentityData
+from identity_hub.api.fields import Fields
 from identity_hub.api.identities import Identities
 from identity_hub.api.imports import Imports
 from identity_hub.api.links import IdentityLinks
@@ -720,6 +721,11 @@ class SpaceHandle(
     def data(self) -> IdentityData:
         """Версионируемые данные приложения по неймспейсам identity (IMP-23)."""
         return IdentityData(self)
+
+    @cached_property
+    def fields(self) -> Fields:
+        """Каталог полей сервиса."""
+        return Fields(self)
 
     @cached_property
     def verifications(self) -> Verifications:

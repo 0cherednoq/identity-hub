@@ -19,6 +19,7 @@ from uuid import UUID
 from identity_hub.clock import Clock
 from identity_hub.crypto.envelope import StoredPayload
 from identity_hub.domain.credentials import is_login_candidate
+from identity_hub.domain.profile_query import ProfileSort
 from identity_hub.domain.regions import RegionState
 from identity_hub.enums import LeaseEndReason
 from identity_hub.errors import SecretConfigurationError
@@ -413,6 +414,7 @@ class IdentityRow:
     yield_reserved_priority: int | None = None
     yield_reserved_until: datetime | None = None
     verification_tier_rank: int | None = None
+    profile_sort_value: Any = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1087,6 +1089,8 @@ class SearchFilter:
     standing_changed_to: datetime | None = None
     sort_by: str = "created_at"
     sort_desc: bool = True
+    profile_sort: ProfileSort | None = None
+    profile_contains: dict[str, tuple[tuple[dict[str, Any], ...], ...]] | None = None
 
 
 @dataclass(frozen=True, slots=True)

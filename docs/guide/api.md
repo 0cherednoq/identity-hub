@@ -5,6 +5,15 @@
 
 Термин: **identity**, или аккаунт, — учётная запись во внешнем сервисе (Telegram, почта, биржа).
 
+## Каталог полей
+
+`await space.fields.catalog(service)` возвращает каталог сервиса. В `ServiceDescriptor.fields`
+доступны те же записи. `ServiceDescriptor.schemas` сохраняет прежнее описание схем.
+
+`DataField` задаёт подпись и метаданные через `Annotated`. `DataNamespace` связывает модель данных с
+версией схемы. `Service.fields` возвращает `FieldCatalog`. Каталог по полному ключу возвращает
+`FieldInfo`, а `to_json()` возвращает список записей, пригодный для передачи как JSON.
+
 ## Точка входа
 
 ```mermaid
