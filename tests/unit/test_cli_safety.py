@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from identity_hub import IdentityCreate, IdentityHub, StaticSecretsProvider
+from identity_hub import IdentityCreate, IdentityHub
 from identity_hub.cli import main
 from identity_hub.clock import SystemClock
 from identity_hub.testing import MemoryStore, make_service
@@ -41,7 +41,6 @@ def _reset() -> None:
 def _new_hub(**options: Any) -> IdentityHub:
     hub = IdentityHub(
         store=MemoryStore(),
-        secrets=StaticSecretsProvider({"k": bytes(range(32))}, "k"),
         clock=_RecordingClock(),
         **options,
     )
@@ -146,7 +145,6 @@ def test_internal_error_is_not_reported_as_bad_arguments(capsys: pytest.CaptureF
         ["doctor", "--factory", "no-colon"],
         ["doctor", "--factory", "identity_hub_missing_module:factory"],
         ["doctor", "--factory", f"{ME}:missing_factory"],
-        ["rotate-key", "--factory", f"{ME}:plain_factory", "--batch-size", "0"],
         [
             "secrets",
             "--factory",
@@ -289,25 +287,3 @@ def test_doctor_renormalize_unknown_service_is_exit_2(capsys: pytest.CaptureFixt
 
     assert main(argv) == 2
     assert "error[" in capsys.readouterr().err
-
-
-# ---------------------------------------------------------------- doctor rekey-fingerprints (D-207)
-
-
-async def rekey_factory() -> IdentityHub:
-    hub = _new_hub(services=[make_service("mail")])
-    await hub.start()
-    space = hub.space("main", "Main", create=True)
-    proxy = await space.proxies.create("socks5://alice:secret@10.0.0.9:1080", group="res")
-    async with space._tx(own=True) as tx:  # отпечаток до миграции 0018
-        await tx.set_proxy_fingerprint(proxy.id, "0" * 64, None)
-    return hub
-
-
-def test_doctor_rekey_fingerprints(capsys: pytest.CaptureFixture[str]) -> None:
-    argv = ["doctor", "rekey-fingerprints", "--factory", f"{ME}:rekey_factory"]
-
-    assert main(argv) == 0
-
-    out = capsys.readouterr().out
-    assert out.splitlines() == ["updated: 1"] and "alice" not in out

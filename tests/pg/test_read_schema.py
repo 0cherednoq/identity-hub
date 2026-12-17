@@ -11,10 +11,9 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from sqlalchemy.types import Uuid
 
-from identity_hub import IdentityCreate, IdentityHub, Lifecycle, Override, StaticSecretsProvider
+from identity_hub import IdentityCreate, IdentityHub, Lifecycle, Override
 from identity_hub.postgres.migrate import migrate
 from identity_hub.postgres.read_schema import READ_SCHEMA_VERSION, READ_TABLES, ReadSchema
-from tests.conftest import TEST_KEYS
 from tests.fixtures.services import FAKE_TG
 
 pytestmark = pytest.mark.pg
@@ -192,8 +191,7 @@ async def test_join_in_custom_db_schema(db: AsyncEngine, custom_schema: str) -> 
     await migrate(db, db_schema=custom_schema)
     hub = IdentityHub(
         async_sessionmaker(db, expire_on_commit=False),
-        StaticSecretsProvider(TEST_KEYS, "k1"),
-        [FAKE_TG],
+        services=[FAKE_TG],
         db_schema=custom_schema,
     )
     await hub.start()

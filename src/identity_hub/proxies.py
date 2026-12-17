@@ -1,6 +1,6 @@
 """Прокси: пулы, секреты, здоровье (ТЗ FR-8.1, 8.4, §3.7).
 
-Хост и порт открыты (админка, дедупликация), логин и пароль зашифрованы. Здоровье — регион
+Адрес, логин и пароль хранятся открыто. Здоровье — регион
 PROXY_HEALTH в колонках ih_proxies (D-116): ошибки → карантин, перепроверка с экспоненциальным
 backoff, `dead` после предела, выход из тяжёлых состояний — по двум успешным проверкам подряд.
 Сетевые проверки выполняются вне транзакций (T-5).
@@ -9,7 +9,6 @@ backoff, `dead` после предела, выход из тяжёлых сос
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import random
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field, replace
@@ -22,8 +21,9 @@ from pydantic import BaseModel, SecretStr
 
 from identity_hub._ids import new_id
 from identity_hub._space import SpaceBase, logger, require_actor_and_reason
-from identity_hub.crypto import associated_data
 from identity_hub.domain import regions as machine
+from identity_hub.domain.fingerprint import fingerprint_value, sha256
+from identity_hub.domain.payloads import payload_dict
 from identity_hub.domain.region_specs import PROXY_HEALTH
 from identity_hub.domain.regions import Change, Command, Observation, Outcome, RegionDecision, RegionState
 from identity_hub.enums import ChangeSource, ProxyStatus
@@ -45,7 +45,6 @@ __all__ = [
     "ProxyHealthPolicy",
     "ProxySecret",
     "fingerprint_value",
-    "legacy_fingerprint",
     "parse_proxy_url",
 ]
 
@@ -122,17 +121,6 @@ def _split_proxy_url(url: str) -> tuple[str, str | None, int | None, str | None,
         return None
 
 
-def fingerprint_value(scheme: str, host: str, port: int, username: str | None) -> str:
-    """Что подписывает HMAC-отпечаток прокси: дедупликация в пространстве (FR-8.1, D-207)."""
-    return f"proxy:v1|{scheme}|{host.lower()}|{port}|{username or ''}"
-
-
-def legacy_fingerprint(scheme: str, host: str, port: int, username: str | None) -> str:
-    """Отпечаток до миграции 0018 — SHA-256 без ключа (R2-S16); только для поиска до пересчёта."""
-    raw = f"{scheme}|{host.lower()}|{port}|{username or ''}"
-    return hashlib.sha256(raw.encode()).hexdigest()
-
-
 def _region_state(row: ProxyRow) -> RegionState:
     return RegionState(
         state=row.status,
@@ -200,32 +188,18 @@ class ProxiesMixin(SpaceBase):
         secret = ProxySecret(
             username=parsed.username, password=SecretStr(parsed.password) if parsed.password else None
         )
-        payload = self.hub._seal_stored_model(secret, associated_data("ih_proxies", proxy_id))
-        tag, key_id, aliases = self._proxy_fingerprints(
-            parsed.scheme, parsed.host, parsed.port, parsed.username
-        )
+        payload = payload_dict(secret)
+        fingerprint = sha256(fingerprint_value(parsed.scheme, parsed.host, parsed.port, parsed.username))
         return NewProxy(
             id=proxy_id,
             pool=pool,
             scheme=parsed.scheme,
             host=parsed.host,
             port=parsed.port,
-            fingerprint=tag,
+            fingerprint=fingerprint,
             max_identities=max_identities,
             secret=payload,
-            fingerprint_key_id=key_id,
-            aliases=aliases,
         )
-
-    def _proxy_fingerprints(
-        self, scheme: str, host: str, port: int, username: str | None
-    ) -> tuple[str, str, tuple[str, ...]]:
-        """(отпечаток активным ключом, его key_id, отпечатки прежними ключами и SHA-256 до 0018)."""
-        keyring = self.hub._fingerprints
-        active = keyring.active_key_id
-        tags = keyring.tags(fingerprint_value(scheme, host, port, username))
-        aliases = tuple(tag for key_id, tag in sorted(tags.items()) if key_id != active)
-        return tags[active], active, (*aliases, legacy_fingerprint(scheme, host, port, username))
 
     async def _insert_proxies(
         self, rows: list[NewProxy], *, fail_existing: bool = False
@@ -271,23 +245,12 @@ class ProxiesMixin(SpaceBase):
         async with self._tx(own=True) as tx:
             return await self._proxy(tx, proxy_id)
 
-    async def _proxy_url(self, proxy_id: UUID, *, actor: str, reason: str) -> str:
-        """URL с расшифрованными логином и паролем вне аренды.
-
-        Событие аудита пишется в той же транзакции, что и чтение (S-7): без записи нет и раскрытия.
-        """
-        actor, reason = require_actor_and_reason(actor, reason, "раскрытие URL прокси")
-        async with self._tx(own=True) as tx:
-            row = await self._proxy(tx, proxy_id)
-            url = self._proxy_url_of(row)
-            await self._emit(
-                tx,
-                EventDraft("proxy.secret.revealed", actor=actor, proxy_id=row.id, data={"reason": reason}),
-            )
-        return url
+    async def _proxy_url(self, proxy_id: UUID) -> str:
+        """URL прокси с логином и паролем."""
+        return self._proxy_url_of(await self._get_proxy(proxy_id))
 
     def _proxy_url_of(self, row: ProxyRow) -> str:
-        secret = self.hub._open_stored_model(ProxySecret, row.secret, associated_data("ih_proxies", row.id))
+        secret = ProxySecret.model_validate(row.secret)
         auth = ""
         if secret.username:
             auth = quote(secret.username, safe="")
@@ -664,15 +627,15 @@ class ProxiesMixin(SpaceBase):
         if password and not username:
             raise ValidationFailed("прокси: пароль без логина не задаётся")
         secret = ProxySecret(username=username, password=SecretStr(password) if password else None)
-        payload = self.hub._seal_stored_model(secret, associated_data("ih_proxies", proxy_id))
+        payload = payload_dict(secret)
         async with self._tx() as tx:
             await tx.proxy_lock_rows([proxy_id])
             row = await self._proxy(tx, proxy_id)
-            tag, key_id, aliases = self._proxy_fingerprints(row.scheme, row.host, row.port, username)
-            other = await tx.proxy_by_fingerprint([tag, *aliases])
+            fingerprint = sha256(fingerprint_value(row.scheme, row.host, row.port, username))
+            other = await tx.proxy_by_fingerprint([fingerprint])
             if other is not None and other != proxy_id:
                 raise AlreadyExists("proxy", f"{row.scheme}://{row.host}:{row.port}")
-            await tx.set_proxy_secret(proxy_id, tag, payload, fingerprint_key_id=key_id)
+            await tx.set_proxy_secret(proxy_id, fingerprint, payload)
             await self._proxy_updated(tx, row, actor, ["credentials"])
             return await self._proxy(tx, proxy_id)
 
@@ -696,8 +659,7 @@ class ProxiesMixin(SpaceBase):
         async with self._tx() as tx:
             await tx.proxy_lock_rows([proxy_id])
             row = await self._proxy(tx, proxy_id)
-            ad = associated_data("ih_proxies", proxy_id)
-            current = self.hub._open_stored_model(ProxySecret, row.secret, ad)
+            current = ProxySecret.model_validate(row.secret)
             old_password = current.password.get_secret_value() if current.password else None
             new_username = current.username if isinstance(username, _Unset) else username
             new_password = old_password if isinstance(password, _Unset) else password
@@ -715,10 +677,8 @@ class ProxiesMixin(SpaceBase):
                 fields.append("credentials")
             if not fields:
                 return row
-            tag, key_id, aliases = self._proxy_fingerprints(
-                address.scheme, address.host, address.port, new_username
-            )
-            other = await tx.proxy_by_fingerprint([tag, *aliases])
+            fingerprint = sha256(fingerprint_value(address.scheme, address.host, address.port, new_username))
+            other = await tx.proxy_by_fingerprint([fingerprint])
             if other is not None and other != proxy_id:
                 raise AlreadyExists("proxy", f"{address.scheme}://{address.host}:{address.port}")
             secret = ProxySecret(
@@ -728,9 +688,7 @@ class ProxiesMixin(SpaceBase):
                 await tx.update_proxy(
                     proxy_id, {"scheme": address.scheme, "host": address.host, "port": address.port}
                 )
-            await tx.set_proxy_secret(
-                proxy_id, tag, self.hub._seal_stored_model(secret, ad), fingerprint_key_id=key_id
-            )
+            await tx.set_proxy_secret(proxy_id, fingerprint, payload_dict(secret))
             data: dict[str, Any] = {
                 "fields": fields,
                 "pool": row.pool,

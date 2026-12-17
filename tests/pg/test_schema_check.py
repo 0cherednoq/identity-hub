@@ -15,7 +15,7 @@ from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from identity_hub import IdentityHub, SchemaIncompatible, StaticSecretsProvider
+from identity_hub import IdentityHub, SchemaIncompatible
 from identity_hub.postgres.migrate import (
     MIGRATION_LOCK_NAMESPACE,
     SCHEMA_COMPATIBLE,
@@ -24,7 +24,6 @@ from identity_hub.postgres.migrate import (
     alembic_config,
     migrate,
 )
-from tests.conftest import TEST_KEYS
 from tests.fixtures.api import register
 from tests.fixtures.services import FAKE_TG
 
@@ -42,8 +41,7 @@ async def schema(db: AsyncEngine) -> AsyncIterator[str]:
 def _hub(db: AsyncEngine, schema: str) -> IdentityHub:
     return IdentityHub(
         async_sessionmaker(db, expire_on_commit=False),
-        StaticSecretsProvider(TEST_KEYS, "k1"),
-        [FAKE_TG],
+        services=[FAKE_TG],
         db_schema=schema,
     )
 

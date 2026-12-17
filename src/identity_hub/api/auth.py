@@ -106,7 +106,7 @@ class Auth(Namespace):
         actor: str,
         expected_identity_id: UUID | None = None,
     ) -> LoginOutcome:
-        """Ответ человека (код из SMS и т.п.): сохраняется зашифрованным, вход продолжается сразу."""
+        """Ответ человека (код из SMS и т.п.): сохраняется перед продолжением входа."""
         return await self._space._answer_challenge(
             challenge_id, answer, actor=actor, expected_identity_id=expected_identity_id
         )

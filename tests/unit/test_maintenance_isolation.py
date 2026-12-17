@@ -7,18 +7,16 @@ from typing import Any
 
 import pytest
 
-from identity_hub import IdentityHub, Override, StaticSecretsProvider, VerificationSpec
+from identity_hub import IdentityHub, Override, VerificationSpec
 from identity_hub.clock import FakeClock
 from identity_hub.metrics import RecordingMetrics
 from identity_hub.testing import MemoryStore, make_identity, make_service
 
 pytestmark = pytest.mark.unit
 
-SECRETS = StaticSecretsProvider({"k": bytes(range(32))}, "k")
-
 
 def _hub(store: MemoryStore, clock: FakeClock, services: list[Any], metrics: RecordingMetrics) -> IdentityHub:
-    return IdentityHub(store=store, secrets=SECRETS, services=services, clock=clock, metrics=metrics)
+    return IdentityHub(store=store, services=services, clock=clock, metrics=metrics)
 
 
 async def test_identity_of_unregistered_service_does_not_stop_maintenance() -> None:

@@ -212,3 +212,30 @@ subject fingerprint. Сохранённые bound policy v1 допускаютс
 Собственная реализация `Store` должна перейти на новый контракт: `acquire_lease(max_holders=,
 pool_max_holders=)`, `revoke_leases`, `live_leases`, `lease_by_id`, `live_leases_for`,
 `proxy_use_leases`, `get_session_record`, `put_session(expected_revision=)`.
+
+
+## Переход на 2.0
+
+1. На версии 1.x дождитесь завершения повторов команд с ключами идемпотентности. Сделайте
+   резервную копию и выполните `identity-hub secrets convert --to plaintext` для всей базы.
+2. Проверьте результат конвертации. Зашифрованных строк быть не должно. При остатке миграция
+   `0050` укажет таблицу и число строк и завершится без изменений этой ревизии.
+3. Остановите все приложения на общей базе.
+4. Примените `identity-hub migrate` с нужным `--db-schema`, обновите библиотеку везде и запустите
+   приложения. Схема `0050` требует нового кода.
+
+Миграция объединяет части профиля, пересчитывает отпечатки и удаляет старые ключи
+идемпотентности команд. Первый повтор `service_definitions.ensure` с прежним ключом сохраняет
+новый отпечаток. Для сервисов с ранее закрытым профилем пересчитайте поисковый индекс вызовом
+`await space.maintenance.reindex_search(service)`. Для отката базы с доступами восстановите
+копию. Храните мастер-ключ и версию 1.x, пока нужны старые зашифрованные копии.
+
+Уберите `secrets`, `secret_storage`, `strict_events` из вызовов `IdentityHub` и удалите
+провайдер ключей. Переходные аргументы для открытого хранения и прежние конструкторы провайдеров
+дают `DeprecationWarning`; запрос шифрования даёт `ValidationFailed`. Уберите
+`Service.profile_encrypted` и замените чтение `SecretRef.PROFILE` чтением `identity.profile`.
+
+Передавайте `lease.proxy` напрямую как строку. `ProxyUrl.reveal()` и `SecretValue.reveal()`
+доступны на время перехода. `space.secrets.reveal` и `space.proxies.url` принимают вызовы
+без автора и причины. Удалите подписки на `identity.secret.revealed`, `proxy.secret.revealed`
+и `admin.secrets.converted` и обращения к удалённым командам обслуживания шифрования.

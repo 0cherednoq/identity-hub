@@ -13,14 +13,13 @@
 ```python
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from identity_hub.crypto import EnvSecretsProvider
 from identity_hub.hub import IdentityHub
 
 engine = create_async_engine(DATABASE_URL, pool_pre_ping=True, hide_parameters=True)
 sessions = async_sessionmaker(engine, expire_on_commit=False)
 hub = IdentityHub(
     sessionmaker=sessions,
-    secrets=EnvSecretsProvider(),
+
     services=SERVICES,
     db_schema="identity_hub",
 )
@@ -120,7 +119,7 @@ async with farmers.lease(among=stmt) as lease:                # тот же sele
 - **Credentials и сессии.** `credentials` (`id`, `identity_id`, `space_id`, `kind`, `name`,
   `public_value`, `lifecycle`, `expires_at`, `last_verified_at`, `last_rejected_at`,
   `reject_code`, `revision`, `created_at`, `updated_at`) и `sessions` (те же поля проверки плюс
-  `slot`, `status`, `revoked_at`) — только метаданные: ни секрета, ни шифротекста, ни
+  `slot`, `status`, `revoked_at`) — только метаданные: без значений доступов и
   `value_fingerprint`, ни `written_by_fencing`. Их добавление совместимо и не меняет
   `READ_SCHEMA_VERSION`. Плоская таблица для админки — одним join:
 
@@ -240,7 +239,7 @@ await migrate(engine, db_schema="identity_hub")
 Библиотека не выпускает наружу исключения драйвера: ошибка БД превращается в `DatabaseBusy`
 (lock/statement timeout, deadlock, конфликт сериализации — повторите позже) или `StorageError`
 (всё остальное). В сообщении и `context` остаётся только SQLSTATE; SQL, параметры запроса и
-исходное исключение не сохраняются. Причина: среди параметров есть `token` аренды и шифртексты.
+исходное исключение не сохраняются. Причина: среди параметров есть `token` аренды и значения доступов.
 
 Тот же engine использует и ваш код, поэтому создавайте его с `hide_parameters=True`: тогда
 SQLAlchemy не допишет `[parameters: ...]` к тексту ошибок ваших собственных запросов и к
@@ -300,7 +299,6 @@ from collections.abc import AsyncIterable
 from dishka import Provider, Scope, make_async_container, provide
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
-from identity_hub.crypto import EnvSecretsProvider
 from identity_hub.hub import IdentityHub
 
 
@@ -321,7 +319,7 @@ class IdentityProvider(Provider):
     async def hub(self, sessions: async_sessionmaker) -> IdentityHub:
         hub = IdentityHub(
             sessionmaker=sessions,
-            secrets=EnvSecretsProvider(),
+
             services=SERVICES,
         )
         await hub.start()

@@ -137,7 +137,7 @@ class Imports(Namespace):
         proxy_binding: Literal["policy", "trusted"] = "policy",
         proxy_binding_reason: str | None = None,
     ) -> UUID:
-        """Сохранить импорт до 10 000 записей зашифрованным; обработает диспетчер. Возвращает id прогона."""
+        """Сохранить импорт до 10 000 записей в JSON; обработает диспетчер. Возвращает id прогона."""
         return await self._space._stage_import(
             service=service,
             records=records,

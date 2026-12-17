@@ -10,9 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import fields, replace
@@ -20,7 +19,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID, uuid4
 
-import pydantic_core
 from sqlalchemy import (
     BigInteger,
     Column,
@@ -58,14 +56,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement, Executable, Select
 
 from identity_hub._ids import new_id
-from identity_hub.crypto.envelope import (
-    DecryptionFailed,
-    EncryptedPayload,
-    PlaintextPayload,
-    StoredPayload,
-    associated_data,
-    credential_associated_data,
-)
 from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEGACY_FINGERPRINT_VERSION
 from identity_hub.domain.profile_query import (
     DATE_PATTERN,
@@ -170,8 +160,8 @@ from identity_hub.store.base import (
     NOTIFY_CHANNEL,
     PICK_DEMOTE_CHUNK,
     UNCLEAN_LEASE_ENDS,
-    UNREADABLE_IMPORT_ITEM,
     AcceptanceRow,
+    AccessCredentialPageRow,
     AttentionChallengeRow,
     AttentionIdentityRow,
     CandidateQuery,
@@ -234,25 +224,22 @@ from identity_hub.store.base import (
     ProxyRow,
     QuotaCharge,
     QuotaWindow,
-    RotationBatch,
     RuntimeServiceRow,
     SearchFilter,
-    SecretConversionBatch,
     ServiceRow,
+    SessionAccessRow,
     SessionHistoryRow,
     SessionMetadataRow,
     SessionWrite,
     SpaceRef,
     Store,
     StoreTx,
-    UnreadableSecret,
     VerificationRow,
     WebhookAttempt,
     WebhookDeliveryRow,
     WebhookEndpointReadRow,
     WebhookEndpointRow,
     YieldRequest,
-    credential_label,
     expiry_reason,
 )
 
@@ -405,29 +392,6 @@ def _resume_deliveries(endpoint_id: UUID) -> Any:
 
 
 NOTIFICATION_CHANNELS = cast(Table, NotificationChannelRecord.__table__)
-
-
-def _stored_payload_columns(payload: StoredPayload, prefix: str = "") -> dict[str, Any]:
-    p = prefix
-    if isinstance(payload, PlaintextPayload):
-        return {
-            f"{p}payload": payload.value,
-            f"{p}key_id": None,
-            f"{p}wrapped_dek": None,
-            f"{p}nonce": None,
-            f"{p}ciphertext": None,
-        }
-    return {f"{p}payload": None, **payload.columns(p)}
-
-
-def _stored_payload(row: Any, prefix: str = "") -> StoredPayload:
-    p = prefix
-    value = row[f"{p}payload"]
-    if value is not None:
-        return PlaintextPayload(dict(value))
-    return EncryptedPayload(
-        row[f"{p}key_id"], row[f"{p}wrapped_dek"], row[f"{p}nonce"], row[f"{p}ciphertext"]
-    )
 
 
 NOTIFICATION_RULES = cast(Table, NotificationRuleRecord.__table__)
@@ -810,8 +774,6 @@ class PgTx(StoreTx):
             "note": row.note,
             "search_text": row.search_text,
         }
-        if row.profile_secret is not None:
-            values |= _stored_payload_columns(row.profile_secret, "profile_")
         return values
 
     def _credential_values(self, identity_id: UUID, record: NewCredentialRow) -> dict[str, Any]:
@@ -824,7 +786,7 @@ class PgTx(StoreTx):
             "public_value": record.public_value,
             "expires_at": record.expires_at,
             "value_fingerprint": record.value_fingerprint,
-            **_stored_payload_columns(record.payload),
+            "payload": record.payload,
         }
 
     def _session_values(self, identity_id: UUID, record: NewSessionRow) -> dict[str, Any]:
@@ -836,7 +798,7 @@ class PgTx(StoreTx):
             "expires_at": record.expires_at,
             "value_fingerprint": record.value_fingerprint,
             "written_by_fencing": 0,
-            **_stored_payload_columns(record.payload),
+            "payload": record.payload,
         }
 
     async def insert_identity(self, row: NewIdentity) -> bool:
@@ -857,8 +819,6 @@ class PgTx(StoreTx):
             "note": row.note,
             "search_text": row.search_text,
         }
-        if row.profile_secret is not None:
-            values |= _stored_payload_columns(row.profile_secret, "profile_")
         stmt = insert(IDENTITIES).values(**values).on_conflict_do_nothing()
         return bool((await self.execute(stmt)).rowcount)  # type: ignore[attr-defined]
 
@@ -886,7 +846,7 @@ class PgTx(StoreTx):
     async def put_credentials(
         self,
         identity_id: UUID,
-        payload: StoredPayload,
+        payload: dict[str, Any],
         *,
         value_fingerprint: str | None = None,
     ) -> None:
@@ -903,7 +863,7 @@ class PgTx(StoreTx):
         identity_id: UUID,
         kind: str,
         name: str,
-        payload: StoredPayload,
+        payload: dict[str, Any],
         *,
         public_value: dict[str, Any] | None = None,
         expires_at: datetime | None = None,
@@ -919,12 +879,12 @@ class PgTx(StoreTx):
             public_value=public_value,
             expires_at=expires_at,
             value_fingerprint=value_fingerprint,
-            **_stored_payload_columns(payload),
+            payload=payload,
         )
         upsert = stmt.on_conflict_do_update(
             index_elements=[c.identity_id, c.kind, c.name],
             set_={
-                **_stored_payload_columns(payload),
+                "payload": payload,
                 "public_value": stmt.excluded.public_value,
                 "expires_at": stmt.excluded.expires_at,
                 "value_fingerprint": stmt.excluded.value_fingerprint,
@@ -952,7 +912,7 @@ class PgTx(StoreTx):
 
     async def get_credential(
         self, identity_id: UUID, kind: str, name: str
-    ) -> tuple[StoredPayload, CredentialRow] | None:
+    ) -> tuple[dict[str, Any], CredentialRow] | None:
         c = CREDENTIALS.c
         row = (
             (
@@ -960,10 +920,6 @@ class PgTx(StoreTx):
                     select(
                         *_CREDENTIAL_COLUMNS,
                         c.payload,
-                        c.key_id,
-                        c.wrapped_dek,
-                        c.nonce,
-                        c.ciphertext,
                     ).where(
                         c.identity_id == identity_id,
                         c.space_id == self.space.id,
@@ -977,7 +933,7 @@ class PgTx(StoreTx):
         )
         if row is None:
             return None
-        return _stored_payload(row), _credential_row(row)
+        return row["payload"], _credential_row(row)
 
     async def set_credential_lifecycle(
         self, identity_id: UUID, kind: str, name: str, lifecycle: str
@@ -1001,6 +957,105 @@ class PgTx(StoreTx):
             .one_or_none()
         )
         return _credential_row(row) if row is not None else None
+
+    async def access_credentials_page(self, ids: Sequence[UUID]) -> dict[UUID, AccessCredentialPageRow]:
+        i, c = IDENTITIES.c, CREDENTIALS.c
+        usable = and_(
+            c.lifecycle == "active",
+            or_(c.expires_at.is_(None), c.expires_at > func.now()),
+            c.last_rejected_at.is_(None),
+        )
+        # Сначала учитываем вид и пригодность, затем предпочитаем имя default и старшие записи.
+        ranked = (
+            select(
+                c.id,
+                c.identity_id,
+                func.count().over(partition_by=c.identity_id).label("total"),
+                func.row_number()
+                .over(
+                    partition_by=c.identity_id,
+                    order_by=(
+                        (c.kind == "default").desc(),
+                        case((and_(usable, c.last_verified_at.is_not(None)), 0), (usable, 1), else_=2),
+                        (c.name == "default").desc(),
+                        c.created_at,
+                        c.id,
+                    ),
+                )
+                .label("rank"),
+            )
+            .where(c.space_id == self.space.id, c.identity_id.in_(ids), c.lifecycle != "revoked")
+            .subquery()
+        )
+        rows = await self.execute(
+            select(
+                i.id.label("owner"),
+                i.service,
+                func.now().label("now"),
+                ranked.c.total,
+                *_CREDENTIAL_COLUMNS,
+                c.payload,
+            )
+            .select_from(IDENTITIES)
+            .outerjoin(ranked, and_(ranked.c.identity_id == i.id, ranked.c.rank == 1))
+            .outerjoin(CREDENTIALS, and_(ranked.c.id == c.id, c.kind == "default"))
+            .where(i.space_id == self.space.id, i.id.in_(ids))
+        )
+        return {
+            row["owner"]: AccessCredentialPageRow(
+                row["service"],
+                row["now"],
+                row["total"] or 0,
+                (_credential_row(row), row["payload"]) if row["id"] is not None else None,
+            )
+            for row in rows.mappings()
+        }
+
+    async def access_credential_values(self, identity_id: UUID) -> list[tuple[CredentialRow, dict[str, Any]]]:
+        c = CREDENTIALS.c
+        rows = await self.execute(
+            select(*_CREDENTIAL_COLUMNS, c.payload)
+            .where(c.identity_id == identity_id, c.space_id == self.space.id)
+            .order_by(c.kind, c.name)
+        )
+        return [(_credential_row(row), row["payload"]) for row in rows.mappings()]
+
+    async def access_sessions(
+        self, ids: Sequence[UUID], *, include_values: bool
+    ) -> dict[UUID, list[SessionAccessRow]]:
+        s = SESSIONS.c
+        columns = (
+            s.id,
+            s.identity_id,
+            s.slot,
+            s.status,
+            s.expires_at,
+            s.last_verified_at,
+            s.last_rejected_at,
+        )
+        query = select(*columns).where(s.space_id == self.space.id, s.identity_id.in_(ids))
+        if include_values:
+            query = query.add_columns(s.payload)
+        else:
+            cookies = s.payload["cookies"]
+            count = case((func.jsonb_typeof(cookies) == "array", func.jsonb_array_length(cookies)), else_=0)
+            query = query.add_columns(count.label("cookie_count")).where(s.status != SessionStatus.REVOKED)
+        rows = await self.execute(query.order_by(s.slot, s.created_at, s.id))
+        result: dict[UUID, list[SessionAccessRow]] = defaultdict(list)
+        for row in rows.mappings():
+            result[row["identity_id"]].append(
+                SessionAccessRow(
+                    row["id"],
+                    row["slot"],
+                    row["status"],
+                    row["expires_at"],
+                    row["last_verified_at"],
+                    row["last_rejected_at"],
+                    row.get("cookie_count"),
+                    row.get("payload"),
+                )
+            )
+        return result
 
     async def list_credentials(self, identity_id: UUID) -> list[CredentialRow]:
         c = CREDENTIALS.c
@@ -1141,7 +1196,7 @@ class PgTx(StoreTx):
         self,
         identity_id: UUID,
         slot: str,
-        payload: StoredPayload,
+        payload: dict[str, Any],
         *,
         fencing: int,
         expires_at: datetime | None = None,
@@ -1176,7 +1231,7 @@ class PgTx(StoreTx):
                         update(SESSIONS)
                         .where(c.id == current.id)
                         .values(
-                            **_stored_payload_columns(payload),
+                            payload=payload,
                             status=SessionStatus.ACTIVE,
                             expires_at=expires_at,
                             written_by_fencing=fencing,
@@ -1213,7 +1268,7 @@ class PgTx(StoreTx):
                         written_by_fencing=fencing,
                         revision=revision,
                         value_fingerprint=value_fingerprint,
-                        **_stored_payload_columns(payload),
+                        payload=payload,
                     )
                     .on_conflict_do_nothing(
                         index_elements=[c.identity_id, c.slot], index_where=text("status <> 'revoked'")
@@ -1300,43 +1355,6 @@ class PgTx(StoreTx):
         return bool((await self.execute(stmt)).rowcount)  # type: ignore[attr-defined]
 
     # --------------------------------------------------------- данные аккаунта
-
-    async def get_profile_secret(self, identity_id: UUID) -> StoredPayload | None:
-        c = IDENTITIES.c
-        row = (
-            (
-                await self.execute(
-                    select(
-                        c.profile_key_id,
-                        c.profile_wrapped_dek,
-                        c.profile_nonce,
-                        c.profile_ciphertext,
-                        c.profile_payload,
-                    ).where(c.id == identity_id, c.space_id == self.space.id)
-                )
-            )
-            .mappings()
-            .one_or_none()
-        )
-        if row is None or (row["profile_ciphertext"] is None and row["profile_payload"] is None):
-            return None
-        return _stored_payload(row, "profile_")
-
-    async def set_profile_secret(self, identity_id: UUID, payload: StoredPayload | None) -> None:
-        values: dict[str, Any] = (
-            _stored_payload_columns(payload, "profile_")
-            if payload
-            else dict.fromkeys(
-                (
-                    "profile_key_id",
-                    "profile_wrapped_dek",
-                    "profile_nonce",
-                    "profile_ciphertext",
-                    "profile_payload",
-                )
-            )
-        )
-        await self.update_identity(identity_id, values)
 
     async def incoming_links(self, identity_id: UUID) -> list[tuple[UUID, str]]:
         rows = await self.execute(
@@ -2370,22 +2388,22 @@ class PgTx(StoreTx):
             )
         return revoked
 
-    async def get_credentials(self, identity_id: UUID) -> StoredPayload | None:
+    async def get_credentials(self, identity_id: UUID) -> dict[str, Any] | None:
         found = await self.get_credential(identity_id, "default", "default")
         return found[0] if found is not None else None
 
-    async def get_session(self, identity_id: UUID, slot: str) -> tuple[StoredPayload, str] | None:
+    async def get_session(self, identity_id: UUID, slot: str) -> tuple[dict[str, Any], str] | None:
         record = await self.get_session_record(identity_id, slot)
         return None if record is None else (record[0], record[1])
 
-    async def get_session_record(self, identity_id: UUID, slot: str) -> tuple[StoredPayload, str, int] | None:
+    async def get_session_record(
+        self, identity_id: UUID, slot: str
+    ) -> tuple[dict[str, Any], str, int] | None:
         c = SESSIONS.c
         row = (
             (
                 await self.execute(
-                    select(
-                        c.payload, c.key_id, c.wrapped_dek, c.nonce, c.ciphertext, c.status, c.revision
-                    ).where(
+                    select(c.payload, c.status, c.revision).where(
                         c.identity_id == identity_id,
                         c.slot == slot,
                         c.space_id == self.space.id,
@@ -2398,7 +2416,7 @@ class PgTx(StoreTx):
         )
         if row is None:
             return None
-        return _stored_payload(row), row["status"], int(row["revision"])
+        return row["payload"], row["status"], int(row["revision"])
 
     async def access_metadata(
         self, identity_id: UUID
@@ -2632,7 +2650,6 @@ class PgTx(StoreTx):
             operation=request.operation,
             fingerprint_version=FINGERPRINT_VERSION,
             fingerprint=request.fingerprint,
-            fingerprint_key_id=request.fingerprint_key_id,
             attempt=1,
             outcome=None,
             expires_at=func.now() + request.ttl,
@@ -2644,7 +2661,7 @@ class PgTx(StoreTx):
                 and_(keys.fingerprint_version == LEGACY_FINGERPRINT_VERSION, literal(request.allow_legacy)),
                 and_(
                     keys.fingerprint_version != LEGACY_FINGERPRINT_VERSION,
-                    keys.fingerprint.in_(request.candidates),
+                    keys.fingerprint == request.fingerprint,
                 ),
             ),
         )
@@ -2657,7 +2674,6 @@ class PgTx(StoreTx):
                 "operation": stmt.excluded.operation,
                 "fingerprint_version": stmt.excluded.fingerprint_version,
                 "fingerprint": stmt.excluded.fingerprint,
-                "fingerprint_key_id": stmt.excluded.fingerprint_key_id,
                 "attempt": case((expired, 1), else_=keys.attempt + 1),
                 "outcome": None,
                 "result_type": None,
@@ -2680,7 +2696,6 @@ class PgTx(StoreTx):
                         keys.operation,
                         keys.fingerprint_version,
                         keys.fingerprint,
-                        keys.fingerprint_key_id,
                         keys.attempt,
                         keys.outcome,
                         keys.identity_id,
@@ -2699,7 +2714,7 @@ class PgTx(StoreTx):
                 (row.fingerprint_version == LEGACY_FINGERPRINT_VERSION and not request.allow_legacy)
                 or (
                     row.fingerprint_version != LEGACY_FINGERPRINT_VERSION
-                    and row.fingerprint != request.fingerprint_for(row.fingerprint_key_id)
+                    and row.fingerprint != request.fingerprint
                 )
             ):
                 raise IdempotencyConflict(row.operation)
@@ -3205,10 +3220,6 @@ class PgTx(StoreTx):
 
     async def insert_proxy(self, row: NewProxy) -> tuple[UUID, bool]:
         await self._proxy_ensure_groups([row.pool])
-        if row.aliases:
-            known = await self.proxy_by_fingerprint(row.aliases)
-            if known is not None:
-                return known, False
         stmt = (
             insert(PROXIES)
             .values(
@@ -3219,9 +3230,8 @@ class PgTx(StoreTx):
                 host=row.host,
                 port=row.port,
                 fingerprint=row.fingerprint,
-                fingerprint_key_id=row.fingerprint_key_id,
                 max_identities=row.max_identities,
-                **_stored_payload_columns(row.secret),
+                payload=row.secret,
             )
             .on_conflict_do_nothing(index_elements=[PROXIES.c.space_id, PROXIES.c.fingerprint])
             .returning(PROXIES.c.id)
@@ -3242,12 +3252,10 @@ class PgTx(StoreTx):
         await self._proxy_ensure_groups(sorted({row.pool for row in rows}))
         if not rows:
             return []
-        known = await self._proxies_by_fingerprint(
-            {fp for row in rows for fp in (row.fingerprint, *row.aliases)}
-        )
+        known = await self._proxies_by_fingerprint({row.fingerprint for row in rows})
         pending: dict[str, NewProxy] = {}
         for row in rows:
-            if not any(fp in known for fp in (row.fingerprint, *row.aliases)):
+            if row.fingerprint not in known:
                 pending.setdefault(row.fingerprint, row)  # повтор адреса в пачке: первая запись
         inserted: dict[str, ProxyRow] = {}
         if pending:
@@ -3263,9 +3271,8 @@ class PgTx(StoreTx):
                             "host": row.host,
                             "port": row.port,
                             "fingerprint": row.fingerprint,
-                            "fingerprint_key_id": row.fingerprint_key_id,
                             "max_identities": row.max_identities,
-                            **_stored_payload_columns(row.secret),
+                            "payload": row.secret,
                         }
                         for row in pending.values()
                     ]
@@ -3283,7 +3290,7 @@ class PgTx(StoreTx):
             if created is not None:
                 results.append((created, pending[row.fingerprint] is row))
             else:
-                found = next(known[fp] for fp in (row.fingerprint, *row.aliases) if fp in known)
+                found = known[row.fingerprint]
                 results.append((found, False))
         return results
 
@@ -3364,29 +3371,15 @@ class PgTx(StoreTx):
         ).scalar_one_or_none()
         return found
 
-    async def set_proxy_secret(
-        self, proxy_id: UUID, fingerprint: str, secret: StoredPayload, *, fingerprint_key_id: str | None
-    ) -> bool:
+    async def set_proxy_secret(self, proxy_id: UUID, fingerprint: str, secret: dict[str, Any]) -> bool:
         await validate_proxy_change(self, proxy_id, {"credentials": True})
         result = await self.execute(
             update(PROXIES)
             .where(PROXIES.c.id == proxy_id, PROXIES.c.space_id == self.space.id)
             .values(
                 fingerprint=fingerprint,
-                fingerprint_key_id=fingerprint_key_id,
-                **_stored_payload_columns(secret),
+                payload=secret,
             )
-        )
-        return bool(result.rowcount)  # type: ignore[attr-defined]
-
-    async def set_proxy_fingerprint(self, proxy_id: UUID, fingerprint: str, key_id: str | None) -> bool:
-        taken = await self.proxy_by_fingerprint([fingerprint])
-        if taken is not None and taken != proxy_id:
-            return False
-        result = await self.execute(
-            update(PROXIES)
-            .where(PROXIES.c.id == proxy_id, PROXIES.c.space_id == self.space.id)
-            .values(fingerprint=fingerprint, fingerprint_key_id=key_id)
         )
         return bool(result.rowcount)  # type: ignore[attr-defined]
 
@@ -4017,7 +4010,7 @@ class PgTx(StoreTx):
         identity_id: UUID,
         kind: str,
         hint: str,
-        context: StoredPayload,
+        context: dict[str, Any],
         expires_at: datetime | None,
     ) -> bool:
         stmt = (
@@ -4029,7 +4022,7 @@ class PgTx(StoreTx):
                 kind=kind,
                 hint=hint,
                 expires_at=expires_at,
-                **_stored_payload_columns(context, "context_"),
+                context_payload=context,
             )
             .on_conflict_do_nothing()
         )
@@ -4068,10 +4061,7 @@ class PgTx(StoreTx):
     async def answer_challenge(
         self,
         challenge_id: UUID,
-        nonce: bytes | None = None,
-        ciphertext: bytes | None = None,
-        *,
-        plaintext: str | None = None,
+        answer: str,
     ) -> bool:
         result = await self.execute(
             update(CHALLENGES)
@@ -4081,9 +4071,7 @@ class PgTx(StoreTx):
                 CHALLENGES.c.resolved_at.is_(None),
             )
             .values(
-                answer_nonce=nonce,
-                answer_ciphertext=ciphertext,
-                answer_payload=plaintext,
+                answer_payload=answer,
                 answered_at=func.now(),
             )
         )
@@ -4093,8 +4081,8 @@ class PgTx(StoreTx):
         result = await self.execute(
             update(CHALLENGES)
             .where(CHALLENGES.c.id == challenge_id, CHALLENGES.c.resolved_at.is_(None))
-            # ответ (SMS-код, пароль 2FA) после закрытия не нужен: шифртекст не хранится (R2-F20)
-            .values(resolved_at=func.now(), answer_nonce=None, answer_ciphertext=None, answer_payload=None)
+            # ответ (SMS-код, пароль 2FA) после закрытия не нужен: значение стирается (R2-F20)
+            .values(resolved_at=func.now(), answer_payload=None)
         )
         return bool(result.rowcount)  # type: ignore[attr-defined]
 
@@ -4129,11 +4117,7 @@ class PgTx(StoreTx):
         )
         if row is None:
             return None
-        evidence = (
-            _stored_payload(row, "evidence_")
-            if (row["evidence_ciphertext"] is not None or row["evidence_payload"] is not None)
-            else None
-        )
+        evidence = row["evidence_payload"]
         return VerificationRow(
             attempts=row["attempts"],
             started_at=row["started_at"],
@@ -4146,11 +4130,11 @@ class PgTx(StoreTx):
         )
 
     async def save_verification(
-        self, identity_id: UUID, factor: str, values: dict[str, Any], evidence: StoredPayload | None = None
+        self, identity_id: UUID, factor: str, values: dict[str, Any], evidence: dict[str, Any] | None = None
     ) -> None:
         data = dict(values)
         if evidence is not None:
-            data |= _stored_payload_columns(evidence, "evidence_")
+            data["evidence_payload"] = evidence
         stmt = insert(VERIFICATIONS).values(
             identity_id=identity_id, factor=factor, space_id=self.space.id, **data
         )
@@ -5099,7 +5083,7 @@ class PgTx(StoreTx):
             "filter": row.filter,
             "min_severity": row.min_severity,
             "ordered": row.ordered,
-            **_stored_payload_columns(row.secret),
+            "payload": row.secret,
         }
         stored = (
             (await self.execute(insert(WEBHOOK_ENDPOINTS).values(**values).returning(WEBHOOK_ENDPOINTS)))
@@ -5123,14 +5107,14 @@ class PgTx(StoreTx):
         )
         return _webhook_endpoint_row(row, self.space.slug) if row else None
 
-    async def update_webhook_secret(self, endpoint_id: UUID, secret: StoredPayload) -> bool:
+    async def update_webhook_secret(self, endpoint_id: UUID, secret: dict[str, Any]) -> bool:
         result = await self.execute(
             update(WEBHOOK_ENDPOINTS)
             .where(
                 WEBHOOK_ENDPOINTS.c.id == endpoint_id,
                 WEBHOOK_ENDPOINTS.c.space_id == self.space.id,
             )
-            .values(**_stored_payload_columns(secret))
+            .values(payload=secret)
         )
         return bool(result.rowcount)  # type: ignore[attr-defined]
 
@@ -5316,7 +5300,7 @@ class PgTx(StoreTx):
                         kind="telegram",
                         title=row.title,
                         config=row.config,
-                        **_stored_payload_columns(row.secret),
+                        payload=row.secret,
                     )
                     .returning(NOTIFICATION_CHANNELS)
                 )
@@ -5354,15 +5338,15 @@ class PgTx(StoreTx):
         return NotificationChannelSecretRow(
             id=row["id"],
             config=dict(row["config"]),
-            secret=_stored_payload(row),
+            secret=row["payload"],
         )
 
     async def update_notification_channel(
-        self, channel_id: UUID, values: dict[str, Any], secret: StoredPayload | None
+        self, channel_id: UUID, values: dict[str, Any], secret: dict[str, Any] | None
     ) -> bool:
         changes = dict(values)
         if secret is not None:
-            changes.update(_stored_payload_columns(secret))
+            changes["payload"] = secret
         if not changes:
             return await self._notification_channel_exists(channel_id)
         result = await self.execute(
@@ -5566,7 +5550,7 @@ class PgTx(StoreTx):
                             "run_id": run.id,
                             "position": item.position,
                             "space_id": self.space.id,
-                            **_stored_payload_columns(item.payload),
+                            "payload": item.payload,
                         }
                         for item in items
                     ]
@@ -5656,10 +5640,6 @@ class PgTx(StoreTx):
                     IMPORT_ITEMS.c.run_id,
                     IMPORT_ITEMS.c.position,
                     IMPORT_ITEMS.c.claim_token,
-                    IMPORT_ITEMS.c.key_id,
-                    IMPORT_ITEMS.c.wrapped_dek,
-                    IMPORT_ITEMS.c.nonce,
-                    IMPORT_ITEMS.c.ciphertext,
                     IMPORT_ITEMS.c.payload,
                 )
             )
@@ -5674,7 +5654,7 @@ class PgTx(StoreTx):
                 run_id=row.run_id,
                 position=row.position,
                 claim_token=row.claim_token,
-                payload=_stored_payload(row._mapping),
+                payload=row._mapping["payload"],
             )
             for row in sorted(rows, key=lambda item: item.position)
         ]
@@ -5759,18 +5739,7 @@ class PgTx(StoreTx):
         if run.cancel_requested_at is not None and remaining_running == 0:
             terminal = "cancelled"
         elif remaining_open == 0:
-            unreadable = (
-                await self.execute(
-                    select(func.count())
-                    .select_from(IMPORT_ITEMS)
-                    .where(
-                        IMPORT_ITEMS.c.run_id == run_id,
-                        IMPORT_ITEMS.c.error_code == UNREADABLE_IMPORT_ITEM,
-                    )
-                )
-            ).scalar_one()
-            # нерасшифрованные записи — не «успех»: прогон failed, сами записи остаются (R2-S09)
-            terminal = "failed" if unreadable else "succeeded"
+            terminal = "succeeded"
         values: dict[str, Any] = {
             "processed": IMPORT_RUNS.c.processed + accepted,
             "created": IMPORT_RUNS.c.created + counts["created"],
@@ -5785,8 +5754,6 @@ class PgTx(StoreTx):
         await self.execute(update(IMPORT_RUNS).where(IMPORT_RUNS.c.id == run_id).values(**values))
         if terminal is not None:
             finished = delete(IMPORT_ITEMS).where(IMPORT_ITEMS.c.run_id == run_id)
-            if terminal == "failed":
-                finished = finished.where(IMPORT_ITEMS.c.error_code.is_distinct_from(UNREADABLE_IMPORT_ITEM))
             await self.execute(finished)
         return await self.get_import_run(run_id)
 
@@ -6353,7 +6320,7 @@ def _webhook_endpoint_row(row: Any, space_slug: str) -> WebhookEndpointRow:
         disabled_reason=row["disabled_reason"],
         failure_streak=row["failure_streak"],
         created_at=row["created_at"],
-        secret=_stored_payload(row),
+        secret=row["payload"],
         ordered=bool(row["ordered"]),
     )
 
@@ -6408,9 +6375,7 @@ def _challenge_row(row: Any) -> ChallengeRow:
         identity_id=row["identity_id"],
         kind=row["kind"],
         hint=row["hint"],
-        context=_stored_payload(row, "context_"),
-        answer_nonce=row["answer_nonce"],
-        answer_ciphertext=row["answer_ciphertext"],
+        context=row["context_payload"],
         answer_payload=row["answer_payload"],
         created_at=row["created_at"],
         expires_at=row["expires_at"],
@@ -6437,7 +6402,7 @@ def _proxy_allocation_row(row: Any) -> ProxyAllocationRow:
 
 def _proxy_row(row: Any) -> ProxyRow:
     values = {f: row[f] for f in PROXY_FIELDS if f != "secret"}
-    return ProxyRow(**values, secret=_stored_payload(row))
+    return ProxyRow(**values, secret=row["payload"])
 
 
 def _counter_values(counters: LeaseCounters) -> dict[str, Any]:
@@ -6579,7 +6544,7 @@ _BUSY_SQLSTATES = frozenset(
 def _translate(exc: DBAPIError) -> IdentityHubError:
     """Ошибка драйвера → ошибка библиотеки без SQL и параметров (S-8, R2-S03).
 
-    Текст `DBAPIError` содержит `[parameters: ...]`: среди них `token` аренды и шифртексты.
+    Текст `DBAPIError` содержит `[parameters: ...]`: среди них `token` аренды и значения доступов.
     """
     sqlstate = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
     sqlstate = str(sqlstate) if sqlstate else None
@@ -6823,7 +6788,9 @@ class PgStore(Store):
                 record = (
                     await _execute(
                         session,
-                        select(ServiceRecord).where(ServiceRecord.idempotency_key == idempotency_key),
+                        select(ServiceRecord)
+                        .where(ServiceRecord.idempotency_key == idempotency_key)
+                        .with_for_update(),
                         execution_options=self.options,
                     )
                 ).scalar_one_or_none()
@@ -6837,6 +6804,18 @@ class PgStore(Store):
                 ).scalar_one_or_none()
             if record is None or record.origin != "runtime":
                 raise AlreadyExists("service", definition.name)
+            if (
+                idempotency_key is not None
+                and record.idempotency_key == idempotency_key
+                and record.idempotency_fingerprint is None
+            ):
+                await _execute(
+                    session,
+                    update(ServiceRecord)
+                    .where(ServiceRecord.name == record.name)
+                    .values(idempotency_fingerprint=fingerprint),
+                    execution_options=self.options,
+                )
             return self._runtime_service_row(record), False
 
     async def get_service_definition(self, name: str) -> RuntimeServiceRow | None:
@@ -7507,10 +7486,6 @@ class PgStore(Store):
                         d.attempt.label("delivery_attempt"),
                         ep.id.label("endpoint_id"),
                         ep.url.label("endpoint_url"),
-                        ep.key_id,
-                        ep.wrapped_dek,
-                        ep.nonce,
-                        ep.ciphertext,
                         ep.payload,
                     )
                     .select_from(WEBHOOK_DELIVERIES)
@@ -7528,7 +7503,7 @@ class PgStore(Store):
                     attempt=row["delivery_attempt"],
                     endpoint_id=row["endpoint_id"],
                     url=row["endpoint_url"],
-                    secret=_stored_payload(row),
+                    secret=row["payload"],
                     event=_event(row),
                 )
                 for row in rows
@@ -7668,10 +7643,6 @@ class PgStore(Store):
                         NOTIFICATION_RULES,
                         SPACES.c.slug.label("space_slug"),
                         c.config.label("channel_config"),
-                        c.key_id,
-                        c.wrapped_dek,
-                        c.nonce,
-                        c.ciphertext,
                         c.payload,
                     )
                     .join(NOTIFICATION_CHANNELS, c.id == r.channel_id)
@@ -7685,7 +7656,7 @@ class PgStore(Store):
                     rule=_notification_rule_row(row),
                     space_slug=row["space_slug"],
                     channel_config=dict(row["channel_config"]),
-                    channel_secret=_stored_payload(row),
+                    channel_secret=row["payload"],
                 )
                 for row in rows
             ]
@@ -7780,10 +7751,6 @@ class PgStore(Store):
                             n.event_ids,
                             r.template,
                             c.config.label("channel_config"),
-                            c.key_id,
-                            c.wrapped_dek,
-                            c.nonce,
-                            c.ciphertext,
                             c.payload,
                         )
                         .join(NOTIFICATION_RULES, r.id == n.rule_id)
@@ -7813,7 +7780,7 @@ class PgStore(Store):
                     channel_id=row["channel_id"],
                     template=row["template"],
                     channel_config=dict(row["channel_config"]),
-                    channel_secret=_stored_payload(row),
+                    channel_secret=row["payload"],
                     events=tuple(events[event_id] for event_id in row["event_ids"] if event_id in events),
                 )
                 for row in rows
@@ -8149,23 +8116,6 @@ class PgStore(Store):
 
     # --------------------------------------------------------- doctor / rotate-key
 
-    async def stale_proxy_fingerprints(
-        self, active_key_id: str, limit: int, after: UUID | None
-    ) -> list[tuple[str, ProxyRow]]:
-        p = PROXIES.c
-        stmt = (
-            select(PROXIES, SPACES.c.slug)
-            .join(SPACES, SPACES.c.id == p.space_id)
-            .where(or_(p.fingerprint_key_id.is_(None), p.fingerprint_key_id != active_key_id))
-            .order_by(p.id)
-            .limit(limit)
-        )
-        if after is not None:
-            stmt = stmt.where(p.id > after)
-        async with self.sessionmaker() as session:
-            rows = (await _execute(session, stmt, execution_options=self.options)).mappings()
-            return [(row["slug"], _proxy_row(row)) for row in rows]
-
     async def renew_leases(self, tokens: Sequence[UUID], ttl_seconds: float) -> dict[UUID, LeaseRenewal]:
         if not tokens:
             return {}
@@ -8410,276 +8360,6 @@ class PgStore(Store):
                     execution_options=self.options,
                 )
         return issues
-
-    def _rotation_specs(self) -> dict[str, tuple[Table, str, Callable[[Any], bytes]]]:
-        return {
-            "credentials": (
-                CREDENTIALS,
-                "",
-                lambda r: credential_associated_data(r["identity_id"], r["kind"], r["name"]),
-            ),
-            "sessions": (
-                SESSIONS,
-                "",
-                lambda r: associated_data("ih_sessions", r["identity_id"], r["slot"]),
-            ),
-            "challenges": (
-                CHALLENGES,
-                "context_",
-                lambda r: associated_data("ih_challenges", r["identity_id"], str(r["id"])),
-            ),
-            "verifications": (
-                VERIFICATIONS,
-                "evidence_",
-                lambda r: associated_data("ih_verifications", r["identity_id"], r["factor"]),
-            ),
-            "proxies": (PROXIES, "", lambda r: associated_data("ih_proxies", r["id"])),
-            "webhooks": (
-                WEBHOOK_ENDPOINTS,
-                "",
-                lambda r: associated_data("ih_webhook_endpoints", r["id"]),
-            ),
-            "notification_channels": (
-                NOTIFICATION_CHANNELS,
-                "",
-                lambda r: associated_data("ih_notification_channels", r["id"]),
-            ),
-            "profiles": (
-                IDENTITIES,
-                "profile_",
-                lambda r: associated_data("ih_identities", r["id"], "profile"),
-            ),
-            # незавершённый импорт: без него удаление старого ключа делает записи нечитаемыми (R2-S09)
-            "import_items": (
-                IMPORT_ITEMS,
-                "",
-                lambda r: associated_data("ih_import_items", r["run_id"], str(r["position"])),
-            ),
-        }
-
-    async def rotate_key(
-        self, envelope: Any, *, table: str, limit: int, after: tuple[Any, ...] | None = None
-    ) -> RotationBatch:
-        target, prefix, aad_of = self._rotation_specs()[table]
-        active = envelope.active_key_id
-        size = max(1, limit)
-        primary = list(target.primary_key.columns)
-        key = target.c[f"{prefix}key_id"]
-        stmt = select(target).where(target.c[f"{prefix}ciphertext"].is_not(None), key != active)
-        if after is not None:
-            bound = [literal(value, type_=column.type) for column, value in zip(primary, after, strict=True)]
-            stmt = stmt.where(tuple_(*primary) > tuple_(*bound))
-        rotated = 0
-        unreadable: list[UnreadableSecret] = []
-        async with self._own() as session:
-            rows = list(
-                (
-                    await _execute(
-                        session,
-                        # заблокированные строки пропускаются: их подберёт следующий проход (R2-S08)
-                        stmt.order_by(*primary).limit(size).with_for_update(skip_locked=True),
-                        execution_options=self.options,
-                    )
-                ).mappings()
-            )
-            for row in rows:
-                payload = EncryptedPayload(
-                    row[f"{prefix}key_id"],
-                    row[f"{prefix}wrapped_dek"],
-                    row[f"{prefix}nonce"],
-                    row[f"{prefix}ciphertext"],
-                )
-                try:
-                    # у challenge тем же DEK зашифрован ответ — формат AAD не меняем
-                    renewed = envelope.rewrap(payload, aad_of(row), upgrade=table != "challenges")
-                except DecryptionFailed:
-                    if table == "credentials":
-                        label = credential_label(row["identity_id"], row["kind"], row["name"])
-                    elif table == "sessions":  # запись слота: id аккаунта и слот, как до 0023
-                        label = f"{row['identity_id']}/{row['slot']}"
-                    else:
-                        label = "/".join(str(row[column.name]) for column in primary)
-                    unreadable.append(UnreadableSecret(table, label))
-                    continue
-                await _execute(
-                    session,
-                    update(target)
-                    .where(*[column == row[column.name] for column in primary])
-                    .values(
-                        # nonce и шифротекст меняются, когда строка переходит на AAD v1 (IMP-16)
-                        **renewed.columns(prefix)
-                    ),
-                    execution_options=self.options,
-                )
-                rotated += 1
-        cursor = tuple(rows[-1][column.name] for column in primary) if len(rows) >= size else None
-        return RotationBatch(rotated, tuple(unreadable), cursor)
-
-    async def rekey_secret_value_fingerprints(
-        self,
-        envelope: Any,
-        fingerprints: Any,
-        *,
-        table: str,
-        limit: int,
-        after: tuple[Any, ...] | None = None,
-    ) -> RotationBatch:
-        target, _prefix, aad_of = self._rotation_specs()[table]
-        if table not in {"credentials", "sessions"}:
-            raise ValidationFailed("value fingerprints exist only for credentials and sessions")
-        size = max(1, limit)
-        primary = list(target.primary_key.columns)
-        stmt = select(target)
-        if after is not None:
-            bound = [literal(value, type_=column.type) for column, value in zip(primary, after, strict=True)]
-            stmt = stmt.where(tuple_(*primary) > tuple_(*bound))
-        updated = 0
-        unreadable: list[UnreadableSecret] = []
-        async with self._own() as session:
-            rows = list(
-                (
-                    await _execute(
-                        session,
-                        stmt.order_by(*primary).limit(size).with_for_update(skip_locked=True),
-                        execution_options=self.options,
-                    )
-                ).mappings()
-            )
-            for row in rows:
-                payload = _stored_payload(row)
-                try:
-                    value = (
-                        payload.value
-                        if isinstance(payload, PlaintextPayload)
-                        else envelope.open_json(payload, aad_of(row))
-                    )
-                except DecryptionFailed:
-                    label = (
-                        credential_label(row["identity_id"], row["kind"], row["name"])
-                        if table == "credentials"
-                        else f"{row['identity_id']}/{row['slot']}"
-                    )
-                    unreadable.append(UnreadableSecret(table, label))
-                    continue
-                canonical = json.dumps(
-                    pydantic_core.to_jsonable_python(value),
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                )
-                fingerprint = fingerprints.tag(canonical)
-                if row["value_fingerprint"] == fingerprint:
-                    continue
-                await _execute(
-                    session,
-                    update(target)
-                    .where(*[column == row[column.name] for column in primary])
-                    .values(value_fingerprint=fingerprint),
-                    execution_options=self.options,
-                )
-                updated += 1
-        cursor = tuple(rows[-1][column.name] for column in primary) if len(rows) >= size else None
-        return RotationBatch(updated, tuple(unreadable), cursor)
-
-    async def inactive_key_usage(self, active: str) -> dict[str, dict[str, int]]:
-        usage: dict[str, dict[str, int]] = {}
-        async with self.sessionmaker() as session:
-            for name, (target, prefix, _aad) in self._rotation_specs().items():
-                key = target.c[f"{prefix}key_id"]
-                rows = await _execute(
-                    session,
-                    select(key, func.count())
-                    .where(target.c[f"{prefix}ciphertext"].is_not(None), key != active)
-                    .group_by(key),
-                    execution_options=self.options,
-                )
-                counts = {str(row[0]): int(row[1]) for row in cast(Any, rows)}
-                if counts:
-                    usage[name] = counts
-        return usage
-
-    async def convert_secret_storage(
-        self,
-        envelope: Any,
-        *,
-        table: str,
-        to: str,
-        limit: int,
-        space: str | None = None,
-    ) -> SecretConversionBatch:
-        target, prefix, aad_of = self._rotation_specs()[table]
-        c = target.c
-        wanted = (
-            c[f"{prefix}ciphertext"].is_not(None) if to == "plaintext" else c[f"{prefix}payload"].is_not(None)
-        )
-        stmt = (
-            select(target, SPACES.c.slug.label("_space_slug"))
-            .join(SPACES, SPACES.c.id == c.space_id)
-            .where(wanted)
-            .order_by(*target.primary_key.columns)
-            .limit(limit)
-            .with_for_update(of=target)
-        )
-        if space is not None:
-            stmt = stmt.where(SPACES.c.slug == space)
-        counts: Counter[str] = Counter()
-        async with self._own() as session:
-            rows = list((await _execute(session, stmt, execution_options=self.options)).mappings())
-            for row in rows:
-                aad = aad_of(row)
-                if to == "plaintext":
-                    current = EncryptedPayload(
-                        row[f"{prefix}key_id"],
-                        row[f"{prefix}wrapped_dek"],
-                        row[f"{prefix}nonce"],
-                        row[f"{prefix}ciphertext"],
-                    )
-                    value = envelope.open_json(current, aad)
-                    if not isinstance(value, dict):
-                        raise ValidationFailed("секрет должен быть JSON-объектом")
-                    payload: StoredPayload = PlaintextPayload(value)
-                else:
-                    plaintext = PlaintextPayload(dict(row[f"{prefix}payload"]))
-                    payload = envelope.seal(pydantic_core.to_json(plaintext.value), aad)
-                changes = _stored_payload_columns(payload, prefix)
-                if table == "challenges":
-                    if to == "plaintext" and row["answer_ciphertext"] is not None:
-                        answer = envelope.open_sibling(
-                            current,
-                            aad,
-                            row["answer_nonce"],
-                            row["answer_ciphertext"],
-                            "answer",
-                        ).decode()
-                        changes.update(answer_nonce=None, answer_ciphertext=None, answer_payload=answer)
-                    elif to == "encrypted" and row["answer_payload"] is not None:
-                        assert isinstance(payload, EncryptedPayload)
-                        nonce, ciphertext = envelope.seal_sibling(
-                            payload, aad, row["answer_payload"].encode(), "answer"
-                        )
-                        changes.update(answer_nonce=nonce, answer_ciphertext=ciphertext, answer_payload=None)
-                await _execute(
-                    session,
-                    update(target)
-                    .where(*[column == row[column.name] for column in target.primary_key.columns])
-                    .values(**changes),
-                    execution_options=self.options,
-                )
-                counts[row["_space_slug"]] += 1
-        return SecretConversionBatch(len(rows), dict(counts))
-
-    async def plaintext_secret_counts(self, *, space: str | None = None) -> dict[str, int]:
-        counts: dict[str, int] = {}
-        async with self.sessionmaker() as session:
-            for name, (target, prefix, _aad) in self._rotation_specs().items():
-                c = target.c
-                stmt = select(func.count()).select_from(target).where(c[f"{prefix}payload"].is_not(None))
-                if space is not None:
-                    stmt = stmt.join(SPACES, SPACES.c.id == c.space_id).where(SPACES.c.slug == space)
-                count = int((await _execute(session, stmt, execution_options=self.options)).scalar_one())
-                if count:
-                    counts[name] = count
-        return counts
 
     async def metrics_snapshot(self, slugs: frozenset[str] | None = None) -> MetricsSnapshot:
         cursor_lag: dict[str, int] = {}

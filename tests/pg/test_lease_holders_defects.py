@@ -15,7 +15,6 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from identity_hub.crypto import associated_data
 from identity_hub.enums import Lifecycle
 from identity_hub.errors import RevisionConflict
 from identity_hub.hub import IdentityHub, SpaceHandle
@@ -63,13 +62,11 @@ async def _write_while_neighbour_holds_slot(
     expected_revision: int,
 ) -> None:
     """Первый держатель записал слот и ещё не зафиксировал; второй пишет с прочитанной ревизией."""
-    aad = associated_data("ih_sessions", winner.identity_id, slot)
-    envelope = space.hub._envelope
     held, go = asyncio.Event(), asyncio.Event()
 
     async def first() -> None:
         async with space._tx(own=True) as tx:
-            payload = envelope.seal_model(TgSession(auth_key="s1"), aad)  # type: ignore[arg-type]
+            payload = {"auth_key": "s1"}
             assert await tx.put_session(
                 winner.identity_id, slot, payload, fencing=winner.fencing, mode="in_place"
             )

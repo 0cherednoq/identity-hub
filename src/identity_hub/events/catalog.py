@@ -11,8 +11,6 @@ from uuid import UUID
 
 from pydantic import BaseModel, SecretBytes, SecretStr
 
-from identity_hub.crypto.secret_value import SecretValue
-from identity_hub.domain.redaction import REDACTED, has_inline_secrets, is_secret_key, redact_inline_secrets
 from identity_hub.enums import Severity
 
 __all__ = [
@@ -20,10 +18,9 @@ __all__ = [
     "Event",
     "EventDraft",
     "EventSpec",
-    "SecretLeak",
+    "event_data",
     "matches",
     "matches_any",
-    "scrub",
     "severity_at_least",
     "spec_of",
 ]
@@ -72,7 +69,6 @@ def _specs() -> dict[str, EventSpec]:
         "secrets": [
             ("identity.credentials.updated", Severity.INFO),
             ("identity.session.updated", Severity.INFO),
-            ("identity.secret.revealed", Severity.WARNING),
             ("identity.linked", Severity.INFO),
             ("identity.unlinked", Severity.INFO),
         ],
@@ -91,7 +87,6 @@ def _specs() -> dict[str, EventSpec]:
             ("proxy.deleted", Severity.WARNING),
             ("proxy.disabled", Severity.WARNING),  # оператор выключил прокси (D-224)
             ("proxy.enabled", Severity.INFO),
-            ("proxy.secret.revealed", Severity.WARNING),
             # проверка не дала ответа о прокси: упал чекер или разом отказала вся группа
             ("proxy.checker.failed", Severity.WARNING),
         ],
@@ -115,7 +110,6 @@ def _specs() -> dict[str, EventSpec]:
             ("admin.events.exported", Severity.INFO),
             ("admin.integration.changed", Severity.INFO),
             ("admin.import.changed", Severity.INFO),
-            ("admin.secrets.converted", Severity.WARNING),
         ],
     }
     journal = [
@@ -141,8 +135,8 @@ def _specs() -> dict[str, EventSpec]:
     return specs
 
 
-# события identity, которые агрегат не меняют: чтение секрета, окно квот, расхождение с платформой
-_NOT_AGGREGATE = frozenset({"identity.secret.revealed", "identity.quota.exhausted", "identity.state.drift"})
+# События identity без изменения агрегата.
+_NOT_AGGREGATE = frozenset({"identity.quota.exhausted", "identity.state.drift"})
 
 
 CATALOG: Mapping[str, EventSpec] = _specs()
@@ -177,64 +171,30 @@ def matches_any(patterns: Iterable[str], event_type: str) -> bool:
     return any(matches(p, event_type) for p in patterns)
 
 
-# ---------------------------------------------------------------- очистка секретов
+def event_data(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Привести данные события к JSON."""
+    return {str(key): _json_item(value) for key, value in data.items()}
 
 
-class SecretLeak(ValueError):
-    """В данные события попал секрет (строгий режим — тесты и разработка)."""
-
-
-def scrub(data: Mapping[str, Any], *, strict: bool = False) -> dict[str, Any]:
-    """Привести `data` к JSON без секретов (S-8).
-
-    Вырезаются: значения под «секретными» именами (`is_secret_key`), `SecretStr`/`bytes`/модели,
-    учётные данные внутри строк (URL с паролем, `Bearer …`, `password=…`) — в том числе в списках.
-    Неизвестный объект заменяется именем типа: его `str()` может содержать что угодно.
-    """
-    return {str(k): _scrub_value(str(k), v, strict) for k, v in data.items()}
-
-
-def _scrub_value(key: str, value: Any, strict: bool) -> Any:
-    if is_secret_key(key) and value is not None:
-        return _leak(f"ключ {key!r}", strict)
-    return _scrub_item(key, value, strict)
-
-
-def _scrub_item(key: str, value: Any, strict: bool) -> Any:
-    if isinstance(value, SecretStr | SecretBytes | SecretValue | bytes | bytearray | memoryview):
-        return _leak(f"значение {key!r} типа {type(value).__name__}", strict)
-    if isinstance(value, BaseModel):
-        return _leak(f"модель {type(value).__name__} в {key!r}", strict)
+def _json_item(value: Any) -> Any:
     if isinstance(value, Mapping):
-        return {str(k): _scrub_value(str(k), v, strict) for k, v in value.items()}
+        return event_data(value)
     if isinstance(value, list | tuple | set | frozenset):
         items = sorted(value, key=str) if isinstance(value, set | frozenset) else value
-        return [_scrub_item(key, v, strict) for v in items]
+        return [_json_item(item) for item in items]
     if isinstance(value, Enum):
-        return _scrub_item(key, value.value, strict)
+        return _json_item(value.value)
     if isinstance(value, datetime | date):
         return value.isoformat()
-    if isinstance(value, timedelta):
+    if isinstance(value, timedelta | UUID):
         return str(value)
-    if isinstance(value, UUID):
-        return str(value)
-    if isinstance(value, str):
-        if has_inline_secrets(value):
-            if strict:
-                raise SecretLeak(f"секрет в данных события: строка в {key!r} содержит учётные данные")
-            return redact_inline_secrets(value)
+    if isinstance(value, SecretStr | SecretBytes):
+        return _json_item(value.get_secret_value())
+    if isinstance(value, BaseModel):
+        return event_data(dict(value))
+    if value is None or isinstance(value, str | int | float | bool):
         return value
-    if value is None or isinstance(value, int | float | bool):
-        return value
-    if strict:
-        raise SecretLeak(f"секрет в данных события: объект {type(value).__name__} в {key!r}")
     return f"<{type(value).__name__}>"
-
-
-def _leak(what: str, strict: bool) -> str:
-    if strict:
-        raise SecretLeak(f"секрет в данных события: {what}")
-    return REDACTED
 
 
 # ---------------------------------------------------------------- события

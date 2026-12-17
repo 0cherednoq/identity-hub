@@ -10,10 +10,9 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from identity_hub import IdentityHub, SchemaIncompatible, StaticSecretsProvider, ValidationFailed
+from identity_hub import IdentityHub, SchemaIncompatible, ValidationFailed
 from identity_hub.postgres.migrate import SCHEMA_HEAD, VERSION_TABLE, migrate
 from identity_hub.testing import MemoryStore
-from tests.conftest import TEST_KEYS
 from tests.fixtures.services import FAKE_TG
 
 pytestmark = pytest.mark.pg
@@ -30,8 +29,7 @@ async def schema(db: AsyncEngine) -> AsyncIterator[str]:
 def _hub(db: AsyncEngine, schema: str, **options: str) -> IdentityHub:
     return IdentityHub(
         async_sessionmaker(db, expire_on_commit=False),
-        StaticSecretsProvider(TEST_KEYS, "k1"),
-        [FAKE_TG],
+        services=[FAKE_TG],
         db_schema=schema,
         **options,  # type: ignore[arg-type]
     )
@@ -101,6 +99,6 @@ async def test_migrate_mode_is_validated(db: AsyncEngine, schema: str) -> None:
     with pytest.raises(ValidationFailed):
         _hub(db, schema, migrate="always")
     with pytest.raises(ValidationFailed):
-        IdentityHub(secrets=StaticSecretsProvider(TEST_KEYS, "k1"), store=MemoryStore(), migrate="auto")
-    memory = IdentityHub(secrets=StaticSecretsProvider(TEST_KEYS, "k1"), store=MemoryStore(), migrate="off")
+        IdentityHub(store=MemoryStore(), migrate="auto")
+    memory = IdentityHub(store=MemoryStore(), migrate="off")
     await memory.start()

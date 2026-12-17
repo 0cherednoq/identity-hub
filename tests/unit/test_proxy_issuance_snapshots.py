@@ -14,7 +14,6 @@ from identity_hub import (
     ProxyPolicy,
     RegionIn,
     RuntimeServiceCreate,
-    StaticSecretsProvider,
 )
 from identity_hub.domain.idempotency import LEASE_FAMILY, fingerprint, namespace
 from identity_hub.store.base import IdempotencyRequest
@@ -51,7 +50,6 @@ class Template:
 async def test_runtime_refresh_recomposes_original_override_and_keeps_older_lease_snapshot() -> None:
     hub = IdentityHub(
         store=MemoryStore(),
-        secrets=StaticSecretsProvider({"k": bytes(range(32))}, "k"),
         service_templates=[Template()],
     )
     await hub.start()
@@ -112,9 +110,7 @@ async def test_runtime_refresh_recomposes_original_override_and_keeps_older_leas
 @pytest.mark.parametrize("outcome", ["failed", "succeeded"])
 async def test_memory_legacy_key_never_authorizes_strict_assignment(outcome: str) -> None:
     store = MemoryStore()
-    hub = IdentityHub(
-        store=store, secrets=StaticSecretsProvider({"k": bytes(range(32))}, "k"), services=[FAKE_TG]
-    )
+    hub = IdentityHub(store=store, services=[FAKE_TG])
     await hub.start()
     space = await hub.spaces.ensure("old-keys")
     await space.proxies.create("http://127.0.0.1:8975", group="g", max_identities=1)

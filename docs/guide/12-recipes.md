@@ -72,7 +72,7 @@ parsers = space.pools.define("parsers", service=TELEGRAM, tags=["parser"])
 
 async def parse(channel: str):
     async with parsers.lease(for_operation="read_channel", wait=60) as lease:
-        client = make_client(await lease.session(), proxy=lease.proxy.reveal() if lease.proxy else None)
+        client = make_client(await lease.session(), proxy=lease.proxy)
         async with lease.operation("read_channel", key=f"read:{channel}:{hour_bucket()}"):
             return await client.read_history(channel)
 ```
@@ -303,7 +303,7 @@ async with space.pools.define("site-runtime", service=EAZY_SERVICE).lease() as l
 ```
 
 `HubSessionStore` не берёт и не освобождает аренду: её жизненный цикл остаётся у внешнего
-`async with`. `load/save/invalidate` читают и меняют зашифрованный слот под fencing этой аренды;
+`async with`. `load/save/invalidate` читают и меняют слот сессии под fencing этой аренды;
 ревизия eazy сверяется с `await lease.session_revision(slot)`. Вход выполняет объявленный у
 сервиса `authenticator`, внутри которого можно использовать eazy_sdk; store не создаёт второе
 durable-хранилище. HTTP-клиент ключуйте по прокси текущей аренды, а не только по аккаунту.

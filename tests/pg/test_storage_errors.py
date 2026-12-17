@@ -9,10 +9,9 @@ import pytest
 from sqlalchemy import insert, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
-from identity_hub import DatabaseBusy, IdentityHub, IdentityHubError, StaticSecretsProvider, StorageError
+from identity_hub import DatabaseBusy, IdentityHub, IdentityHubError, StorageError
 from identity_hub.lease import Lease
 from identity_hub.postgres.models import ServiceRecord
-from tests.conftest import TEST_KEYS
 from tests.fixtures.services import FAKE_EXCHANGE, FAKE_TG
 from tests.pg.helpers import make_identity
 
@@ -25,8 +24,7 @@ async def impatient_hub(db: AsyncEngine, database_url: str) -> AsyncIterator[Ide
     engine = create_async_engine(database_url, connect_args={"server_settings": {"statement_timeout": "300"}})
     hub = IdentityHub(
         async_sessionmaker(engine, expire_on_commit=False),
-        StaticSecretsProvider(TEST_KEYS, "k1"),
-        [FAKE_TG, FAKE_EXCHANGE],
+        services=[FAKE_TG, FAKE_EXCHANGE],
     )
     await hub.start()
     try:

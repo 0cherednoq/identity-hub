@@ -10,7 +10,6 @@ from uuid import UUID, uuid4
 import pytest
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from tests.conftest import TEST_KEYS
 from tests.fixtures.services import FAKE_EXCHANGE, FAKE_TG, KycEvidence
 
 from identity_hub import (
@@ -20,7 +19,6 @@ from identity_hub import (
     Lifecycle,
     ProxyPolicy,
     SpaceHandle,
-    StaticSecretsProvider,
 )
 from identity_hub.clock import FakeClock
 from identity_hub.errors import LeaseUnavailable
@@ -41,13 +39,12 @@ TG_PROXY = replace(
 async def hub(
     request: pytest.FixtureRequest, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> AsyncIterator[IdentityHub]:
-    secrets = StaticSecretsProvider(TEST_KEYS, "k1")
     services = [FAKE_TG, FAKE_EXCHANGE, TG_PROXY]
     if request.param == "memory":
         clock = FakeClock(datetime(2026, 1, 1, tzinfo=UTC))
-        instance = IdentityHub(secrets=secrets, services=services, store=MemoryStore(clock), clock=clock)
+        instance = IdentityHub(services=services, store=MemoryStore(clock), clock=clock)
     else:
-        instance = IdentityHub(sessionmaker, secrets, services)
+        instance = IdentityHub(sessionmaker, services=services)
     await instance.start()
     yield instance
 

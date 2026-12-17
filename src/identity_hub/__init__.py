@@ -1,5 +1,11 @@
 """Публичный API Identity Hub."""
 
+from identity_hub._compat import (
+    EnvSecretsProvider,
+    FileSecretsProvider,
+    SecretValue,
+    StaticSecretsProvider,
+)
 from identity_hub.acceptance import AcceptPolicy
 from identity_hub.api.batch import BatchRejection, BatchResult
 from identity_hub.api.identities import (
@@ -34,13 +40,6 @@ from identity_hub.auth import (
 )
 from identity_hub.clock import Clock, SystemClock
 from identity_hub.context import LeaseContext, current_lease
-from identity_hub.crypto import (
-    EnvSecretsProvider,
-    FileSecretsProvider,
-    SecretValue,
-    StaticSecretsProvider,
-    generate_key,
-)
 from identity_hub.diagnostics import BlockerKind, DiagnosticPolicy
 from identity_hub.dispatch.notifications import (
     TelegramRateLimited,
@@ -87,7 +86,6 @@ from identity_hub.errors import (
     QuotaExhausted,
     RevisionConflict,
     SchemaIncompatible,
-    SecretConfigurationError,
     ServiceTemplateUnavailable,
     SpaceMismatch,
     StaleFencing,
@@ -153,13 +151,19 @@ from identity_hub.protocols import (
     ProbeContext,
     ProbeResult,
     Probes,
-    SecretsProvider,
     SessionRefresher,
     StandingProbe,
     VerificationProbe,
 )
 from identity_hub.proxies import ProxyHealthPolicy
 from identity_hub.proxy_assignment import AllOf, AnyOf, ProxyAssignment, ProxyBindingPolicy, RegionIn
+from identity_hub.read.access import (
+    AccessDetail,
+    AccessSummary,
+    CredentialAccess,
+    SessionAccess,
+    SessionSummary,
+)
 from identity_hub.revalidation import (
     AuthRevalidationResult,
     CredentialVerdict,
@@ -190,6 +194,8 @@ __version__ = "1.0.0a13"
 
 __all__ = [
     "AcceptPolicy",
+    "AccessDetail",
+    "AccessSummary",
     "AllOf",
     "AlreadyExists",
     "AnyOf",
@@ -216,6 +222,7 @@ __all__ = [
     "Cookie",
     "Cookies",
     "CreateManyResult",
+    "CredentialAccess",
     "CredentialCandidate",
     "CredentialInput",
     "CredentialVerdict",
@@ -326,17 +333,17 @@ __all__ = [
     "SameSite",
     "SchemaIncompatible",
     "Screen",
-    "SecretConfigurationError",
     "SecretRef",
     "SecretValue",
-    "SecretsProvider",
     "Service",
     "ServiceTemplate",
     "ServiceTemplateUnavailable",
+    "SessionAccess",
     "SessionAdoptionOutcome",
     "SessionAdoptionResult",
     "SessionRefresher",
     "SessionStatus",
+    "SessionSummary",
     "SessionVerdict",
     "SessionVerificationOutcome",
     "SessionVerificationResult",
@@ -374,7 +381,6 @@ __all__ = [
     "__version__",
     "current_lease",
     "exit_code",
-    "generate_key",
     "http_status",
     "structlog_processor",
 ]

@@ -10,7 +10,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from identity_hub import IdentityHub, ProxyBindingPolicy, ProxyPolicy, StaticSecretsProvider
+from identity_hub import IdentityHub
 from identity_hub.postgres.migrate import SCHEMA_HEAD, alembic_config, migrate
 from tests.fixtures.api import register
 from tests.fixtures.services import FAKE_TG
@@ -97,7 +97,7 @@ async def test_upgrade_preserves_legacy_binding_and_actual_lease_proxy(
             ),
             params,
         )
-    await migrate(db, db_schema=schema)
+    await migrate(db, db_schema=schema, revision="0049")
     async with db.connect() as conn:
         group = (
             await conn.execute(
@@ -156,8 +156,7 @@ async def test_downgrade_requires_disabling_empty_managed_group(
     await migrate(db, db_schema=schema)
     hub = IdentityHub(
         async_sessionmaker(db, expire_on_commit=False),
-        StaticSecretsProvider({"k": b"\x33" * 32}, "k"),
-        [FAKE_TG],
+        services=[FAKE_TG],
         db_schema=schema,
     )
     await hub.start()
@@ -183,8 +182,7 @@ async def test_active_foreign_keys_and_retained_tombstones_survive_resource_dele
 
     hub = IdentityHub(
         async_sessionmaker(db, expire_on_commit=False),
-        StaticSecretsProvider({"k": b"\x33" * 32}, "k"),
-        [FAKE_TG],
+        services=[FAKE_TG],
         db_schema=schema,
     )
     await hub.start()
@@ -230,30 +228,38 @@ async def test_active_foreign_keys_and_retained_tombstones_survive_resource_dele
 
 async def test_request_snapshot_downgrade_requires_drain(db: AsyncEngine, allocation_schema: str) -> None:
     schema = allocation_schema
-    await migrate(db, db_schema=schema)
-    hub = IdentityHub(
-        async_sessionmaker(db, expire_on_commit=False),
-        StaticSecretsProvider({"k": b"\x33" * 32}, "k"),
-        [FAKE_TG],
-        db_schema=schema,
-    )
-    await hub.start()
-    space = hub.space("lease-request", create=True)
-    await space.proxies.create("http://127.0.0.1:8973", group="g", max_identities=1)
-    await space.proxies.configure_group("g", capacity_accounting="allocations", actor="test", reason="enable")
-    identity = (
-        await register(
-            space, service="fake_tg", external_ref="a", lifecycle="ready", session={"auth_key": "k"}
+    await migrate(db, db_schema=schema, revision="0047")
+    space_id, identity_id = uuid4(), uuid4()
+    async with db.begin() as conn:
+        await conn.execute(text(f'SET LOCAL search_path TO "{schema}", public'))
+        await conn.execute(text("INSERT INTO ih_services (name, title) VALUES ('svc', 'Svc')"))
+        await conn.execute(
+            text("INSERT INTO ih_spaces (id, slug, title) VALUES (:space, 's', 'S')"),
+            {"space": space_id},
         )
-    ).identity_id
-    pool = space.pools.define(
-        "p", service="fake_tg", proxy_policy=ProxyPolicy(group="g", binding=ProxyBindingPolicy())
-    )
-    lease = await pool.acquire(among=[identity])
+        await conn.execute(
+            text(
+                "INSERT INTO ih_identities (id, space_id, service, external_ref, normalized_ref, lifecycle, "
+                "standing, auth_state, availability, error_score, fencing_seq, event_seq) "
+                "VALUES (:id, :space, 'svc', 'a', 'a', 'ready', 'good', "
+                "'authenticated', 'available', 0, 1, 0)"
+            ),
+            {"id": identity_id, "space": space_id},
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO ih_leases (identity_id, space_id, lease_id, token, fencing, pool, holder, "
+                "expires_at, proxy_request) VALUES (:id, :space, gen_random_uuid(), gen_random_uuid(), "
+                "1, 'p', 'w', now() + interval '5 minutes', '{}')"
+            ),
+            {"id": identity_id, "space": space_id},
+        )
     with pytest.raises(RuntimeError, match="drain live leases"):
         async with db.begin() as conn:
             await conn.run_sync(lambda sync: command.downgrade(alembic_config(schema, sync), "0046"))
-    await lease.release()
     async with db.begin() as conn:
+        await conn.execute(
+            text(f'DELETE FROM "{schema}".ih_leases WHERE identity_id = :id'), {"id": identity_id}
+        )
         await conn.run_sync(lambda sync: command.downgrade(alembic_config(schema, sync), "0046"))
     await migrate(db, db_schema=schema)

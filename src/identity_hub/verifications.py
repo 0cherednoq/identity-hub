@@ -2,7 +2,7 @@
 
 Состояние фактора — строка ih_region_states (region='verification', key=factor), данные —
 ih_verifications. Переход, `verified_factors` на аккаунте (FR-10.5) и событие — одной транзакцией.
-Evidence шифруется и сохраняется при `start`, до обращения к платформе (FR-10.4).
+Evidence сохраняется при `start`, до обращения к платформе (FR-10.4).
 """
 
 from __future__ import annotations
@@ -15,8 +15,8 @@ from uuid import UUID
 from pydantic import BaseModel
 
 from identity_hub._space import SpaceBase
-from identity_hub.crypto import StoredPayload, associated_data
 from identity_hub.domain.data import validate_model
+from identity_hub.domain.payloads import payload_dict
 from identity_hub.domain.regions import Observation
 from identity_hub.domain.verification import (
     VerificationDecision,
@@ -54,7 +54,7 @@ async def apply_verification(
     *,
     actor: str,
     lease_id: UUID | None = None,
-    evidence: StoredPayload | None = None,
+    evidence: dict[str, Any] | None = None,
 ) -> VerificationDecision:
     """Шаг машины фактора; регион, ih_verifications, verified_factors и события — в `tx`."""
     now = await tx.now()
@@ -165,7 +165,7 @@ class Verification:
         self.factor = factor
         self.spec = lease.pool.service.verification(factor)  # ValidationFailed для неизвестного
 
-    async def _run(self, step: Step, evidence: StoredPayload | None = None) -> VerificationStatus:
+    async def _run(self, step: Step, evidence: dict[str, Any] | None = None) -> VerificationStatus:
         self.lease.check()
         space = self.lease.pool.space
         async with space._tx(own=True) as tx:
@@ -204,8 +204,7 @@ class Verification:
             if self.spec.evidence is None:
                 raise ValidationFailed(f"верификация {self.factor} не принимает evidence")
             model = validate_model(self.spec.evidence, evidence, "evidence")
-            aad = associated_data("ih_verifications", self.lease.identity_id, self.factor)
-            payload = self.lease.pool.space.hub._seal_stored_model(model, aad)
+            payload = payload_dict(model)
         actor = self.lease.holder
         return await self._run(lambda flow, s, verified, now: flow.start(s, verified, now, actor), payload)
 
@@ -253,7 +252,7 @@ class Verification:
         return await self._run(step)
 
     async def evidence(self) -> BaseModel | None:
-        """Расшифрованные доказательства — только под арендой."""
+        """Значения доказательств — только под арендой."""
         self.lease.check()
         if self.spec.evidence is None:
             return None
@@ -261,8 +260,7 @@ class Verification:
             row = await tx.load_verification(self.lease.identity_id, self.factor)
         if row is None or row.evidence is None:
             return None
-        aad = associated_data("ih_verifications", self.lease.identity_id, self.factor)
-        return self.lease.pool.space.hub._open_stored_model(self.spec.evidence, row.evidence, aad)
+        return self.spec.evidence.model_validate(row.evidence)
 
 
 class VerificationsMixin(SpaceBase):
@@ -290,7 +288,7 @@ class VerificationsMixin(SpaceBase):
         reason: str,
         code: str | None = None,
     ) -> VerificationStatus:
-        """Apply a human verification decision without exposing encrypted evidence."""
+        """Применить решение оператора по верификации."""
         if not actor.strip() or not reason.strip():
             raise ValidationFailed("actor and reason are required for manual verification")
 

@@ -2,19 +2,16 @@
 
 from __future__ import annotations
 
-import json
+import warnings
 import weakref
 from collections import Counter
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Self, overload
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-
-import pydantic_core
-from pydantic import BaseModel
 
 from identity_hub._space import SpaceBase, logger
 from identity_hub.acceptance import AcceptanceWorker
@@ -35,9 +32,6 @@ from identity_hub.api.sync import Sync
 from identity_hub.api.verifications import Verifications
 from identity_hub.auth import LoginMixin
 from identity_hub.clock import Clock, SystemClock
-from identity_hub.crypto import Envelope, PlaintextPayload, StoredPayload, reveal
-from identity_hub.crypto.envelope import MAX_SECRET_BYTES
-from identity_hub.crypto.fingerprint import FingerprintKeyring
 from identity_hub.dispatch.dispatcher import Dispatcher
 from identity_hub.dispatch.notifications import NotificationDispatcher, TelegramTransport
 from identity_hub.dispatch.webhooks import WebhookDispatcher, WebhookPolicy
@@ -69,10 +63,11 @@ from identity_hub.metrics import (
     RollupMetricsBuffer,
 )
 from identity_hub.pool import PoolsMixin
-from identity_hub.protocols import SecretsProvider, TCreds, TSession
+from identity_hub.protocols import TCreds, TSession
 from identity_hub.provider_worker import ProviderOperationsWorker
 from identity_hub.proxies import ProxiesMixin, ProxyHealthPolicy
 from identity_hub.proxy_recovery import ProxyRecovery
+from identity_hub.read.access import AccessMixin
 from identity_hub.read.admin_state import AdminStateMixin
 from identity_hub.read.analytics import AnalyticsMixin
 from identity_hub.read.background import BackgroundSnapshot
@@ -111,8 +106,6 @@ if TYPE_CHECKING:
 
 __all__ = ["IdentityHub", "Retention", "SpaceBase", "SpaceHandle", "Spaces"]
 
-PLAINTEXT_SECRET_WARNING = "секреты хранятся открытыми"
-
 
 @dataclass(frozen=True)
 class Retention:
@@ -134,12 +127,12 @@ class Retention:
 
 
 class IdentityHub:
-    """Один на приложение (Dishka `Scope.APP`): хранилище, шифрование, реестр сервисов."""
+    """Один на приложение (Dishka `Scope.APP`): хранилище, реестр сервисов."""
 
     def __init__(
         self,
         sessionmaker: async_sessionmaker[AsyncSession] | None = None,
-        secrets: SecretsProvider | None = None,
+        secrets: object = None,
         services: Iterable[Service[Any, Any]] = (),
         *,
         service_templates: Iterable[ServiceTemplate] = (),
@@ -147,7 +140,7 @@ class IdentityHub:
         retention: Retention | None = None,
         db_schema: str | None = None,
         clock: Clock | None = None,
-        strict_events: bool = False,
+        strict_events: bool | None = None,
         redact_refs_in_events: bool = False,
         store: Store | None = None,
         proxy_health: ProxyHealthPolicy | None = None,
@@ -159,15 +152,23 @@ class IdentityHub:
         metrics: MetricsHook | None = None,
         timezone: str = "UTC",
         migrate: str = "check",
-        secret_storage: str = "plaintext",
+        secret_storage: str | None = None,
     ) -> None:
         if migrate not in ("check", "auto", "off"):
             raise ValidationFailed("migrate: check, auto или off")
         if migrate == "auto" and store is not None:
             raise ValidationFailed("migrate='auto' работает только с PostgreSQL (sessionmaker), не со store")
-        if secret_storage not in ("encrypted", "plaintext"):
-            raise ValidationFailed("secret_storage: encrypted или plaintext")
-        self._secret_storage = secret_storage
+        if secret_storage not in (None, "plaintext"):
+            raise ValidationFailed(
+                "шифрование удалено; уберите secret_storage и переведите базу на версии 1.x"
+            )
+        for option, value in (
+            ("secrets", secrets),
+            ("secret_storage", secret_storage),
+            ("strict_events", strict_events),
+        ):
+            if value is not None:
+                warnings.warn(f"{option} устарел; уберите этот параметр", DeprecationWarning, stacklevel=2)
         self._migrate = migrate
         if store is None:
             if sessionmaker is None:
@@ -175,14 +176,7 @@ class IdentityHub:
             from identity_hub.postgres.store import PgStore
 
             store = PgStore(sessionmaker, db_schema=db_schema)
-        if secrets is None:
-            raise ValidationFailed(
-                "нужен SecretsProvider (мастер-ключи): создайте ключ командой `identity-hub keygen`, "
-                "сохраните его в IDENTITY_HUB_KEK и передайте secrets=EnvSecretsProvider()"
-            )
         self._store = store
-        self._envelope = Envelope(secrets)
-        self._fingerprints = FingerprintKeyring(secrets)  # ключи отпечатков, не KEK (IMP-04, D-207)
         self._heartbeats = HeartbeatBatcher(store)  # пакетный heartbeat аренд процесса (IMP-02, D-211)
         # живые аренды этого процесса по lease_id: отзыв будит их heartbeat сразу (D-213)
         self._live_leases: weakref.WeakValueDictionary[UUID, Lease[Any, Any]] = weakref.WeakValueDictionary()
@@ -234,7 +228,6 @@ class IdentityHub:
         self._state_snapshots = StateSnapshots(self)
         self.dispatcher.add_pump(self._state_snapshots.run_due)
         self.events = self.dispatcher  # hub.events.subscribe(name, fn, types=...) — ТЗ §11
-        self.strict_events = strict_events  # SecretLeak вместо вырезания секретов в событиях
         # external_ref и labels (телефон, email) не уходят в события и вебхуки (D-152)
         self.redact_refs_in_events = redact_refs_in_events
         self.db_schema = db_schema
@@ -254,51 +247,6 @@ class IdentityHub:
         # когда пул последний раз сообщал proxy.pool.exhausted (монотонные часы, R1-12)
         self._proxy_exhausted_at: dict[tuple[str, str, str], float] = {}
         self._proxy_recovery = ProxyRecovery(self)
-
-    def _seal_stored_model(self, model: BaseModel | Mapping[str, Any], aad: bytes) -> StoredPayload:
-        """Подготовить любой секрет (credentials/session/proxy/profile/…) в выбранном формате (D-323)."""
-        if self._secret_storage == "encrypted":
-            return self._envelope.seal_model(model, aad)
-        encoded = pydantic_core.to_json(reveal(model))
-        if len(encoded) > MAX_SECRET_BYTES:
-            raise ValidationFailed(f"секрет больше {MAX_SECRET_BYTES // 1024} KiB")
-        value = pydantic_core.from_json(encoded)
-        if not isinstance(value, dict):
-            raise ValidationFailed("секрет должен быть JSON-объектом")
-        return PlaintextPayload(value)
-
-    def _open_stored_model[M: BaseModel](self, schema: type[M], payload: StoredPayload, aad: bytes) -> M:
-        """Прочитать строку независимо от текущего режима хаба (смешанная база допустима)."""
-        if isinstance(payload, PlaintextPayload):
-            return schema.model_validate(payload.value)
-        return self._envelope.open_model(schema, payload, aad)
-
-    def _seal_stored_json(self, value: Any, aad: bytes) -> StoredPayload:
-        """То же для сырого JSON-объекта (стейджинг импорта): без схемы модели (D-323)."""
-        if self._secret_storage == "encrypted":
-            return self._envelope.seal(pydantic_core.to_json(value), aad)
-        if len(pydantic_core.to_json(value)) > MAX_SECRET_BYTES:
-            raise ValidationFailed(f"секрет больше {MAX_SECRET_BYTES // 1024} KiB")
-        if not isinstance(value, dict):
-            raise ValidationFailed("секрет должен быть JSON-объектом")
-        return PlaintextPayload(value)
-
-    def _open_stored_json(self, payload: StoredPayload, aad: bytes) -> Any:
-        if isinstance(payload, PlaintextPayload):
-            return payload.value
-        return self._envelope.open_json(payload, aad)
-
-    def _value_fingerprint(self, model: BaseModel | Mapping[str, Any]) -> str:
-        """HMAC канонического JSON значения credentials/session; наружу не возвращается."""
-        value = pydantic_core.to_jsonable_python(reveal(model))
-        canonical = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        return self._fingerprints.tag(canonical)
-
-    def _value_fingerprint_tags(self, model: BaseModel | Mapping[str, Any]) -> set[str]:
-        """Теги значения всеми ключами кольца — для дедупликации во время ротации."""
-        value = pydantic_core.to_jsonable_python(reveal(model))
-        canonical = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        return set(self._fingerprints.tags(canonical).values())
 
     # --------------------------------------------------------- сервисы
 
@@ -420,14 +368,6 @@ class IdentityHub:
 
         return ReadSchema(self.db_schema)
 
-    def equivalence_tag(self, value: str) -> str:
-        """HMAC-SHA-256 значения активным ключом отпечатков (IMP-04, D-208), hex.
-
-        Чтобы сравнивать чувствительные данные (секрет команды, код подтверждения), не храня их и
-        не давая подобрать по SHA-256. Тег — тоже чувствительное значение: не пишите его в логи.
-        """
-        return self._fingerprints.tag(value)
-
     @property
     def services(self) -> tuple[Service[Any, Any], ...]:
         return tuple(self._services.values())
@@ -481,9 +421,6 @@ class IdentityHub:
             ]
         )
         self._started = True
-        plaintext = await self._store.plaintext_secret_counts()
-        if self._secret_storage == "plaintext" or plaintext:
-            logger.warning("%s: %s", PLAINTEXT_SECRET_WARNING, plaintext or "режим plaintext")
 
     async def flush_metrics(self) -> int:
         """Записать накопленные метрики в rollups; возвращает число записанных значений.
@@ -649,6 +586,7 @@ class SpaceHandle(
     AnalyticsMixin,
     AdminAuditMixin,
     CardsMixin,
+    AccessMixin,
     DeliveriesReadMixin,
     EventsReadMixin,
     HumanQueueMixin,

@@ -5,28 +5,23 @@ from __future__ import annotations
 from uuid import UUID
 
 import pytest
-from tests.conftest import TEST_KEYS
 from tests.fixtures.services import FAKE_EXCHANGE, FAKE_TG
 
 from identity_hub import (
     IdempotencyConflict,
     IdentityCreate,
     IdentityHub,
-    SecretConfigurationError,
     SpaceHandle,
-    StaticSecretsProvider,
 )
 from identity_hub.read.events import EventFilters
 
 pytestmark = [pytest.mark.conformance]
 
-FP_OLD, FP_NEW = bytes(range(40, 72)), bytes(range(80, 112))
-
 
 async def _hub(base: IdentityHub, **fingerprint: object) -> IdentityHub:
     hub = IdentityHub(
         store=base._store,
-        secrets=StaticSecretsProvider(TEST_KEYS, "k1", **fingerprint),  # type: ignore[arg-type]
+        # type: ignore[arg-type]
         services=[FAKE_TG, FAKE_EXCHANGE],
         clock=base.clock,
     )
@@ -87,29 +82,6 @@ async def test_session_replace_is_idempotent(space: SpaceHandle) -> None:
         )
 
     assert len(await _updates(space, identity_id, "identity.session.updated")) == 1
-
-
-async def test_rotation_overlap_replays_with_historical_key(hub_under_test: IdentityHub) -> None:
-    old = await _hub(hub_under_test, fingerprint_keys={"f1": FP_OLD})
-    space = old.space("rot-idem", create=True)
-    identity_id = await _identity(space)
-    creds = {"phone": "+1", "password": "p1"}
-    await space.secrets.replace_credentials(identity_id, creds, actor="ops", idempotency_key="r-1")
-
-    new = await _hub(hub_under_test, fingerprint_keys={"f2": FP_NEW, "f1": FP_OLD}, fingerprint_active="f2")
-    rotated = new.space("rot-idem")
-    await rotated.secrets.replace_credentials(identity_id, creds, actor="ops", idempotency_key="r-1")
-    with pytest.raises(IdempotencyConflict):
-        await rotated.secrets.replace_credentials(
-            identity_id, {"phone": "+1", "password": "other"}, actor="ops", idempotency_key="r-1"
-        )
-    assert len(await _updates(rotated, identity_id, "identity.credentials.updated")) == 1
-
-    gone = await _hub(hub_under_test, fingerprint_keys={"f2": FP_NEW})
-    with pytest.raises(SecretConfigurationError):
-        await gone.space("rot-idem").secrets.replace_credentials(
-            identity_id, creds, actor="ops", idempotency_key="r-1"
-        )
 
 
 async def test_secret_not_in_events_or_errors(space: SpaceHandle) -> None:

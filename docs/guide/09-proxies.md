@@ -135,7 +135,7 @@ proxy = await space.proxies.get(proxy.id)                                  # б�
 ```
 
 - Схемы: `http`, `https`, `socks4`, `socks5`, `socks5h`, `mtproxy`.
-- Логин и пароль шифруются; хост и порт хранятся открыто.
+- Логин, пароль, хост и порт хранятся открыто.
 - Дубликаты определяются по `схема + хост + порт + логин` и не создаются повторно.
 - `max_identities` — лимит постоянных пар в bindings; в allocations — общий лимит bound/reserved/draining.
 - Прокси из `ImportRecord.proxy` при импорте добавляются в группу `proxy_policy.group` сервиса.
@@ -235,13 +235,12 @@ TELEGRAM = Service(
 )
 
 async with pool.lease() as lease:
-    proxy_url = lease.proxy.reveal() if lease.proxy else None   # строка с логином и паролем — не логировать
+    proxy_url = lease.proxy   # строка с логином и паролем — не логировать
     client = make_client(proxy=proxy_url)
 ```
 
-`lease.proxy` — `SecretValue`: в `repr`, `str` и f-строках пароль не виден. Вне аренды URL выдаёт
-`await space.proxies.url(proxy_id, actor="ops:ivan", reason="проверка канала")`; раскрытие пишет
-событие `proxy.secret.revealed` в той же транзакции, `actor` и `reason` обязательны.
+`lease.proxy` — URL с логином и паролем. Вне аренды его возвращает
+`await space.proxies.url(proxy_id)`.
 
 ```mermaid
 flowchart TD

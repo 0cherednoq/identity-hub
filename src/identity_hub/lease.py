@@ -22,11 +22,12 @@ from pydantic import BaseModel
 from identity_hub._ids import new_id
 from identity_hub._space import logger, require_actor_and_reason
 from identity_hub.context import LeaseContext, _current
-from identity_hub.crypto import associated_data, credential_associated_data
 from identity_hub.diagnostics import DiagnosticPolicy
 from identity_hub.domain.credentials import ACTIVE, is_expired, session_event_data, session_mode
 from identity_hub.domain.data import validate_model
+from identity_hub.domain.fingerprint import value_fingerprint as hash_payload
 from identity_hub.domain.idempotency import LEASE_FAMILY, fingerprint, namespace
+from identity_hub.domain.payloads import payload_dict
 from identity_hub.domain.redaction import sanitize_text
 from identity_hub.domain.regions import Command
 from identity_hub.domain.throttling import gcra_take
@@ -654,7 +655,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
     async def credentials(self, *, schema: None = None) -> TCreds | None: ...
 
     async def credentials(self, *, schema: type[BaseModel] | None = None) -> BaseModel | None:
-        """Расшифрованная запись credentials `default` — только под арендой (FR-5.2, D-216)."""
+        """Значение записи credentials `default` — только под арендой (FR-5.2, D-216)."""
         return await self.credential(schema=schema)
 
     @overload
@@ -690,8 +691,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
             or is_expired(found[1].lifecycle, found[1].expires_at, now)
         ):
             return None
-        aad = credential_associated_data(self.identity_id, kind, name)
-        return self.pool.space.hub._open_stored_model(model_schema, found[0], aad)
+        return model_schema.model_validate(found[0])
 
     @overload
     async def active_credential[M: BaseModel](
@@ -737,8 +737,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
             found = await tx.get_credential(self.identity_id, row.kind, row.name) if row is not None else None
         if row is None or found is None:
             return None
-        aad = credential_associated_data(self.identity_id, row.kind, row.name)
-        value = self.pool.space.hub._open_stored_model(model_schema, found[0], aad)
+        value = model_schema.model_validate(found[0])
         return CredentialCandidate(row.kind, row.name, value)
 
     def _credential_schema(self, kind: str, schema: type[BaseModel] | None) -> type[BaseModel]:
@@ -767,8 +766,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
             if found is None:
                 continue
             schema = self.pool.service.credential_schema(row.kind)
-            aad = credential_associated_data(self.identity_id, row.kind, row.name)
-            result[(row.kind, row.name)] = self.pool.space.hub._open_stored_model(schema, found[0], aad)
+            result[(row.kind, row.name)] = schema.model_validate(found[0])
         return result
 
     @overload
@@ -780,7 +778,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
     async def session(
         self, slot: str = DEFAULT_SLOT, *, schema: type[BaseModel] | None = None
     ) -> BaseModel | None:
-        """Расшифрованная действующая сессия слота или None."""
+        """Действующая сессия слота или None."""
         model_schema = self._session_schema(slot, schema)
         return await self._stored_session(slot, valid_only=True, schema=model_schema)
 
@@ -808,10 +806,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
         self._session_revisions[slot] = revision
         if found is None or (valid_only and found[1] != SessionStatus.VALID):
             return None, revision
-        aad = associated_data("ih_sessions", self.identity_id, slot)
-        model = self.pool.space.hub._open_stored_model(
-            schema or self.pool.service.session_schema(slot), found[0], aad
-        )
+        model = (schema or self.pool.service.session_schema(slot)).model_validate(found[0])
         return model, revision
 
     async def session_with_revision(
@@ -873,7 +868,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
                     "его чтения или с явным expected_revision"
                 )
             expected_revision = self._session_revisions[slot]
-        payload, inferred_expiry, value_fingerprint = self._seal_session_with_expiry(
+        payload, inferred_expiry, value_fingerprint = self._prepare_session(
             session, slot
         )  # до открытия транзакции (T-5)
         if expires_at is None:
@@ -979,23 +974,17 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
                 if inspect.isawaitable(added):
                     await added
 
-    def _seal_session(self, session: BaseModel | Mapping[str, Any], slot: str) -> Any:
-        """Внутренний контракт login-пайплайна: вернуть только sealed payload."""
-        payload, _, _ = self._seal_session_with_expiry(session, slot)
-        return payload
-
-    def _seal_session_with_expiry(
+    def _prepare_session(
         self, session: BaseModel | Mapping[str, Any], slot: str
     ) -> tuple[Any, datetime | None, str]:
         service = self.pool.service
         model = validate_model(
             service.session_schema(slot), service.session_input(slot, session), f"session {slot}"
         )
-        aad = associated_data("ih_sessions", self.identity_id, slot)
         return (
-            self.pool.space.hub._seal_stored_model(model, aad),
+            payload_dict(model),
             service.session_expiry(model),
-            self.pool.space.hub._value_fingerprint(model),
+            hash_payload(model),
         )
 
     async def _write_session(

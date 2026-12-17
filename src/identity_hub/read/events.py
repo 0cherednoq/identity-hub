@@ -10,7 +10,7 @@ from uuid import UUID
 
 from identity_hub._space import SpaceBase
 from identity_hub.errors import NotFound, ValidationFailed
-from identity_hub.events import CATALOG, scrub
+from identity_hub.events import CATALOG, event_data
 from identity_hub.store.base import EventReadFilter, EventReadRow
 
 _SEVERITIES = frozenset({"info", "warning", "critical"})
@@ -109,7 +109,7 @@ def _summary(event_type: str, data: Mapping[str, Any]) -> str:
 
 
 def _item(row: EventReadRow) -> EventItem:
-    data = scrub(row.data)
+    data = event_data(row.data)
     return EventItem(
         event_id=row.event_id,
         type=row.type,

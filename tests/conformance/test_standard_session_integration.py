@@ -78,7 +78,7 @@ def test_nested_filter_rejects_partially_encrypted_profile() -> None:
             filterable_profile=frozenset({"fingerprint.browser"}),
             profile_encrypted=True,
         )
-    assert any("profile_encrypted" in error for error in caught.value.errors)
+    assert "profile_encrypted" in str(caught.value) and "1.x" in str(caught.value)
 
 
 async def test_browser_session_expiry_import_and_nested_pool_filter(

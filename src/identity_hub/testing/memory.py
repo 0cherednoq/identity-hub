@@ -9,28 +9,17 @@ from __future__ import annotations
 
 import asyncio
 import heapq
-import json
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from typing import Any
 from uuid import UUID, uuid4
-
-import pydantic_core
 
 from identity_hub._ids import new_id
 from identity_hub.clock import Clock, SystemClock
-from identity_hub.crypto.envelope import (
-    DecryptionFailed,
-    EncryptedPayload,
-    PlaintextPayload,
-    StoredPayload,
-    associated_data,
-    credential_associated_data,
-)
 from identity_hub.domain.credentials import is_login_candidate
 from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEGACY_FINGERPRINT_VERSION
 from identity_hub.domain.provider_operations import CLAIMABLE as CLAIMABLE_OPERATIONS
@@ -72,8 +61,8 @@ from identity_hub.store.base import (
     NO_LEASE_OPTIONS,
     PICK_DEMOTE_CHUNK,
     UNCLEAN_LEASE_ENDS,
-    UNREADABLE_IMPORT_ITEM,
     AcceptanceRow,
+    AccessCredentialPageRow,
     AttentionChallengeRow,
     AttentionIdentityRow,
     CandidateQuery,
@@ -134,25 +123,22 @@ from identity_hub.store.base import (
     ProxyRow,
     QuotaCharge,
     QuotaWindow,
-    RotationBatch,
     RuntimeServiceRow,
     SearchFilter,
-    SecretConversionBatch,
     ServiceRow,
+    SessionAccessRow,
     SessionHistoryRow,
     SessionMetadataRow,
     SessionWrite,
     SpaceRef,
     Store,
     StoreTx,
-    UnreadableSecret,
     VerificationRow,
     WebhookAttempt,
     WebhookDeliveryRow,
     WebhookEndpointReadRow,
     WebhookEndpointRow,
     YieldRequest,
-    credential_label,
     expiry_reason,
 )
 
@@ -176,7 +162,6 @@ class _IdempotencyRecord:
     result_type: str | None = None
     result_version: int | None = None
     result: dict[str, Any] | None = None
-    fingerprint_key_id: str | None = None  # команда с секретами (D-208)
 
 
 @dataclass(frozen=True)
@@ -186,7 +171,7 @@ class _SessionRecord:
     id: UUID
     identity_id: UUID
     slot: str
-    payload: StoredPayload
+    payload: dict[str, Any] = field(repr=False)
     status: str
     written_by_fencing: int
     expires_at: datetime | None
@@ -209,11 +194,10 @@ class _MemoryState:
     identities: dict[UUID, IdentityRow] = field(default_factory=dict)
     regions: dict[tuple[UUID, str, str], RegionState] = field(default_factory=dict)
     # (identity, kind, name) → (секрет, метаданные): несколько credentials на аккаунт (D-214)
-    credentials: dict[tuple[UUID, str, str], tuple[StoredPayload, CredentialRow]] = field(
+    credentials: dict[tuple[UUID, str, str], tuple[dict[str, Any], CredentialRow]] = field(
         default_factory=dict
     )
     login_retries: dict[UUID, LoginRetryRow] = field(default_factory=dict)
-    profile_secrets: dict[UUID, StoredPayload] = field(default_factory=dict)
     # все записи сессий по id, включая отозванные (история, D-218); текущая запись слота — в session_slots
     sessions: dict[UUID, _SessionRecord] = field(default_factory=dict)
     session_slots: dict[tuple[UUID, str], UUID] = field(default_factory=dict)
@@ -256,7 +240,7 @@ class _MemoryState:
     snapshot_coverage: dict[tuple[UUID, datetime], tuple[datetime, str, bool]] = field(default_factory=dict)
     webhook_endpoints: dict[UUID, WebhookEndpointRow] = field(default_factory=dict)
     webhook_deliveries: dict[int, WebhookDeliveryRow] = field(default_factory=dict)
-    notification_channels: dict[UUID, tuple[NotificationChannelRow, StoredPayload, UUID]] = field(
+    notification_channels: dict[UUID, tuple[NotificationChannelRow, dict[str, Any], UUID]] = field(
         default_factory=dict
     )
     notification_rules: dict[UUID, NotificationRuleRow] = field(default_factory=dict)
@@ -603,8 +587,6 @@ class MemoryTx(StoreTx):
             normalize_version=row.normalize_version,
         )
         self.state.identities[row.id] = identity
-        if row.profile_secret is not None:
-            self.state.profile_secrets[row.id] = row.profile_secret
         return True
 
     async def find_by_refs(self, refs: Sequence[tuple[str, str]]) -> dict[tuple[str, str], tuple[UUID, UUID]]:
@@ -621,7 +603,7 @@ class MemoryTx(StoreTx):
     async def put_credentials(
         self,
         identity_id: UUID,
-        payload: StoredPayload,
+        payload: dict[str, Any],
         *,
         value_fingerprint: str | None = None,
     ) -> None:
@@ -639,7 +621,7 @@ class MemoryTx(StoreTx):
         identity_id: UUID,
         kind: str,
         name: str,
-        payload: StoredPayload,
+        payload: dict[str, Any],
         *,
         public_value: dict[str, Any] | None = None,
         expires_at: datetime | None = None,
@@ -669,9 +651,7 @@ class MemoryTx(StoreTx):
             same_value = (
                 previous.value_fingerprint == value_fingerprint
                 if value_fingerprint is not None
-                else previous.value_fingerprint is None
-                and isinstance(payload, PlaintextPayload)
-                and previous_payload == payload
+                else previous.value_fingerprint is None and previous_payload == payload
             )
             row = replace(
                 previous,
@@ -691,7 +671,7 @@ class MemoryTx(StoreTx):
 
     async def get_credential(
         self, identity_id: UUID, kind: str, name: str
-    ) -> tuple[StoredPayload, CredentialRow] | None:
+    ) -> tuple[dict[str, Any], CredentialRow] | None:
         if self._own(identity_id) is None:
             return None
         found = self.state.credentials.get((identity_id, kind, name))
@@ -706,6 +686,67 @@ class MemoryTx(StoreTx):
         row = replace(found[1], lifecycle=lifecycle, revision=found[1].revision + 1, updated_at=self._now)
         self.state.credentials[(identity_id, kind, name)] = (found[0], row)
         return row
+
+    async def access_credentials_page(self, ids: Sequence[UUID]) -> dict[UUID, AccessCredentialPageRow]:
+        grouped: dict[UUID, list[tuple[CredentialRow, dict[str, Any]]]] = {
+            identity_id: [] for identity_id in ids if self._own(identity_id) is not None
+        }
+        for (identity_id, _, _), (value, row) in self.state.credentials.items():
+            if identity_id in grouped and row.lifecycle != "revoked":
+                grouped[identity_id].append((row, value))
+
+        def priority(item: tuple[CredentialRow, dict[str, Any]]) -> tuple[int, bool, datetime, UUID]:
+            row = item[0]
+            usable = is_login_candidate(row.lifecycle, row.expires_at, row.last_rejected_at, self._now)
+            rank = (0 if row.last_verified_at is not None else 1) if usable else 2
+            return rank, row.name != "default", row.created_at, row.id
+
+        return {
+            identity_id: AccessCredentialPageRow(
+                self.state.identities[identity_id].service,
+                self._now,
+                len(records),
+                deepcopy(
+                    min((item for item in records if item[0].kind == "default"), key=priority, default=None)
+                ),
+            )
+            for identity_id, records in grouped.items()
+        }
+
+    async def access_credential_values(self, identity_id: UUID) -> list[tuple[CredentialRow, dict[str, Any]]]:
+        if self._own(identity_id) is None:
+            return []
+        return [
+            deepcopy((row, value))
+            for (owner, _, _), (value, row) in sorted(self.state.credentials.items())
+            if owner == identity_id
+        ]
+
+    async def access_sessions(
+        self, ids: Sequence[UUID], *, include_values: bool
+    ) -> dict[UUID, list[SessionAccessRow]]:
+        owners = {identity_id for identity_id in ids if self._own(identity_id) is not None}
+        records = (
+            row
+            for row in self.state.sessions.values()
+            if row.identity_id in owners and (include_values or row.status != SessionStatus.REVOKED)
+        )
+        result: dict[UUID, list[SessionAccessRow]] = defaultdict(list)
+        for row in sorted(records, key=lambda row: (row.slot, row.created_at, row.id)):
+            cookies = row.payload.get("cookies")
+            result[row.identity_id].append(
+                SessionAccessRow(
+                    row.id,
+                    row.slot,
+                    row.status,
+                    row.expires_at,
+                    row.last_verified_at,
+                    row.last_rejected_at,
+                    len(cookies) if isinstance(cookies, list) else 0,
+                    deepcopy(row.payload) if include_values else None,
+                )
+            )
+        return result
 
     async def list_credentials(self, identity_id: UUID) -> list[CredentialRow]:
         if self._own(identity_id) is None:
@@ -783,7 +824,7 @@ class MemoryTx(StoreTx):
         self,
         identity_id: UUID,
         slot: str,
-        payload: StoredPayload,
+        payload: dict[str, Any],
         *,
         fencing: int,
         expires_at: datetime | None = None,
@@ -905,17 +946,6 @@ class MemoryTx(StoreTx):
         self.state.link_times[key] = self._now
         return True
 
-    async def get_profile_secret(self, identity_id: UUID) -> StoredPayload | None:
-        return self.state.profile_secrets.get(identity_id) if self._own(identity_id) else None
-
-    async def set_profile_secret(self, identity_id: UUID, payload: StoredPayload | None) -> None:
-        if self._own(identity_id) is None:
-            return
-        if payload is None:
-            self.state.profile_secrets.pop(identity_id, None)
-        else:
-            self.state.profile_secrets[identity_id] = payload
-
     async def incoming_links(self, identity_id: UUID) -> list[tuple[UUID, str]]:
         return [
             (source, role) for (source, role), target in self.state.links.items() if target == identity_id
@@ -942,7 +972,6 @@ class MemoryTx(StoreTx):
                 )
         for credential_key in [key for key in self.state.credentials if key[0] == identity_id]:
             del self.state.credentials[credential_key]
-        self.state.profile_secrets.pop(identity_id, None)
         bound = self.state.bindings.pop(identity_id, None)
         self.state.binding_times.pop(identity_id, None)
         self.state.binding_allocations.pop(identity_id, None)
@@ -1613,7 +1642,7 @@ class MemoryTx(StoreTx):
                 (old.fingerprint_version == LEGACY_FINGERPRINT_VERSION and request.allow_legacy)
                 or (
                     old.fingerprint_version != LEGACY_FINGERPRINT_VERSION
-                    and old.fingerprint == request.fingerprint_for(old.fingerprint_key_id)
+                    and old.fingerprint == request.fingerprint
                 )
             )
             if not same:
@@ -1635,7 +1664,6 @@ class MemoryTx(StoreTx):
             operation=request.operation,
             fingerprint_version=FINGERPRINT_VERSION,
             fingerprint=request.fingerprint,
-            fingerprint_key_id=request.fingerprint_key_id,
             attempt=attempt,
             created_at=self._now if old is None or expired else old.created_at,
             expires_at=self._now + request.ttl,
@@ -1687,7 +1715,7 @@ class MemoryTx(StoreTx):
     async def insert_proxy(self, row: NewProxy) -> tuple[UUID, bool]:
         if await self.proxy_group(row.pool) is None:
             await self.proxy_store_group(ProxyGroupRow(self.space.id, row.pool))
-        known = await self.proxy_by_fingerprint([row.fingerprint, *row.aliases])
+        known = await self.proxy_by_fingerprint([row.fingerprint])
         if known is not None:
             return known, False
         proxy = ProxyRow(
@@ -1710,7 +1738,6 @@ class MemoryTx(StoreTx):
             max_identities=row.max_identities,
             created_at=self._now,
             secret=row.secret,
-            fingerprint_key_id=row.fingerprint_key_id,
         )
         self.state.proxies[row.id] = proxy
         self.state.proxy_load[row.id] = 0
@@ -2057,24 +2084,12 @@ class MemoryTx(StoreTx):
         )
         return found[0] if found else None
 
-    async def set_proxy_secret(
-        self, proxy_id: UUID, fingerprint: str, secret: StoredPayload, *, fingerprint_key_id: str | None
-    ) -> bool:
+    async def set_proxy_secret(self, proxy_id: UUID, fingerprint: str, secret: dict[str, Any]) -> bool:
         await validate_proxy_change(self, proxy_id, {"credentials": True})
         row = await self.get_proxy(proxy_id)
         if row is None:
             return False
-        self.state.proxies[proxy_id] = replace(
-            row, fingerprint=fingerprint, fingerprint_key_id=fingerprint_key_id, secret=secret
-        )
-        return True
-
-    async def set_proxy_fingerprint(self, proxy_id: UUID, fingerprint: str, key_id: str | None) -> bool:
-        row = await self.get_proxy(proxy_id)
-        taken = await self.proxy_by_fingerprint([fingerprint])
-        if row is None or (taken is not None and taken != proxy_id):
-            return False
-        self.state.proxies[proxy_id] = replace(row, fingerprint=fingerprint, fingerprint_key_id=key_id)
+        self.state.proxies[proxy_id] = replace(row, fingerprint=fingerprint, secret=secret)
         return True
 
     async def unbind_identity(self, identity_id: UUID) -> UUID | None:
@@ -2473,7 +2488,7 @@ class MemoryTx(StoreTx):
         return self.state.verifications.get((identity_id, factor)) if self._own(identity_id) else None
 
     async def save_verification(
-        self, identity_id: UUID, factor: str, values: dict[str, Any], evidence: StoredPayload | None = None
+        self, identity_id: UUID, factor: str, values: dict[str, Any], evidence: dict[str, Any] | None = None
     ) -> None:
         if self._own(identity_id) is None:
             return
@@ -3161,7 +3176,7 @@ class MemoryTx(StoreTx):
         identity_id: UUID,
         kind: str,
         hint: str,
-        context: StoredPayload,
+        context: dict[str, Any],
         expires_at: datetime | None,
     ) -> bool:
         if self._own(identity_id) is None or await self.open_challenge_of(identity_id) is not None:
@@ -3172,8 +3187,6 @@ class MemoryTx(StoreTx):
             kind,
             hint,
             context,
-            None,
-            None,
             None,
             self._now,
             expires_at,
@@ -3203,19 +3216,14 @@ class MemoryTx(StoreTx):
     async def answer_challenge(
         self,
         challenge_id: UUID,
-        nonce: bytes | None = None,
-        ciphertext: bytes | None = None,
-        *,
-        plaintext: str | None = None,
+        answer: str,
     ) -> bool:
         row = await self.get_challenge(challenge_id)
         if row is None or row.resolved_at is not None:
             return False
         self.state.challenges[challenge_id] = replace(
             row,
-            answer_nonce=nonce,
-            answer_ciphertext=ciphertext,
-            answer_payload=plaintext,
+            answer_payload=answer,
             answered_at=self._now,
         )
         return True
@@ -3224,9 +3232,7 @@ class MemoryTx(StoreTx):
         row = await self.get_challenge(challenge_id)
         if row is None or row.resolved_at is not None:
             return False
-        self.state.challenges[challenge_id] = replace(
-            row, resolved_at=self._now, answer_nonce=None, answer_ciphertext=None, answer_payload=None
-        )
+        self.state.challenges[challenge_id] = replace(row, resolved_at=self._now, answer_payload=None)
         return True
 
     async def expired_challenges(self, limit: int) -> list[ChallengeRow]:
@@ -3240,15 +3246,17 @@ class MemoryTx(StoreTx):
         ]
         return sorted(rows, key=lambda row: row.expires_at or self._now)[:limit]
 
-    async def get_credentials(self, identity_id: UUID) -> StoredPayload | None:
+    async def get_credentials(self, identity_id: UUID) -> dict[str, Any] | None:
         found = await self.get_credential(identity_id, "default", "default")
         return found[0] if found is not None else None
 
-    async def get_session(self, identity_id: UUID, slot: str) -> tuple[StoredPayload, str] | None:
+    async def get_session(self, identity_id: UUID, slot: str) -> tuple[dict[str, Any], str] | None:
         record = self._current_session(identity_id, slot) if self._own(identity_id) else None
         return (record.payload, record.status) if record is not None else None
 
-    async def get_session_record(self, identity_id: UUID, slot: str) -> tuple[StoredPayload, str, int] | None:
+    async def get_session_record(
+        self, identity_id: UUID, slot: str
+    ) -> tuple[dict[str, Any], str, int] | None:
         record = self._current_session(identity_id, slot) if self._own(identity_id) else None
         return (record.payload, record.status, record.revision) if record is not None else None
 
@@ -3308,7 +3316,7 @@ class MemoryTx(StoreTx):
         row = self.state.webhook_endpoints.get(endpoint_id)
         return row if row is not None and row.space_id == self.space.id else None
 
-    async def update_webhook_secret(self, endpoint_id: UUID, secret: StoredPayload) -> bool:
+    async def update_webhook_secret(self, endpoint_id: UUID, secret: dict[str, Any]) -> bool:
         row = await self.get_webhook_endpoint(endpoint_id)
         if row is None:
             return False
@@ -3465,7 +3473,7 @@ class MemoryTx(StoreTx):
         return NotificationChannelSecretRow(channel.id, deepcopy(channel.config), secret)
 
     async def update_notification_channel(
-        self, channel_id: UUID, values: dict[str, Any], secret: StoredPayload | None
+        self, channel_id: UUID, values: dict[str, Any], secret: dict[str, Any] | None
     ) -> bool:
         item = self.state.notification_channels.get(channel_id)
         if item is None:
@@ -3475,7 +3483,7 @@ class MemoryTx(StoreTx):
             return False
         self.state.notification_channels[channel_id] = (
             replace(channel, **values),
-            secret or old_secret,
+            old_secret if secret is None else secret,
             space_id,
         )
         return True
@@ -3724,17 +3732,11 @@ class MemoryTx(StoreTx):
             if item_run == run_id and item["state"] in {"pending", "running"}
         ]
         running = [item for item in open_items if item["state"] == "running"]
-        unreadable_keys = {
-            key
-            for key, item in self.state.import_items.items()
-            if key[0] == run_id and item.get("error_code") == UNREADABLE_IMPORT_ITEM
-        }
         terminal = None
         if run.cancel_requested_at is not None and not running:
             terminal = "cancelled"
         elif not open_items:
-            # нерасшифрованные записи — не «успех»: прогон failed, сами записи остаются (R2-S09)
-            terminal = "failed" if unreadable_keys else "succeeded"
+            terminal = "succeeded"
         row = replace(
             run,
             state=terminal or run.state,
@@ -3749,8 +3751,7 @@ class MemoryTx(StoreTx):
         )
         self.state.import_runs[run_id] = row
         if terminal:
-            keep = unreadable_keys if terminal == "failed" else set()
-            for key in [key for key in self.state.import_items if key[0] == run_id and key not in keep]:
+            for key in [key for key in self.state.import_items if key[0] == run_id]:
                 del self.state.import_items[key]
         return deepcopy(row)
 
@@ -4268,6 +4269,9 @@ class MemoryStore(Store):
             if idempotency_key is not None:
                 for row in self._state.runtime_services.values():
                     if row.idempotency_key == idempotency_key:
+                        if row.idempotency_fingerprint is None:
+                            row = replace(row, idempotency_fingerprint=fingerprint)
+                            self._state.runtime_services[row.name] = row
                         return deepcopy(row), False
             existing = self._state.runtime_services.get(definition.name)
             if existing is not None:
@@ -5064,21 +5068,6 @@ class MemoryStore(Store):
                 result[name] = len(rollup_keys)
             return result
 
-    async def stale_proxy_fingerprints(
-        self, active_key_id: str, limit: int, after: UUID | None
-    ) -> list[tuple[str, ProxyRow]]:
-        async with self._lock:
-            spaces = {space.id: space.slug for space in self._state.spaces.values()}
-            rows = sorted(
-                (
-                    row
-                    for row in self._state.proxies.values()
-                    if row.fingerprint_key_id != active_key_id and (after is None or row.id > after)
-                ),
-                key=lambda row: row.id,
-            )
-            return [(spaces[row.space_id], row) for row in rows[:limit]]
-
     async def renew_leases(self, tokens: Sequence[UUID], ttl_seconds: float) -> dict[UUID, LeaseRenewal]:
         async with self._lock:
             now = self.clock.now()
@@ -5221,262 +5210,6 @@ class MemoryStore(Store):
                 )
             return issues
 
-    def _rotation_views(self) -> dict[str, tuple[Any, Callable[[Any], bytes]]]:
-        state = self._state
-        return {
-            "credentials": (
-                _PayloadView(state.credentials, 0),
-                lambda key: credential_associated_data(key[0], key[1], key[2]),
-            ),
-            "sessions": (
-                _AttributePayloadView(state.sessions, "payload"),
-                lambda key: associated_data(
-                    "ih_sessions", state.sessions[key].identity_id, state.sessions[key].slot
-                ),
-            ),
-            "challenges": (
-                _AttributePayloadView(state.challenges, "context"),
-                lambda key: associated_data("ih_challenges", state.challenges[key].identity_id, str(key)),
-            ),
-            "verifications": (
-                _AttributePayloadView(state.verifications, "evidence", skip_none=True),
-                lambda key: associated_data("ih_verifications", key[0], key[1]),
-            ),
-            "proxies": (
-                _AttributePayloadView(state.proxies, "secret"),
-                lambda key: associated_data("ih_proxies", key),
-            ),
-            "webhooks": (
-                _AttributePayloadView(state.webhook_endpoints, "secret"),
-                lambda key: associated_data("ih_webhook_endpoints", key),
-            ),
-            "notification_channels": (
-                _PayloadView(state.notification_channels, 1),
-                lambda key: associated_data("ih_notification_channels", key),
-            ),
-            "profiles": (
-                state.profile_secrets,
-                lambda key: associated_data("ih_identities", key, "profile"),
-            ),
-            "import_items": (
-                _ItemPayloadView(state.import_items, "payload"),
-                lambda key: associated_data("ih_import_items", key[0], str(key[1])),
-            ),
-        }
-
-    async def rotate_key(
-        self, envelope: Any, *, table: str, limit: int, after: tuple[Any, ...] | None = None
-    ) -> RotationBatch:
-        active = envelope.active_key_id
-        size = max(1, limit)
-        async with self._lock:
-            view, aad = self._rotation_views()[table]
-            stale = sorted(
-                (
-                    (_rotation_cursor(key), key, payload)
-                    for key, payload in list(view.items())
-                    if isinstance(payload, EncryptedPayload) and payload.key_id != active
-                ),
-                key=lambda item: item[0],
-            )
-            page = [item for item in stale if after is None or item[0] > after][:size]
-            rotated = 0
-            unreadable: list[UnreadableSecret] = []
-            for cursor, key, payload in page:
-                try:
-                    view[key] = envelope.rewrap(payload, aad(key), upgrade=table != "challenges")
-                except DecryptionFailed:
-                    if table == "credentials":
-                        label = credential_label(*key)
-                    elif table == "sessions":
-                        record = self._state.sessions[key]
-                        label = f"{record.identity_id}/{record.slot}"
-                    else:
-                        label = "/".join(cursor)
-                    unreadable.append(UnreadableSecret(table, label))
-                    continue
-                rotated += 1
-        last = page[-1][0] if len(page) >= size else None
-        return RotationBatch(rotated, tuple(unreadable), last)
-
-    async def rekey_secret_value_fingerprints(
-        self,
-        envelope: Any,
-        fingerprints: Any,
-        *,
-        table: str,
-        limit: int,
-        after: tuple[Any, ...] | None = None,
-    ) -> RotationBatch:
-        if table not in {"credentials", "sessions"}:
-            raise ValidationFailed("value fingerprints exist only for credentials and sessions")
-        size = max(1, limit)
-        async with self._lock:
-            entries: list[tuple[tuple[str, ...], Any, StoredPayload, Any]]
-            if table == "credentials":
-                entries = [
-                    (_rotation_cursor(key), key, payload, row)
-                    for key, (payload, row) in self._state.credentials.items()
-                ]
-            else:
-                entries = [
-                    (_rotation_cursor(key), key, row.payload, row)
-                    for key, row in self._state.sessions.items()
-                ]
-            page = [entry for entry in sorted(entries) if after is None or entry[0] > after][:size]
-            updated = 0
-            unreadable: list[UnreadableSecret] = []
-            for _cursor, key, payload, row in page:
-                aad = (
-                    credential_associated_data(row.identity_id, row.kind, row.name)
-                    if table == "credentials"
-                    else associated_data("ih_sessions", row.identity_id, row.slot)
-                )
-                try:
-                    value = (
-                        payload.value
-                        if isinstance(payload, PlaintextPayload)
-                        else envelope.open_json(payload, aad)
-                    )
-                except DecryptionFailed:
-                    label = (
-                        credential_label(row.identity_id, row.kind, row.name)
-                        if table == "credentials"
-                        else f"{row.identity_id}/{row.slot}"
-                    )
-                    unreadable.append(UnreadableSecret(table, label))
-                    continue
-                canonical = json.dumps(
-                    pydantic_core.to_jsonable_python(value),
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                )
-                fingerprint = fingerprints.tag(canonical)
-                if row.value_fingerprint == fingerprint:
-                    continue
-                if table == "credentials":
-                    self._state.credentials[key] = (payload, replace(row, value_fingerprint=fingerprint))
-                else:
-                    self._state.sessions[key] = replace(row, value_fingerprint=fingerprint)
-                updated += 1
-        last = page[-1][0] if len(page) >= size else None
-        return RotationBatch(updated, tuple(unreadable), last)
-
-    async def inactive_key_usage(self, active: str) -> dict[str, dict[str, int]]:
-        usage: dict[str, dict[str, int]] = {}
-        async with self._lock:
-            for name, (view, _aad) in self._rotation_views().items():
-                counts: dict[str, int] = defaultdict(int)
-                for _key, payload in list(view.items()):
-                    if isinstance(payload, EncryptedPayload) and payload.key_id != active:
-                        counts[payload.key_id] += 1
-                if counts:
-                    usage[name] = dict(counts)
-        return usage
-
-    async def convert_secret_storage(
-        self,
-        envelope: Any,
-        *,
-        table: str,
-        to: str,
-        limit: int,
-        space: str | None = None,
-    ) -> SecretConversionBatch:
-        async with self._lock:
-            slug_by_space = {ref.id: ref.slug for ref in self._state.spaces.values()}
-            pending: list[tuple[Any, StoredPayload, str]] = []
-            view, aad_of = self._rotation_views()[table]
-            rows = sorted(view.items(), key=lambda item: _rotation_cursor(item[0]))
-            for key, payload in rows:
-                space_id = self._secret_space_id(table, key)
-                slug = slug_by_space[space_id]
-                if space is not None and slug != space:
-                    continue
-                if (to == "plaintext") != isinstance(payload, EncryptedPayload):
-                    continue
-                converted = self._converted_payload(envelope, payload, aad_of(key), to)
-                pending.append((key, converted, slug))
-                if len(pending) == limit:
-                    break
-            for key, payload, _slug in pending:
-                if table == "challenges":
-                    row = self._state.challenges[key]
-                    aad = aad_of(key)
-                    if isinstance(row.context, EncryptedPayload) and row.answer_ciphertext is not None:
-                        answer = envelope.open_sibling(
-                            row.context, aad, row.answer_nonce, row.answer_ciphertext, "answer"
-                        ).decode()
-                        row = replace(
-                            row,
-                            answer_nonce=None,
-                            answer_ciphertext=None,
-                            answer_payload=answer,
-                        )
-                    elif isinstance(row.context, PlaintextPayload) and row.answer_payload is not None:
-                        assert isinstance(payload, EncryptedPayload)
-                        nonce, ciphertext = envelope.seal_sibling(
-                            payload, aad, row.answer_payload.encode(), "answer"
-                        )
-                        row = replace(
-                            row,
-                            answer_nonce=nonce,
-                            answer_ciphertext=ciphertext,
-                            answer_payload=None,
-                        )
-                    self._state.challenges[key] = row
-                view[key] = payload
-            counts: dict[str, int] = defaultdict(int)
-            for _key, _payload, slug in pending:
-                counts[slug] += 1
-            return SecretConversionBatch(len(pending), dict(counts))
-
-    @staticmethod
-    def _converted_payload(envelope: Any, payload: StoredPayload, aad: bytes, to: str) -> StoredPayload:
-        if to == "plaintext":
-            assert isinstance(payload, EncryptedPayload)
-            value = envelope.open_json(payload, aad)
-            if not isinstance(value, dict):
-                raise ValidationFailed("секрет должен быть JSON-объектом")
-            return PlaintextPayload(value)
-        assert isinstance(payload, PlaintextPayload)
-        return cast(EncryptedPayload, envelope.seal(pydantic_core.to_json(payload.value), aad))
-
-    async def plaintext_secret_counts(self, *, space: str | None = None) -> dict[str, int]:
-        async with self._lock:
-            space_ids = {ref.id for ref in self._state.spaces.values() if space is None or ref.slug == space}
-            counts = {
-                table: sum(
-                    isinstance(payload, PlaintextPayload) and self._secret_space_id(table, key) in space_ids
-                    for key, payload in view.items()
-                )
-                for table, (view, _aad) in self._rotation_views().items()
-            }
-        return {name: count for name, count in counts.items() if count}
-
-    def _secret_space_id(self, table: str, key: Any) -> UUID:
-        state = self._state
-        if table == "credentials":
-            return state.identities[state.credentials[key][1].identity_id].space_id
-        if table == "sessions":
-            return state.identities[state.sessions[key].identity_id].space_id
-        if table == "challenges":
-            return state.identities[state.challenges[key].identity_id].space_id
-        if table == "verifications":
-            return state.identities[key[0]].space_id
-        if table == "proxies":
-            return state.proxies[key].space_id
-        if table == "webhooks":
-            return state.webhook_endpoints[key].space_id
-        if table == "notification_channels":
-            return state.notification_channels[key][2]
-        if table == "profiles":
-            return state.identities[key].space_id
-        if table == "import_items":
-            return state.import_runs[key[0]].space_id
-        raise ValidationFailed(f"unknown secret table: {table}")
-
     async def metrics_snapshot(self, slugs: frozenset[str] | None = None) -> MetricsSnapshot:
         async with self._lock:
             external_ids = [event.id for event, _, external in self._state.events if external]
@@ -5538,54 +5271,3 @@ class MemoryStore(Store):
                     "notifications": any(row.get("error") is not None for row in notification_rows),
                 },
             )
-
-
-def _rotation_cursor(key: Any) -> tuple[str, ...]:
-    """Первичный ключ записи как кортеж строк: порядок обхода и идентификатор в отчёте ротации."""
-    return tuple(str(part) for part in (key if isinstance(key, tuple) else (key,)))
-
-
-class _ItemPayloadView:
-    """Изменяемое представление payload внутри записей-словарей (элементы импорта)."""
-
-    def __init__(self, source: dict[Any, dict[str, Any]], field_name: str) -> None:
-        self.source = source
-        self.field_name = field_name
-
-    def items(self) -> list[tuple[Any, StoredPayload]]:
-        return [(key, row[self.field_name]) for key, row in self.source.items()]
-
-    def __setitem__(self, key: Any, value: StoredPayload) -> None:
-        self.source[key][self.field_name] = value
-
-
-class _PayloadView:
-    """Минимальное изменяемое отображение payload внутри tuple-записей для rotate_key."""
-
-    def __init__(self, source: dict[Any, tuple[Any, ...]], index: int) -> None:
-        self.source = source
-        self.index = index
-
-    def items(self) -> list[tuple[Any, StoredPayload]]:
-        return [(key, row[self.index]) for key, row in self.source.items()]
-
-    def __setitem__(self, key: Any, value: StoredPayload) -> None:
-        row = list(self.source[key])
-        row[self.index] = value
-        self.source[key] = tuple(row)
-
-
-class _AttributePayloadView:
-    """Изменяемое представление dataclass-поля с зашифрованным payload."""
-
-    def __init__(self, source: dict[Any, Any], attribute: str, *, skip_none: bool = False) -> None:
-        self.source = source
-        self.attribute = attribute
-        self.skip_none = skip_none
-
-    def items(self) -> list[tuple[Any, StoredPayload]]:
-        rows = [(key, getattr(row, self.attribute)) for key, row in self.source.items()]
-        return [(key, value) for key, value in rows if value is not None]
-
-    def __setitem__(self, key: Any, value: StoredPayload) -> None:
-        self.source[key] = replace(self.source[key], **{self.attribute: value})

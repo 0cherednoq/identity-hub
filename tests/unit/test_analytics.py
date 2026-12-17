@@ -7,7 +7,6 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from identity_hub.clock import FakeClock
-from identity_hub.crypto import StaticSecretsProvider
 from identity_hub.enums import Severity
 from identity_hub.errors import ValidationFailed
 from identity_hub.events import Event
@@ -22,12 +21,10 @@ def _hub() -> tuple[IdentityHub, MemoryStore]:
     clock = FakeClock(datetime(2026, 2, 15, 12, tzinfo=UTC))
     store = MemoryStore(clock)
     hub = IdentityHub(
-        secrets=StaticSecretsProvider({"test": b"0123456789abcdef0123456789abcdef"}, "test"),
         services=[FAKE_EXCHANGE],
         store=store,
         clock=clock,
         timezone="Europe/Berlin",
-        strict_events=True,
     )
     return hub, store
 

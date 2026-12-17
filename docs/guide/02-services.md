@@ -48,7 +48,6 @@ class BrowserCheckerTemplate:
 
 hub = IdentityHub(
     sessionmaker=sessions,
-    secrets=secrets,
     service_templates=[BrowserCheckerTemplate()],
 )
 await hub.start()
@@ -138,15 +137,16 @@ TELEGRAM = Service(
 | Поле | По умолчанию | Назначение |
 |---|---|---|
 | `name`, `title` | обязательны | Имя (идентификатор) и заголовок для админки |
-| `credentials` | пустая модель | Схема данных для входа: пароль, телефон, API-ключи. По умолчанию шифруется; режим хранения задаёт хаб. |
-| `session` | пустая модель | Схема сессии одного слота: токен, cookie, auth_key. По умолчанию шифруется; режим хранения задаёт хаб. |
+| `credentials` | пустая модель | Схема данных для входа: пароль, телефон, API-ключи. |
+| `session` | пустая модель | Схема сессии одного слота: токен, cookie, auth_key. |
 | `session_slots` | `{}` | Схемы отдельных слотов (`{"api": TokenSession}`); остальные слоты используют `session`. |
 | `session_auth_cookies` | `∅` | Имена cookie, по минимальному сроку которых автоматически задаётся `expires_at` у `BrowserSession`. |
-| `profile` | пустая модель | Персона аккаунта: имя, страна, пол, возраст. Хранится открыто (или частично шифруется). |
+| `profile` | пустая модель | Персона аккаунта: имя, страна, пол, возраст. Хранится открыто. |
 | `attributes` | пустая модель | Технические параметры: device_id, user-agent, версия приложения. Открыто. |
 | `filterable_profile` | `∅` | Поля профиля для фильтра пулов, включая вложенные пути (`country`, `fingerprint.browser`) |
 | `searchable_profile` | `∅` | Поля профиля, попадающие в полнотекстовый поиск |
-| `profile_encrypted` | `False` | Шифровать профиль; открытыми остаются только `filterable_profile` |
+| `login_field` | `None` | Имя поля схемы credentials для логина в списке доступов |
+| `password_field` | `None` | Имя поля схемы credentials для пароля в списке доступов |
 | `operations` | `{}` | Виды операций и их правила допуска и квоты → [лимиты](08-limits.md) |
 | `throttles` | `{}` | Именованные GCRA-лимиты частоты запросов → [лимиты](08-limits.md#троттлинг-частоты) |
 | `max_holders` | `1` | Сколько воркеров могут держать аккаунт одновременно: `None` (без лимита) или `N` — для платформ, где сессией пользуются несколько процессов (обычный случай); `1` — где сессия живёт в одном месте, как в Telegram. Умолчание `1` — безопасное, а не рекомендуемое → [аренда](07-leases.md#несколько-держателей-одного-аккаунта) |
@@ -163,11 +163,6 @@ TELEGRAM = Service(
 | `disable_rejected_credentials` | `False` | Сразу переводить отмеченную адаптером отклонённую пару credentials в `disabled` |
 
 Пустая модель запрещает лишние поля: если сервис не объявил `session`, передать сессию нельзя.
-
-Формат хранения выбирается на уровне процесса, не сервиса:
-`IdentityHub(..., secret_storage="encrypted" | "plaintext")`. Значение по умолчанию —
-`plaintext`; смешанная база читается независимо от настройки процесса. Подробности, SQL и
-перевод существующих строк — в разделе [Секреты](03-accounts.md#секреты).
 
 Разные виды авторизации одного аккаунта можно типизировать независимо:
 
@@ -233,8 +228,7 @@ SHOP = Service(
 `session_auth_cookies` применяется при регистрации, импорте, `lease.save_session()` и
 `secrets.replace_session()`. Если передан свой `expires_at`, он имеет приоритет. Сессионная
 auth-cookie или отсутствие подходящих cookie оставляет срок пустым. Вложенный фильтр задаётся
-так: `pool.lease(profile={"fingerprint.browser": "chrome"})`. Для `profile_encrypted=True`
-используйте плоское открытое поле: частичное раскрытие вложенной модели не поддерживается.
+так: `pool.lease(profile={"fingerprint.browser": "chrome"})`.
 
 | Модель и формат | Выгрузка / загрузка | Явные потери |
 |---|---|---|
@@ -359,7 +353,7 @@ TELEGRAM = Service(
 ## Регистрация в хабе и изменение сервиса
 
 ```python
-hub = IdentityHub(sessionmaker=sessions, secrets=EnvSecretsProvider(), services=[TELEGRAM, MAIL])
+hub = IdentityHub(sessionmaker=sessions, services=[TELEGRAM, MAIL])
 await hub.start()   # upsert имён сервисов в БД — вызвать до первой регистрации аккаунта
 ```
 

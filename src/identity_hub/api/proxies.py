@@ -257,14 +257,9 @@ class Proxies(Namespace):
         """Политика здоровья прокси хаба: пороги ошибок, backoff перепроверки."""
         return self._space._proxy_health
 
-    async def url(self, proxy_id: UUID, *, actor: str, reason: str) -> str:
-        """URL с логином и паролем — только для своего сетевого клиента, не для логов и UI.
-
-        Раскрытие аудируется: событие `proxy.secret.revealed` пишется в той же транзакции.
-        """
-        return await self._space._proxy_url(proxy_id, actor=actor, reason=reason)
-
-    # ------------------------------------------------------------------ создание
+    async def url(self, proxy_id: UUID, *, actor: str | None = None, reason: str | None = None) -> str:
+        """URL прокси. Параметры actor и reason сохранены на время перехода."""
+        return await self._space._proxy_url(proxy_id)
 
     async def create(
         self,

@@ -5,7 +5,6 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from identity_hub.clock import FakeClock
-from identity_hub.crypto import StaticSecretsProvider
 from identity_hub.hub import IdentityHub
 from identity_hub.importing import ImportRecord, ImportRunner
 from identity_hub.testing import MemoryStore
@@ -16,17 +15,15 @@ from tests.fixtures.services import FAKE_TG
 async def import_hub() -> IdentityHub:
     clock = FakeClock(datetime(2026, 1, 1, tzinfo=UTC))
     hub = IdentityHub(
-        secrets=StaticSecretsProvider({"k1": b"1" * 32}, "k1"),
         services=[FAKE_TG],
         store=MemoryStore(clock),
         clock=clock,
-        strict_events=True,
     )
     await hub.start()
     return hub
 
 
-async def test_staged_import_finishes_and_removes_encrypted_payloads(import_hub: IdentityHub) -> None:
+async def test_staged_import_finishes_and_removes_payloads(import_hub: IdentityHub) -> None:
     space = import_hub.space("jobs", create=True)
     run_id = await space.imports.stage(
         service="fake_tg",

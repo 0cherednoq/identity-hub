@@ -1,8 +1,8 @@
-"""`space.secrets` — секреты identity вне аренды: метаданные, замена и раскрытие с аудитом."""
+"""`space.secrets` — секреты identity вне аренды: метаданные, чтение и замена."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -16,6 +16,7 @@ from identity_hub.errors import ValidationFailed
 from identity_hub.read.cards import Credential
 
 if TYPE_CHECKING:
+    from identity_hub.read.access import AccessDetail, AccessSummary
     from identity_hub.read.cards import AccessCard
 
 __all__ = ["Credential", "SecretRef", "Secrets"]
@@ -30,7 +31,6 @@ class SecretRef:
     key: str = ""
 
     CREDENTIALS: ClassVar[SecretRef]
-    PROFILE: ClassVar[SecretRef]
 
     @classmethod
     def session(cls, slot: str = "default") -> SecretRef:
@@ -51,7 +51,7 @@ class SecretRef:
 
     @classmethod
     def parse(cls, value: SecretRef | str) -> SecretRef:
-        """Строковая форма `credentials`, `session[:slot]`, `profile`, `evidence:<factor>`."""
+        """Строковая форма `credentials`, `session[:slot]`, `evidence:<factor>`."""
         if isinstance(value, SecretRef):
             return value
         kind, _, key = value.partition(":")
@@ -62,7 +62,6 @@ class SecretRef:
 
 
 SecretRef.CREDENTIALS = SecretRef("credentials")
-SecretRef.PROFILE = SecretRef("profile")
 
 
 class Secrets(Namespace):
@@ -70,20 +69,28 @@ class Secrets(Namespace):
 
     __slots__ = ()
 
+    async def access_page(self, ids: Sequence[UUID]) -> dict[UUID, AccessSummary]:
+        """Доступы и сведения о текущих сессиях для страницы до 500 аккаунтов."""
+        return await self._space._access_page(ids)
+
+    async def access(self, identity_id: UUID) -> AccessDetail:
+        """Все записи credentials и сессий аккаунта со значениями и состоянием."""
+        return await self._space._access_detail(identity_id)
+
     async def describe(self, identity_id: UUID) -> AccessCard:
         """Метаданные credentials и сессий (есть ли, версия, срок, статус) — без значений."""
         return await self._space._access_card(identity_id)
 
     async def reveal(
-        self, identity_id: UUID, secret: SecretRef | str, *, actor: str, reason: str
+        self,
+        identity_id: UUID,
+        secret: SecretRef | str,
+        *,
+        actor: str | None = None,
+        reason: str | None = None,
     ) -> dict[str, Any]:
-        """Раскрыть секрет; событие `identity.secret.revealed` пишется в той же транзакции.
-
-        `actor` и `reason` обязательны и непусты: раскрытие без автора и причины не аудируется.
-        """
-        return await self._space._reveal_secret(
-            identity_id, str(SecretRef.parse(secret)), actor=actor, reason=reason
-        )
+        """Прочитать значение доступа. Параметры actor и reason сохранены на время перехода."""
+        return await self._space._reveal_secret(identity_id, str(SecretRef.parse(secret)))
 
     async def replace_credentials(
         self,
@@ -95,10 +102,10 @@ class Secrets(Namespace):
         idempotency_key: str | None = None,
         reset_auth: bool = False,
     ) -> None:
-        """Заменить credentials целиком (валидация схемой сервиса, шифрование до транзакции).
+        """Заменить credentials целиком (валидация схемой сервиса до транзакции).
 
         `idempotency_key` — повтор с теми же данными ничего не пишет, с другими —
-        `IdempotencyConflict`; секрет в ключ не попадает, только его HMAC-тег (D-208).
+        `IdempotencyConflict`; отпечаток команды учитывает значение доступа.
         `reset_auth=True` очищает код отказа в `no_session`/`session_invalid`, не отзывает сессию.
         """
         space = self._at(identity_id, expected_revision)

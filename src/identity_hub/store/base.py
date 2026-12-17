@@ -17,13 +17,11 @@ from typing import Any
 from uuid import UUID
 
 from identity_hub.clock import Clock
-from identity_hub.crypto.envelope import StoredPayload
 from identity_hub.domain.credentials import is_login_candidate
 from identity_hub.domain.profile_query import ProfileSort
 from identity_hub.domain.regions import RegionState
 from identity_hub.enums import LeaseEndReason
-from identity_hub.errors import SecretConfigurationError
-from identity_hub.events import Event, EventDraft, scrub
+from identity_hub.events import Event, EventDraft, event_data
 from identity_hub.rollups import BucketSize, RollupDelta, RollupRow
 from identity_hub.snapshots import StateSnapshotFrame
 
@@ -38,8 +36,6 @@ __all__ = [
     "NOTIFY_CHANNEL",
     "NO_LEASE_OPTIONS",
     "PICK_DEMOTE_CHUNK",
-    "ROTATION_TABLES",
-    "UNREADABLE_IMPORT_ITEM",
     "AcceptanceRow",
     "AttentionChallengeRow",
     "AttentionIdentityRow",
@@ -98,15 +94,12 @@ __all__ = [
     "ProxyRow",
     "QuotaCharge",
     "QuotaWindow",
-    "RotationBatch",
     "RuntimeServiceRow",
     "SearchFilter",
-    "SecretConversionBatch",
     "ServiceRow",
     "SpaceRef",
     "Store",
     "StoreTx",
-    "UnreadableSecret",
     "VerificationRow",
     "WebhookAttempt",
     "WebhookDeliveryRow",
@@ -164,7 +157,7 @@ class NewImportRun:
 @dataclass(frozen=True, slots=True)
 class NewImportItem:
     position: int
-    payload: StoredPayload
+    payload: dict[str, Any] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,7 +165,7 @@ class ImportItemRow:
     run_id: UUID
     position: int
     claim_token: int
-    payload: StoredPayload
+    payload: dict[str, Any] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,48 +237,6 @@ class DoctorIssue:
     entity_id: UUID | str
     expected: Any
     actual: Any
-
-
-ROTATION_TABLES: tuple[str, ...] = (
-    "credentials",
-    "sessions",
-    "challenges",
-    "verifications",
-    "proxies",
-    "webhooks",
-    "notification_channels",
-    "profiles",
-    "import_items",
-)
-"""Имена наборов с шифртекстом, которые обходит ротация мастер-ключа (S-3)."""
-
-UNREADABLE_IMPORT_ITEM = "staged_payload_unreadable"
-"""Код элемента импорта, который не удалось расшифровать: строка сохраняется, прогон — `failed`."""
-
-
-@dataclass(frozen=True, slots=True)
-class UnreadableSecret:
-    """Строка, которую не удалось расшифровать при ротации: набор и первичный ключ через `/`."""
-
-    table: str
-    id: str
-
-
-@dataclass(frozen=True, slots=True)
-class RotationBatch:
-    """Одна пачка ротации набора. `cursor is None` — набор пройден до конца."""
-
-    rotated: int
-    unreadable: tuple[UnreadableSecret, ...] = ()
-    cursor: tuple[Any, ...] | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class SecretConversionBatch:
-    """Одна атомарная пачка перевода credentials/session между форматами хранения."""
-
-    converted: int
-    spaces: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -419,7 +370,7 @@ class IdentityRow:
 
 @dataclass(frozen=True, slots=True)
 class NewIdentity:
-    """Вставка аккаунта: данные уже провалидированы, секреты зашифрованы."""
+    """Вставка аккаунта: данные уже проверены."""
 
     id: UUID
     service: str
@@ -433,7 +384,6 @@ class NewIdentity:
     labels: dict[str, Any]
     note: str | None
     search_text: str
-    profile_secret: StoredPayload | None = None
     normalized_ref: str = ""  # пусто — `external_ref.strip()` (нормализация по умолчанию)
     normalize_version: int = 0
 
@@ -559,11 +509,11 @@ RELEASE_OUTCOMES = frozenset({"released", "expired", "closed", "revoked"})
 
 @dataclass(frozen=True, slots=True)
 class NewCredentialRow:
-    """Запись credentials новой identity: секрет уже зашифрован (`I6.3`)."""
+    """Запись credentials новой identity: значение уже проверено (`I6.3`)."""
 
     kind: str
     name: str
-    payload: StoredPayload
+    payload: dict[str, Any] = field(repr=False)
     public_value: dict[str, Any] | None = None
     expires_at: datetime | None = None
     value_fingerprint: str | None = None
@@ -571,10 +521,10 @@ class NewCredentialRow:
 
 @dataclass(frozen=True, slots=True)
 class NewSessionRow:
-    """Сессия слота новой identity: секрет уже зашифрован (`I6.3`)."""
+    """Сессия слота новой identity: значение уже проверено (`I6.3`)."""
 
     slot: str
-    payload: StoredPayload
+    payload: dict[str, Any] = field(repr=False)
     expires_at: datetime | None = None
     value_fingerprint: str | None = None
 
@@ -588,7 +538,7 @@ class NewIdentityRows:
     """
 
     identity: NewIdentity
-    credentials: StoredPayload | None = None
+    credentials: dict[str, Any] | None = None
     credential_fingerprint: str | None = None
     credential_records: tuple[NewCredentialRow, ...] = ()
     sessions: tuple[NewSessionRow, ...] = ()
@@ -692,23 +642,7 @@ class IdempotencyRequest:
     fingerprint: str  # `domain.idempotency.fingerprint`: секретов не содержит
     ttl: timedelta
     owner_identity_id: UUID | None = None
-    # команда с секретами (D-208): ключ отпечатков и отпечатки той же команды прежними ключами
-    fingerprint_key_id: str | None = None
-    alternates: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     allow_legacy: bool = True
-
-    def fingerprint_for(self, key_id: str | None) -> str:
-        """Отпечаток этой команды ключом записи; нет ключа у живой записи — `SecretConfigurationError`."""
-        if key_id is None or key_id == self.fingerprint_key_id:
-            return self.fingerprint
-        found = dict(self.alternates).get(key_id)
-        if found is None:
-            raise SecretConfigurationError("нет ключа отпечатков, которым подписан ключ идемпотентности")
-        return found
-
-    @property
-    def candidates(self) -> list[str]:
-        return [self.fingerprint, *(value for _key, value in self.alternates)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -747,15 +681,12 @@ class NewProxy:
     port: int
     fingerprint: str
     max_identities: int
-    secret: StoredPayload
-    fingerprint_key_id: str | None = None
-    # отпечатки того же адреса и логина другими ключами кольца и прежний SHA-256 (D-207)
-    aliases: tuple[str, ...] = ()
+    secret: dict[str, Any] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
 class ProxyRow:
-    """Строка ih_proxies; логин и пароль — в зашифрованном `secret`."""
+    """Строка ih_proxies; логин и пароль — в `secret`."""
 
     id: UUID
     space_id: UUID
@@ -775,8 +706,7 @@ class ProxyRow:
     pending_observation: str | None
     max_identities: int
     created_at: datetime
-    secret: StoredPayload
-    fingerprint_key_id: str | None = None  # NULL — SHA-256 до миграции 0018
+    secret: dict[str, Any] = field(repr=False)
     # намерение оператора (D-224): выключенный прокси не выдаётся и не трогается автоматикой
     enabled: bool = True
     disabled_reason: str | None = None
@@ -944,10 +874,8 @@ class ChallengeRow:
     identity_id: UUID
     kind: str
     hint: str
-    context: StoredPayload
-    answer_nonce: bytes | None
-    answer_ciphertext: bytes | None
-    answer_payload: str | None
+    context: dict[str, Any] = field(repr=False)
+    answer_payload: str | None = field(repr=False)
     created_at: datetime
     expires_at: datetime | None
     answered_at: datetime | None
@@ -963,7 +891,7 @@ class VerificationRow:
     submitted_at: datetime | None
     verified_at: datetime | None
     expires_at: datetime | None
-    evidence: StoredPayload | None
+    evidence: dict[str, Any] | None = field(repr=False)
     via_identity_id: UUID | None = None
     details: dict[str, Any] = field(default_factory=dict)
 
@@ -993,6 +921,26 @@ class CredentialRow:
     last_rejected_at: datetime | None = None
     reject_code: str | None = None
     login_version: int = 1  # версия значения для допуска к повторному входу
+
+
+@dataclass(frozen=True, slots=True)
+class AccessCredentialPageRow:
+    service: str
+    now: datetime
+    count: int
+    selected: tuple[CredentialRow, dict[str, Any]] | None = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionAccessRow:
+    id: UUID
+    slot: str
+    status: str
+    expires_at: datetime | None
+    last_verified_at: datetime | None
+    last_rejected_at: datetime | None
+    cookie_count: int | None
+    value: dict[str, Any] | None = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1168,7 +1116,7 @@ class NewWebhookEndpoint:
     event_types: list[str]
     filter: dict[str, Any]
     min_severity: str
-    secret: StoredPayload
+    secret: dict[str, Any] = field(repr=False)
     ordered: bool = False  # порядок внутри потока аккаунта (IMP-21, D-328)
 
 
@@ -1186,7 +1134,7 @@ class WebhookEndpointRow:
     disabled_reason: str | None
     failure_streak: int
     created_at: datetime
-    secret: StoredPayload
+    secret: dict[str, Any] = field(repr=False)
     ordered: bool = False
 
 
@@ -1244,7 +1192,7 @@ class WebhookAttempt:
     attempt: int
     endpoint_id: UUID
     url: str
-    secret: StoredPayload
+    secret: dict[str, Any] = field(repr=False)
     event: Event
 
 
@@ -1253,7 +1201,7 @@ class NewNotificationChannel:
     id: UUID
     title: str
     config: dict[str, Any]
-    secret: StoredPayload
+    secret: dict[str, Any] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1269,7 +1217,7 @@ class NotificationChannelRow:
 class NotificationChannelSecretRow:
     id: UUID
     config: dict[str, Any]
-    secret: StoredPayload
+    secret: dict[str, Any] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1305,7 +1253,7 @@ class NotificationTargetRow:
     rule: NotificationRuleRow
     space_slug: str
     channel_config: dict[str, Any]
-    channel_secret: StoredPayload
+    channel_secret: dict[str, Any] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1325,7 +1273,7 @@ class NotificationAttempt:
     channel_id: UUID
     template: str | None
     channel_config: dict[str, Any]
-    channel_secret: StoredPayload
+    channel_secret: dict[str, Any] = field(repr=False)
     events: tuple[Event, ...]
 
 
@@ -1354,7 +1302,7 @@ class StoreTx(ABC):
 
     def defer_events(self, drafts: Sequence[EventDraft]) -> None:
         """Внутренние безопасные события записываются после lease/history, перед окончанием TX."""
-        self._deferred_events.extend(replace(draft, data=scrub(draft.data)) for draft in drafts)
+        self._deferred_events.extend(replace(draft, data=event_data(draft.data)) for draft in drafts)
 
     async def flush_deferred_events(self) -> None:
         if self._deferred_events:
@@ -1447,7 +1395,7 @@ class StoreTx(ABC):
     async def put_credentials(
         self,
         identity_id: UUID,
-        payload: StoredPayload,
+        payload: dict[str, Any],
         *,
         value_fingerprint: str | None = None,
     ) -> None:
@@ -1459,7 +1407,7 @@ class StoreTx(ABC):
         identity_id: UUID,
         kind: str,
         name: str,
-        payload: StoredPayload,
+        payload: dict[str, Any],
         *,
         public_value: dict[str, Any] | None = None,
         expires_at: datetime | None = None,
@@ -1471,13 +1419,27 @@ class StoreTx(ABC):
     @abstractmethod
     async def get_credential(
         self, identity_id: UUID, kind: str, name: str
-    ) -> tuple[StoredPayload, CredentialRow] | None: ...
+    ) -> tuple[dict[str, Any], CredentialRow] | None: ...
 
     @abstractmethod
     async def set_credential_lifecycle(
         self, identity_id: UUID, kind: str, name: str, lifecycle: str
     ) -> CredentialRow | None:
         """Сменить жизненный цикл записи, `revision` + 1; `None` — записи нет (D-215)."""
+
+    @abstractmethod
+    async def access_credentials_page(self, ids: Sequence[UUID]) -> dict[UUID, AccessCredentialPageRow]:
+        """Выбранная запись и число неотозванных записей для каждого аккаунта страницы."""
+
+    @abstractmethod
+    async def access_credential_values(self, identity_id: UUID) -> list[tuple[CredentialRow, dict[str, Any]]]:
+        """Все записи credentials со значениями."""
+
+    @abstractmethod
+    async def access_sessions(
+        self, ids: Sequence[UUID], *, include_values: bool
+    ) -> dict[UUID, list[SessionAccessRow]]:
+        """Текущие слоты и число cookie либо все записи со значениями для карточки."""
 
     @abstractmethod
     async def list_credentials(self, identity_id: UUID) -> list[CredentialRow]:
@@ -1522,7 +1484,7 @@ class StoreTx(ABC):
         self,
         identity_id: UUID,
         slot: str,
-        payload: StoredPayload,
+        payload: dict[str, Any],
         *,
         fencing: int,
         expires_at: datetime | None = None,
@@ -1564,12 +1526,6 @@ class StoreTx(ABC):
         """False — связь с этой ролью уже есть (FR-4.1)."""
 
     # --------------------------------------------------------- данные аккаунта (P2.5)
-
-    @abstractmethod
-    async def get_profile_secret(self, identity_id: UUID) -> StoredPayload | None: ...
-
-    @abstractmethod
-    async def set_profile_secret(self, identity_id: UUID, payload: StoredPayload | None) -> None: ...
 
     @abstractmethod
     async def incoming_links(self, identity_id: UUID) -> list[tuple[UUID, str]]:
@@ -1961,7 +1917,7 @@ class StoreTx(ABC):
 
     @abstractmethod
     async def insert_proxy(self, row: NewProxy) -> tuple[UUID, bool]:
-        """(id, создан). Дубликат по fingerprint или `aliases` в пространстве — существующий id (FR-8.1)."""
+        """(id, создан). Дубликат по fingerprint в пространстве — существующий id (FR-8.1)."""
 
     @abstractmethod
     async def insert_proxies(self, rows: Sequence[NewProxy]) -> list[tuple[ProxyRow, bool]]:
@@ -1996,14 +1952,8 @@ class StoreTx(ABC):
         """Прокси пространства с любым из отпечатков (теги разными ключами кольца, D-207)."""
 
     @abstractmethod
-    async def set_proxy_secret(
-        self, proxy_id: UUID, fingerprint: str, secret: StoredPayload, *, fingerprint_key_id: str | None
-    ) -> bool:
-        """Заменить логин и пароль прокси (шифртекст) вместе с отпечатком."""
-
-    @abstractmethod
-    async def set_proxy_fingerprint(self, proxy_id: UUID, fingerprint: str, key_id: str | None) -> bool:
-        """Записать пересчитанный отпечаток; `False` — прокси нет или отпечаток занят другим прокси."""
+    async def set_proxy_secret(self, proxy_id: UUID, fingerprint: str, secret: dict[str, Any]) -> bool:
+        """Заменить логин и пароль прокси вместе с отпечатком."""
 
     @abstractmethod
     async def unbind_identity(self, identity_id: UUID) -> UUID | None:
@@ -2101,7 +2051,7 @@ class StoreTx(ABC):
 
     @abstractmethod
     async def save_verification(
-        self, identity_id: UUID, factor: str, values: dict[str, Any], evidence: StoredPayload | None = None
+        self, identity_id: UUID, factor: str, values: dict[str, Any], evidence: dict[str, Any] | None = None
     ) -> None:
         """Upsert строки ih_verifications; `evidence` — перезаписать доказательства."""
 
@@ -2223,7 +2173,7 @@ class StoreTx(ABC):
         identity_id: UUID,
         kind: str,
         hint: str,
-        context: StoredPayload,
+        context: dict[str, Any],
         expires_at: datetime | None,
     ) -> bool:
         """False — у аккаунта уже открыт challenge (FR-5.5, уникальный частичный индекс)."""
@@ -2238,16 +2188,13 @@ class StoreTx(ABC):
     async def answer_challenge(
         self,
         challenge_id: UUID,
-        nonce: bytes | None = None,
-        ciphertext: bytes | None = None,
-        *,
-        plaintext: str | None = None,
+        answer: str,
     ) -> bool:
-        """Сохранить зашифрованный ответ; False — challenge уже закрыт."""
+        """Сохранить ответ; False — challenge уже закрыт."""
 
     @abstractmethod
     async def resolve_challenge(self, challenge_id: UUID) -> bool:
-        """Закрыть challenge и стереть шифртекст ответа; False — уже закрыт."""
+        """Закрыть challenge и стереть ответ; False — уже закрыт."""
 
     @abstractmethod
     async def expired_challenges(self, limit: int) -> list[ChallengeRow]: ...
@@ -2255,14 +2202,16 @@ class StoreTx(ABC):
     # --------------------------------------------------------- секреты (P3.4)
 
     @abstractmethod
-    async def get_credentials(self, identity_id: UUID) -> StoredPayload | None: ...
+    async def get_credentials(self, identity_id: UUID) -> dict[str, Any] | None: ...
 
     @abstractmethod
-    async def get_session(self, identity_id: UUID, slot: str) -> tuple[StoredPayload, str] | None:
+    async def get_session(self, identity_id: UUID, slot: str) -> tuple[dict[str, Any], str] | None:
         """(payload, status) сессии слота."""
 
     @abstractmethod
-    async def get_session_record(self, identity_id: UUID, slot: str) -> tuple[StoredPayload, str, int] | None:
+    async def get_session_record(
+        self, identity_id: UUID, slot: str
+    ) -> tuple[dict[str, Any], str, int] | None:
         """(payload, status, revision) текущей записи слота одним чтением (D-357).
 
         Значение и ревизия из разных запросов могут принадлежать разным записям: между ними
@@ -2273,7 +2222,7 @@ class StoreTx(ABC):
     async def access_metadata(
         self, identity_id: UUID
     ) -> tuple[CredentialMetadataRow, list[SessionMetadataRow]]:
-        """Только metadata доступов; encrypted payload намеренно не возвращается."""
+        """Метаданные доступов без значений."""
 
     # --------------------------------------------------------- исходящие вебхуки (P8.3)
 
@@ -2284,7 +2233,7 @@ class StoreTx(ABC):
     async def get_webhook_endpoint(self, endpoint_id: UUID) -> WebhookEndpointRow | None: ...
 
     @abstractmethod
-    async def update_webhook_secret(self, endpoint_id: UUID, secret: StoredPayload) -> bool: ...
+    async def update_webhook_secret(self, endpoint_id: UUID, secret: dict[str, Any]) -> bool: ...
 
     @abstractmethod
     async def update_webhook_endpoint(
@@ -2340,7 +2289,7 @@ class StoreTx(ABC):
 
     @abstractmethod
     async def update_notification_channel(
-        self, channel_id: UUID, values: dict[str, Any], secret: StoredPayload | None
+        self, channel_id: UUID, values: dict[str, Any], secret: dict[str, Any] | None
     ) -> bool: ...
 
     @abstractmethod
@@ -2378,7 +2327,7 @@ class StoreTx(ABC):
 
     @abstractmethod
     async def create_import_run(self, run: NewImportRun, items: Sequence[NewImportItem]) -> bool:
-        """Atomically create a run and its encrypted, resumable staging rows."""
+        """Атомарно создать прогон и записи для возобновляемого импорта."""
 
     @abstractmethod
     async def active_import_runs(self, *, limit: int = 10) -> list[ImportRunRow]: ...
@@ -2783,55 +2732,6 @@ class Store(ABC):
 
     @abstractmethod
     async def doctor(self, *, fix: bool, event_retention: timedelta | None = None) -> list[DoctorIssue]: ...
-
-    @abstractmethod
-    async def rotate_key(
-        self, envelope: Any, *, table: str, limit: int, after: tuple[Any, ...] | None = None
-    ) -> RotationBatch:
-        """Переобернуть до `limit` строк набора `table` (из `ROTATION_TABLES`) после курсора `after`.
-
-        Строки под неактивным ключом берутся по возрастанию первичного ключа; заблокированные
-        другой транзакцией пропускаются (их подберёт следующий проход), нерасшифровываемые
-        не меняются и возвращаются в `unreadable`.
-        """
-
-    @abstractmethod
-    async def inactive_key_usage(self, active: str) -> dict[str, dict[str, int]]:
-        """Набор → `key_id` → число строк с шифртекстом под ключом, отличным от `active`."""
-
-    @abstractmethod
-    async def convert_secret_storage(
-        self,
-        envelope: Any,
-        *,
-        table: str,
-        to: str,
-        limit: int,
-        space: str | None = None,
-    ) -> SecretConversionBatch:
-        """Атомарно перевести до `limit` строк credentials/session, не меняя доменные ревизии."""
-
-    @abstractmethod
-    async def plaintext_secret_counts(self, *, space: str | None = None) -> dict[str, int]:
-        """Число открытых строк credentials/session; нулевые наборы не возвращаются."""
-
-    @abstractmethod
-    async def stale_proxy_fingerprints(
-        self, active_key_id: str, limit: int, after: UUID | None
-    ) -> list[tuple[str, ProxyRow]]:
-        """(slug, прокси) с отпечатком не активным ключом или без ключа, по возрастанию id после `after`."""
-
-    @abstractmethod
-    async def rekey_secret_value_fingerprints(
-        self,
-        envelope: Any,
-        fingerprints: Any,
-        *,
-        table: str,
-        limit: int,
-        after: tuple[Any, ...] | None = None,
-    ) -> RotationBatch:
-        """Пересчитать HMAC значения credentials/session постранично; секрет наружу не отдавать."""
 
     @abstractmethod
     async def renew_leases(self, tokens: Sequence[UUID], ttl_seconds: float) -> dict[UUID, LeaseRenewal]:

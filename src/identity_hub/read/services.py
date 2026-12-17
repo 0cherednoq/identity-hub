@@ -91,7 +91,6 @@ class ServiceCapabilities:
     importers: bool
     importer_count: int
     normalizers: tuple[str, ...]
-    profile_encrypted: bool
     # лимит держателей аккаунта: 1, N или None — без лимита (D-354)
     max_holders: int | None
 
@@ -227,7 +226,6 @@ def _descriptor(service: Service, counts: Mapping[str, int]) -> ServiceDescripto
             importers=bool(service.importers),
             importer_count=len(service.importers),
             normalizers=tuple(sorted(service.normalizers)),
-            profile_encrypted=service.profile_encrypted,
             max_holders=service.max_holders,
         ),
     )

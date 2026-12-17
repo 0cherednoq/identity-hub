@@ -20,7 +20,6 @@ from identity_hub import (
     ProbeContext,
     ProbeResult,
     SpaceHandle,
-    StaticSecretsProvider,
     ValidationFailed,
 )
 from identity_hub.clock import FakeClock
@@ -38,7 +37,6 @@ async def _hub(**service: Any) -> tuple[SpaceHandle, Any]:
     svc = make_service("svc", session=Sess, **service)
     hub = IdentityHub(
         store=MemoryStore(),
-        secrets=StaticSecretsProvider({"k": bytes(range(32))}, "k"),
         services=[svc],
         clock=FakeClock(datetime(2026, 1, 1, tzinfo=UTC)),
     )

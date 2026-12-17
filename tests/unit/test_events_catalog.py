@@ -10,6 +10,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 from pydantic import SecretStr
 
+from identity_hub.domain.redaction import redact_outbound
 from identity_hub.domain.region_specs import AUTH, AVAILABILITY, LIFECYCLE, PROXY_HEALTH, STANDING
 from identity_hub.domain.verification import VERIFICATION
 from identity_hub.enums import Severity, Standing
@@ -17,10 +18,9 @@ from identity_hub.events import (
     CATALOG,
     Event,
     EventDraft,
-    SecretLeak,
+    event_data,
     matches,
     matches_any,
-    scrub,
     severity_at_least,
 )
 from tests.fixtures.services import TgCredentials
@@ -31,7 +31,7 @@ pytestmark = pytest.mark.unit
 def test_catalog_covers_spec_and_region_events() -> None:
     # +proxy.secret.revealed (F1.6a), +proxy.checker.failed (F3.7a), +proxy.updated/deleted (F3.7b),
     # +proxy.disabled/enabled (C1.4a), +identity.diagnostic.started (AR2.2), +proxy.group.configured (PA1.2)
-    assert len([s for s in CATALOG.values() if s.external]) == 59
+    assert len([s for s in CATALOG.values() if s.external]) == 56
     assert CATALOG["proxy.binding.policy_reconciled"].group == "proxy"
     assert CATALOG["proxy.group.configured"].group == "proxy"
     assert CATALOG["pool.capacity.ok"].severity is Severity.INFO
@@ -39,7 +39,6 @@ def test_catalog_covers_spec_and_region_events() -> None:
     for spec in (LIFECYCLE, STANDING, AUTH, AVAILABILITY, PROXY_HEALTH, VERIFICATION):
         assert spec.event_type in CATALOG
     assert "identity.state.drift" in CATALOG
-    assert CATALOG["proxy.secret.revealed"].group == "proxy"
     assert CATALOG["identity.session.updated"].external
     assert CATALOG["identity.tier.reached"].group == "regions"
     assert CATALOG["identity.tier.lost"].group == "regions"
@@ -77,7 +76,7 @@ def test_severity_ranks() -> None:
     assert not severity_at_least("info", "warning")
 
 
-def test_scrub_removes_secrets_and_normalizes() -> None:
+def test_event_data_preserves_values_and_normalizes() -> None:
     now = datetime(2026, 1, 1, tzinfo=UTC)
     uid = uuid4()
     data = {
@@ -90,22 +89,16 @@ def test_scrub_removes_secrets_and_normalizes() -> None:
         "model": TgCredentials(phone="+1"),
         "empty_secret": None,
     }
-    assert scrub(data) == {
+    assert event_data(data) == {
         "to": "banned",
         "at": now.isoformat(),
         "id": str(uid),
-        "password": "[redacted]",
-        "nested": {"token": "[redacted]", "ok": 1, "blob": "[redacted]"},
-        "items": ["[redacted]", "fine"],
-        "model": "[redacted]",
+        "password": "x",
+        "nested": {"token": "t", "ok": 1, "blob": "<bytes>"},
+        "items": ["s", "fine"],
+        "model": {"phone": "+1", "password": None},
         "empty_secret": None,
     }
-
-
-def test_scrub_strict_mode_raises() -> None:
-    with pytest.raises(SecretLeak):
-        scrub({"session": {"auth_key": "k"}}, strict=True)
-    assert scrub({"reason": "бан ложный"}, strict=True) == {"reason": "бан ложный"}
 
 
 @given(
@@ -115,10 +108,8 @@ def test_scrub_strict_mode_raises() -> None:
     value=st.one_of(st.text(), st.integers(), st.binary(), st.lists(st.text(), max_size=4)),
 )
 def test_scrub_property_redacts_secret_keys_at_any_depth(secret_key: str, value: object) -> None:
-    cleaned = scrub({"outer": [{"safe": True}, {secret_key: value}]})
+    cleaned = redact_outbound({"outer": [{"safe": True}, {secret_key: value}]})
     assert cleaned == {"outer": [{"safe": True}, {secret_key: "[redacted]"}]}
-    with pytest.raises(SecretLeak):
-        scrub({"outer": {secret_key: value}}, strict=True)
 
 
 def test_event_to_dict() -> None:

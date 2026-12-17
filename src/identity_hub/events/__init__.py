@@ -5,10 +5,9 @@ from identity_hub.events.catalog import (
     Event,
     EventDraft,
     EventSpec,
-    SecretLeak,
+    event_data,
     matches,
     matches_any,
-    scrub,
     severity_at_least,
     spec_of,
 )
@@ -18,10 +17,9 @@ __all__ = [
     "Event",
     "EventDraft",
     "EventSpec",
-    "SecretLeak",
+    "event_data",
     "matches",
     "matches_any",
-    "scrub",
     "severity_at_least",
     "spec_of",
 ]

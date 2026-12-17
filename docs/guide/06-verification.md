@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from identity_hub import OperationRule, Quota, Service, VerificationMode, VerificationSpec, VerificationTier
 
 
-class KycEvidence(BaseModel):          # доказательства шифруются
+class KycEvidence(BaseModel):
     document_number: str
     document_scan_url: str
 
@@ -54,7 +54,7 @@ EXCHANGE = Service(
 | `valid_for` | Срок действия подтверждения |
 | `max_attempts` | Лимит отправок (`submit`), дальше `AttemptsExhausted` |
 | `reject_codes` | Допустимые коды отказа |
-| `evidence` | Схема доказательств; хранится зашифрованной |
+| `evidence` | Схема доказательств |
 | `pending_timeout` | Через сколько брошенный процесс вернётся в `missing` |
 
 Уровень (`tier`) — именованный набор факторов. Он не хранится, а вычисляется; при достижении и
@@ -96,7 +96,7 @@ sequenceDiagram
 
     W->>Hub: pool.lease(for_operation="probe", among=[id])
     W->>Hub: lease.verification("kyc_id").start(evidence)
-    Hub->>Hub: проверка requires и попыток, evidence зашифрован, → pending
+    Hub->>Hub: проверка requires и попыток, evidence сохранён, → pending
     W->>Pl: загрузить документы
     W->>Hub: verification.submit()
     Hub->>Hub: MANUAL → under_review, attempts+1

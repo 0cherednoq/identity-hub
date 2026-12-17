@@ -17,7 +17,6 @@ from identity_hub import (
     Override,
     Service,
     SpaceHandle,
-    StaticSecretsProvider,
     ValidationFailed,
 )
 from identity_hub.clock import FakeClock
@@ -51,7 +50,6 @@ async def _hub(login: Any, **service: Any) -> tuple[IdentityHub, FakeClock, Spac
     clock = FakeClock(datetime(2026, 1, 1, tzinfo=UTC))
     hub = IdentityHub(
         store=MemoryStore(),
-        secrets=StaticSecretsProvider({"k": bytes(range(32))}, "k"),
         services=[svc],
         clock=clock,
     )
@@ -268,7 +266,7 @@ async def test_closed_challenge_does_not_keep_the_answer() -> None:
     async with space._tx(own=True) as tx:
         row = await tx.get_challenge(challenge_id)
     assert row is not None and row.resolved_at is not None and row.answered_at is not None
-    assert row.answer_nonce is None and row.answer_ciphertext is None
+    assert row.answer_payload is None
 
 
 # ---------------------------------------------------------------- R2-F21, R2-F22
@@ -315,7 +313,6 @@ async def test_linked_lease_wait_is_bounded_by_the_main_lease() -> None:
     holder["clock"] = clock
     hub = IdentityHub(
         store=MemoryStore(),
-        secrets=StaticSecretsProvider({"k": bytes(range(32))}, "k"),
         services=[svc, mail],
         clock=clock,
     )

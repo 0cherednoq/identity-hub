@@ -22,7 +22,6 @@ from identity_hub import (
     OperationRule,
     Quota,
     Service,
-    StaticSecretsProvider,
 )
 from identity_hub.testing import MemoryStore
 
@@ -76,7 +75,6 @@ async def run_example() -> ExampleResult:
     """Зарегистрировать аккаунт, выполнить операцию и доставить события."""
     hub = IdentityHub(
         store=MemoryStore(),
-        secrets=StaticSecretsProvider({"example": bytes(range(32))}, active="example"),
         services=[TELEGRAM],
     )
     received: list[Event] = []
