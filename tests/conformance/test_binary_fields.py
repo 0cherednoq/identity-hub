@@ -306,3 +306,25 @@ async def test_nonbinary_json_and_fingerprints_match_next(space: SpaceHandle) ->
         value_fingerprint(stored_identity.profile)
         == "7ec0e1edf7662c1f37f6ea3f9ebf4bde4f1ef3a8390740a401a4a19dea027405"
     )
+
+
+async def test_import_update_keeps_stored_binary_profile_fields(
+    space: SpaceHandle, service: Service, value: dict[str, str | bytes]
+) -> None:
+    created = await space.imports.run(
+        service=service,
+        records=[ImportRecord("partial-binary", profile={**value, "title": "старое"})],
+        actor="test",
+    )
+    (identity_id,) = created.created
+
+    report = await space.imports.run(
+        service=service,
+        records=[ImportRecord("partial-binary", profile={"title": "новое"})],
+        on_existing="update",
+        actor="test",
+    )
+
+    assert (report.updated, report.failed) == ([identity_id], [])
+    identity = await space.identities.get(identity_id)
+    assert identity.profile == {"raw": _RAW, "encoded": _RAW, "title": "новое"}

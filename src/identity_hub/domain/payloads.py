@@ -111,10 +111,14 @@ def model_payload(value: BaseModel, *, exclude_none: bool = False) -> dict[str, 
     return cast(dict[str, Any], pydantic_core.to_jsonable_python(_encode_binary(data)))
 
 
+def payload_input(model: type[BaseModel], value: Mapping[str, Any]) -> dict[str, Any]:
+    """Хранимый JSON модели в виде, который принимает её проверка."""
+    return cast(dict[str, Any], restore_binary(_stored_base64(dict(value), model, reading=True)))
+
+
 def model_from_payload[M: BaseModel](model: type[M], value: Mapping[str, Any]) -> M:
     """Прочитать модель из формата хранения."""
-    data = _stored_base64(value, model, reading=True)
-    return model.model_validate(restore_binary(data))
+    return model.model_validate(payload_input(model, value))
 
 
 def reveal(value: Any) -> Any:

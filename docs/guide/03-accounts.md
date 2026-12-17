@@ -291,7 +291,7 @@ report = await space.imports.run(
     service=TELEGRAM,
     records=records,                 # список, генератор или async-генератор
     batch_size=500,
-    on_existing=OnExisting.SKIP,     # SKIP | UPDATE_SESSION | MERGE | FAIL
+    on_existing=OnExisting.SKIP,     # SKIP | UPDATE_SESSION | MERGE | FAIL | UPDATE
     accept=AcceptPolicy(activate_on_login=True, max_attempts=3),
     actor="operator",
 )
@@ -304,7 +304,7 @@ report.merge_details                  # что MERGE добавил или на�
 | Транзакция | одна на всё | одна на пачку |
 | Ошибка записи | откат всего | запись в `failed`, пачка идёт дальше |
 | Lifecycle | как в `IdentityCreate` | всегда `provisioning` |
-| Существующие | `fail` или `skip` | `skip`, `update_session`, `merge` или `fail` |
+| Существующие | `fail` или `skip` | `skip`, `update_session`, `merge`, `fail` или `update` |
 | Связи | по id | по строковому ref, в том числе внутри пачки |
 | Прокси и верификации | нет | да |
 
@@ -368,6 +368,43 @@ report.merge_details                  # что MERGE добавил или на�
   пределами (через `..` или абсолютный) попадает в `failed`; пути из внешнего ввода (загрузка
   в админке, API) передавайте только так. `max_bytes=` — файл, а для каталога (tdata) суммарный
   размер, больше лимита не читается и попадает в `failed`.
+
+### Частичное обновление при импорте
+
+Передайте `on_existing="update"` в `imports.run`, `run_files` или `stage`.
+`imports.check` с тем же режимом возвращает имена изменяемых полей в `changed_fields`.
+Поток из `imports.read_source` можно передать в `check` или `run`.
+
+```python
+record = ImportRecord(
+    external_ref="account-1",
+    profile={"display_name": "Анна"},
+    labels={"team": "support"},
+    tags=frozenset({"active"}),
+    clear=frozenset({"note", "profile.nickname", "tags.legacy"}),
+)
+preview = await space.imports.check(service="example", records=[record], on_existing="update")
+report = await space.imports.run(
+    service="example", records=[record], on_existing="update", actor="operator",
+)
+```
+
+Профиль и атрибуты сливаются по ключам верхнего уровня, после чего проверяются схемами
+сервиса. Метки сливаются по ключам, теги добавляются, заметка заменяется при непустом
+значении. Пропуски, `None`, пустая строка, пустой словарь и пустой список сохраняют
+прежнее значение. Для удаления используйте `clear` с путями `note`, `profile.<ключ>`,
+`attributes.<ключ>`, `labels.<ключ>` и `tags.<тег>`. Очистка имеет приоритет, если
+тот же ключ передан в записи. Обязательное поле схемы можно очистить только если схема
+допускает его отсутствие. Неверный путь или `clear` в другом режиме отклоняет запись.
+При создании аккаунта очистка отбрасывает переданные значения по этим путям перед применением
+значений по умолчанию из схемы.
+
+Новый пароль добавляется отдельной записью credentials, как в `merge`. Прежний пароль
+остаётся доступен. Новое значение сессии записывается в её слот, как в `update_session`.
+Ссылки, прокси и начальные верификации применяются при создании аккаунта, как в `merge`.
+Совпадение только по явному `id` пропускается. Изменённый аккаунт попадает в `report.updated`,
+а повтор без изменений — в `report.skipped` с причиной «нет изменений». При этом его
+ревизия сохраняется.
 
 ## Изменить
 

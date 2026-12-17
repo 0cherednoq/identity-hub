@@ -208,7 +208,9 @@ class ImportRunRecord(IdentityHubBase):
             "state IN ('pending', 'running', 'succeeded', 'failed', 'cancelling', 'cancelled')",
             name="state_valid",
         ),
-        CheckConstraint("on_existing IN ('skip', 'update_session', 'fail')", name="on_existing_valid"),
+        CheckConstraint(
+            "on_existing IN ('skip', 'update_session', 'fail', 'update')", name="on_existing_valid"
+        ),
         CheckConstraint(
             "total >= 0 AND processed >= 0 AND created >= 0 AND updated >= 0 "
             "AND skipped >= 0 AND failed >= 0",

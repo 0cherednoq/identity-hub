@@ -27,9 +27,8 @@ __all__ = [
 SCRIPT_LOCATION = "identity_hub.postgres:migrations"
 VERSION_TABLE = "ih_alembic_version"
 # Ревизия, которую ожидает этот код; новая миграция обязана обновить значение (тест сверяет с alembic head).
-SCHEMA_HEAD = "0050"
-# Ревизия 0050 удаляет колонки шифра и меняет отпечатки. Код требует новую схему.
-SCHEMA_COMPATIBLE = frozenset({"0050"})
+SCHEMA_HEAD = "0051"
+SCHEMA_COMPATIBLE = frozenset({"0051"})
 MIGRATION_LOCK_NAMESPACE = "identity_hub:migrate"
 # имя схемы подставляется в SQL: только обычный идентификатор PostgreSQL (до 63 символов)
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
