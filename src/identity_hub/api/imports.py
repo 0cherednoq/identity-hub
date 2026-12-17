@@ -15,7 +15,7 @@ from uuid import UUID
 from identity_hub.acceptance import AcceptPolicy
 from identity_hub.api._base import Namespace
 from identity_hub.errors import NotFound
-from identity_hub.importing import BatchHook, ImportRecord, ImportReport, OnExisting
+from identity_hub.importing import BatchHook, ImportProblem, ImportRecord, ImportReport, OnExisting
 from identity_hub.service import Service
 
 if TYPE_CHECKING:
@@ -33,7 +33,7 @@ class Imports(Namespace):
         self,
         *,
         service: Service | str,
-        records: Iterable[ImportRecord] | AsyncIterable[ImportRecord],
+        records: Iterable[ImportRecord | ImportProblem] | AsyncIterable[ImportRecord | ImportProblem],
         batch_size: int = 500,
         on_existing: OnExisting | str = OnExisting.SKIP,
         merge_sessions: str = "keep",
@@ -58,7 +58,8 @@ class Imports(Namespace):
 
         Повтор идемпотентен: существующие попадают в `skipped` (или обновляют сессии при
         `on_existing="update_session"`, или падают в `failed` при `"fail"`). Негодная запись —
-        в `failed` с причиной, остальные импортируются. `max_identities` — ёмкость прокси,
+        в `failed` с причиной, остальные импортируются. `ImportProblem` добавляется в `failed`
+        парой `(source, message)`. `max_identities` — ёмкость прокси,
         создаваемых из `ImportRecord.proxy`; запись сверх ёмкости прокси отклоняется.
         """
         return await self._space._import_many(

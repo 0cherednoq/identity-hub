@@ -683,6 +683,9 @@ creds = await space.secrets.reveal(identity_id, SecretRef.CREDENTIALS)
 report = await space.imports.run(service=TELEGRAM, records=records, actor="operator")
 ```
 
+`ImportProblem` можно передавать вместе с `ImportRecord` в обычном или асинхронном потоке.
+Проблема чтения попадает в `ImportReport.failed` как пара `(source, message)`.
+
 `verify_session` возвращает `SessionVerificationResult`; его `outcome` — `VALID`, `INVALID`,
 `CHALLENGED` или `FAILED`. `adopt_session` возвращает `SessionAdoptionResult` с исходами
 `ADOPTED`, `INVALID`, `CHALLENGED`, `FAILED`, итоговыми `auth` и `lifecycle`. `retryable=True`

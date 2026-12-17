@@ -328,3 +328,12 @@ def test_account_card_and_bulk_library_api_is_public_and_documented() -> None:
     assert callable(Identities.apply_many)
     guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
     assert all(f"`{name}`" in guide for name in ("load_declared", "apply_many", "require_complete"))
+
+
+def test_import_problem_is_public_and_documented() -> None:
+    from identity_hub.importing import ImportProblem
+
+    assert "ImportProblem" in identity_hub.__all__
+    assert identity_hub.ImportProblem is ImportProblem
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert "`ImportProblem`" in guide
