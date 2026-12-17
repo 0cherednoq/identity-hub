@@ -29,6 +29,8 @@ from identity_hub.store.facets import FACET_BLOCKS, REGION_COLUMNS
 SEED = 20261217
 WARMUP = 3
 TIMEOUT = 0.001
+# В сценариях a–c измеряем и запросы, которые уже вышли за штатный предел интерфейса.
+MEASUREMENT_TIMEOUT = 60.0
 SERVICE = Service(name="bench_accounts", title="Аккаунты для замера")
 STATUS_QUERY = parse_query("lifecycle:ready standing:good")
 PROXY_FILTER = AccountSearchOptions(proxy_status=frozenset({ProxyStatus.ALIVE}))
@@ -273,7 +275,9 @@ async def _seed(engine: AsyncEngine, schema: str, space_id: UUID, size: int) -> 
 
 
 async def _verify(space: SpaceHandle, size: int) -> int:
-    facets = await space.admin.account_facets(STATUS_QUERY, options=PROXY_FILTER, blocks=FACET_BLOCKS)
+    facets = await space.admin.account_facets(
+        STATUS_QUERY, options=PROXY_FILTER, blocks=FACET_BLOCKS, timeout=MEASUREMENT_TIMEOUT
+    )
     page = await space.admin.account_page(STATUS_QUERY, options=PROXY_FILTER)
     if facets.timed_out or facets.blocks is None or facets.total != page.total:
         raise AssertionError(f"{size}: total чисел фильтров {facets.total}, total страницы {page.total}")
@@ -374,7 +378,10 @@ async def _measure_size(
     async def facets(
         query: str | SearchQuery, blocks: tuple[str, ...], options: AccountSearchOptions | None = None
     ) -> None:
-        if (await admin.account_facets(query, blocks=blocks, options=options)).timed_out:
+        result = await admin.account_facets(
+            query, blocks=blocks, options=options, timeout=MEASUREMENT_TIMEOUT
+        )
+        if result.timed_out:
             raise AssertionError(f"{size}: неожиданный тайм-аут для блоков {blocks}")
 
     scenarios: dict[str, Callable[[], Awaitable[Any]]] = {
@@ -408,7 +415,7 @@ async def _measure_size(
 async def run(url: str, sizes: list[int], repeats: int, *, explain: bool = False) -> None:
     """Мигрировать отдельную временную схему на каждый объём и вывести замеры."""
     engine = create_async_engine(url, pool_size=1, max_overflow=0)
-    results = []
+    results: list[tuple[int, dict[str, Latency]]] = []
     try:
         async with engine.connect() as conn:
             pg = (await conn.exec_driver_sql("SELECT version()")).scalar_one()
@@ -420,7 +427,8 @@ async def run(url: str, sizes: list[int], repeats: int, *, explain: bool = False
             settings = {row.name: row.setting for row in rows}
         print(environment(), flush=True)
         print(
-            f"{pg}; схема {SCHEMA_HEAD}; {settings}; seed={SEED}; прогрев={WARMUP}; повторы={repeats}",
+            f"{pg}; схема {SCHEMA_HEAD}; {settings}; seed={SEED}; прогрев={WARMUP}; "
+            f"повторы={repeats}; предел a–c={MEASUREMENT_TIMEOUT:g} с",
             flush=True,
         )
         for size in sizes:
@@ -433,19 +441,25 @@ async def run(url: str, sizes: list[int], repeats: int, *, explain: bool = False
                 await hub.start()
                 space = hub.space("bench", create=True)
                 await _seed(engine, schema, (await space.ref()).id, size)
-                results.append(await _measure_size(engine, space, size, repeats, explain=explain))
+                results.append((size, await _measure_size(engine, space, size, repeats, explain=explain)))
             finally:
                 async with engine.begin() as conn:
                     await conn.execute(DropSchema(schema, cascade=True, if_exists=True))
     finally:
         await engine.dispose()
+        if results:
+            _print_results(results)
 
+
+def _print_results(results: list[tuple[int, dict[str, Latency]]]) -> None:
     print(
-        "\n| Сценарий, p50 / p95 (мс) | " + " | ".join(f"{size:,}".replace(",", " ") for size in sizes) + " |"
+        "\n| Сценарий, p50 / p95 (мс) | "
+        + " | ".join(f"{size:,}".replace(",", " ") for size, _ in results)
+        + " |"
     )
-    print("|---|" + "---:|" * len(sizes))
-    for label in results[0]:
-        cells = (f"{result[label].p50_ms:.2f} / {result[label].p95_ms:.2f}" for result in results)
+    print("|---|" + "---:|" * len(results))
+    for label in results[0][1]:
+        cells = (f"{result[label].p50_ms:.2f} / {result[label].p95_ms:.2f}" for _, result in results)
         print(f"| {label} | " + " | ".join(cells) + " |")
 
 
