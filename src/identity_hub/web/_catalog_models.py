@@ -6,6 +6,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from identity_hub import FieldInfo
+from identity_hub.domain.fields import FieldKind
 from identity_hub.read import ServiceDescriptor, SpaceInfo
 
 
@@ -27,9 +28,7 @@ class CatalogFieldResponse:
     source: Literal["system", "profile", "attributes", "data"]
     namespace: str | None
     path: tuple[str, ...]
-    kind: Literal[
-        "integer", "number", "decimal", "text", "enum", "bool", "date", "datetime", "list", "object"
-    ]
+    kind: FieldKind
     title: str
     unit: str | None
     description: str | None

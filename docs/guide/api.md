@@ -18,6 +18,7 @@
 `DataField` задаёт подпись и метаданные через `Annotated`. `DataNamespace` связывает модель данных с
 версией схемы. `Service.fields` возвращает `FieldCatalog`. Каталог по полному ключу возвращает
 `FieldInfo`, а `to_json()` возвращает список записей, пригодный для передачи как JSON.
+Для полей `bytes` и `Base64Bytes` каталог возвращает `kind="binary"`, `filterable=False` и `sortable=False`.
 
 ## Точка входа
 
@@ -692,9 +693,16 @@ report = await space.imports.run(service=TELEGRAM, records=records, actor="opera
 В `records` лежат `ImportCheckRecord` в порядке чтения, в `problems` — ошибки источника.
 У записи есть `external_ref`, `match` (`new`, `existing`, `duplicate`, `other_space` или `None`
 при отказе подготовки), `identity_id` для совпадения в этом пространстве, `reason` и `errors`.
+При `on_existing="update"` поле `changed_fields` содержит кортеж имён полей верхнего уровня,
+которые изменятся у существующего аккаунта. В остальных случаях кортеж пуст.
 У каждого `ImportFieldError` есть `path` и `message`. Пустой путь обозначает ошибку всей записи.
 Проверка ищет повторы и цели связей во всём входе. `run` делает это в пределах каждой пачки
 и учитывает уже записанные аккаунты предыдущих пачек.
+
+`OnExisting.UPDATE` (`"update"`) доступен в `run`, `run_files`, `check` и `stage`.
+`ImportRecord.clear` — необязательное множество путей очистки, по умолчанию `frozenset()`.
+Допустимы `note`, `profile.<ключ>`, `attributes.<ключ>`, `labels.<ключ>` и `tags.<тег>`.
+Правила слияния и примеры описаны в [разделе об импорте](03-accounts.md#частичное-обновление-при-импорте).
 
 `Service.sources` — кортеж источников `AccountSource`. `imports.read_source` принимает сервис,
 индекс с нуля или точное название источника, `Upload` с путями к файлам, параметры Pydantic и

@@ -691,7 +691,8 @@
               "date",
               "datetime",
               "list",
-              "object"
+              "object",
+              "binary"
             ],
             "type": "string"
           },
@@ -866,6 +867,13 @@
       },
       "ImportCheckRecord": {
         "properties": {
+          "changed_fields": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "errors": {
             "default": [],
             "items": {
@@ -1039,6 +1047,12 @@
           "attributes": {
             "additionalProperties": {},
             "type": "object"
+          },
+          "clear": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "credential_records": {
             "items": {
@@ -1447,6 +1461,12 @@
             "additionalProperties": {},
             "type": "object"
           },
+          "clear": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "credential_records": {
             "items": {
               "$ref": "#/components/schemas/ImportCredentialData"
@@ -1731,7 +1751,8 @@
           "skip",
           "update_session",
           "merge",
-          "fail"
+          "fail",
+          "update"
         ],
         "title": "OnExisting",
         "type": "string"

@@ -123,8 +123,9 @@ def imports_routes(hub: IdentityHub, auth: Auth, max_upload_bytes: int) -> Route
     ) -> ImportCheckReport:
         await require_principal(auth, request, "read", space=space)
         handle = await hub.spaces.get(space)
+        service = await hub.resolve_service(data.service)
         return await handle.imports.check(
-            service=data.service, records=data.to_records(), on_existing=data.on_existing
+            service=service, records=data.to_records(service), on_existing=data.on_existing
         )
 
     @post("/{space:str}/imports/run", status_code=200, responses=error_specs(*_POST_ERRORS, 409))
@@ -133,9 +134,10 @@ def imports_routes(hub: IdentityHub, auth: Auth, max_upload_bytes: int) -> Route
     ) -> ImportReport:
         principal = await require_principal(auth, request, "write", space=space)
         handle = await hub.spaces.get(space)
+        service = await hub.resolve_service(data.service)
         return await handle.imports.run(
-            service=data.service,
-            records=data.to_records(),
+            service=service,
+            records=data.to_records(service),
             on_existing=data.on_existing,
             merge_sessions=data.merge_sessions,
             verify_sessions=data.verify_login,
@@ -151,10 +153,11 @@ def imports_routes(hub: IdentityHub, auth: Auth, max_upload_bytes: int) -> Route
     ) -> ImportStageResponse:
         principal = await require_principal(auth, request, "write", space=space)
         handle = await hub.spaces.get(space)
+        service = await hub.resolve_service(data.service)
         return ImportStageResponse(
             await handle.imports.stage(
-                service=data.service,
-                records=data.to_records(),
+                service=service,
+                records=data.to_records(service),
                 source=data.source,
                 on_existing=data.on_existing,
                 merge_sessions=data.merge_sessions,

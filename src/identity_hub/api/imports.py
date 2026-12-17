@@ -66,8 +66,8 @@ class Imports(Namespace):
         identity → revision для всех созданных и обновлённых строк этой пачки.
         `on_batch_committed` вызывается после фиксации в отдельной транзакции.
 
-        Повтор идемпотентен: существующие попадают в `skipped` (или обновляют сессии при
-        `on_existing="update_session"`, или падают в `failed` при `"fail"`). Негодная запись —
+        `on_existing="update"` применяет только переданные непустые поля и явную очистку
+        через `ImportRecord.clear`. Повтор без изменений попадает в `skipped`. Негодная запись —
         в `failed` с причиной, остальные импортируются. `ImportProblem` добавляется в `failed`
         парой `(source, message)`. `max_identities` — ёмкость прокси,
         создаваемых из `ImportRecord.proxy`; запись сверх ёмкости прокси отклоняется.
@@ -96,7 +96,7 @@ class Imports(Namespace):
         records: Iterable[ImportRecord | ImportProblem] | AsyncIterable[ImportRecord | ImportProblem],
         on_existing: OnExisting | str = OnExisting.SKIP,
     ) -> ImportCheckReport:
-        """Проверить записи и совпадения без записи. Повторы и связи проверяются во всём списке."""
+        """Проверить записи и совпадения без записи. Для `update` заполнить `changed_fields`."""
         return await self._space._check_import(service=service, records=records, on_existing=on_existing)
 
     async def run_files(

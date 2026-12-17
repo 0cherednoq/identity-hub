@@ -8,9 +8,10 @@ from typing import Any, Literal
 from uuid import UUID
 
 from litestar.datastructures import UploadFile
+from pydantic import BaseModel
 
-from identity_hub._import_json import decode_value, encode_value
 from identity_hub.domain.credentials import CredentialInput
+from identity_hub.domain.payloads import json_value, payload_input, restore_binary
 from identity_hub.errors import ValidationFailed
 from identity_hub.importing import ImportProblem, ImportRecord, OnExisting
 from identity_hub.service import Service
@@ -19,11 +20,15 @@ from identity_hub.sources import AccountSource
 type Label = str | int | float | bool
 
 
-def _decode_object(value: dict[str, Any]) -> dict[str, Any]:
-    decoded = decode_value(value)
+def _decode_object(value: dict[str, Any], schema: type[BaseModel] | None = None) -> dict[str, Any]:
+    decoded = payload_input(schema, value) if schema is not None else restore_binary(value)
     if not isinstance(decoded, dict):
-        raise ValidationFailed("???????? ?????? JSON")
+        raise ValidationFailed("Ожидался объект JSON")
     return decoded
+
+
+def _credential_schema(service: Service, kind: str) -> type[BaseModel] | None:
+    return service.credentials if kind == "default" else service.credential_kinds.get(kind)
 
 
 @dataclass(slots=True)
@@ -35,19 +40,19 @@ class ImportCredentialData:
     expires_at: datetime | None = None
 
     @classmethod
-    def from_input(cls, item: CredentialInput) -> ImportCredentialData:
+    def from_input(cls, item: CredentialInput, service: Service) -> ImportCredentialData:
         return cls(
             kind=item.kind,
-            value=encode_value(item.value),
+            value=json_value(item.value, input_model=_credential_schema(service, item.kind)),
             name=item.name,
-            public_value=encode_value(item.public_value),
+            public_value=json_value(item.public_value),
             expires_at=item.expires_at,
         )
 
-    def to_input(self) -> CredentialInput:
+    def to_input(self, service: Service) -> CredentialInput:
         return CredentialInput(
             kind=self.kind,
-            value=_decode_object(self.value),
+            value=_decode_object(self.value, _credential_schema(service, self.kind)),
             name=self.name,
             public_value=_decode_object(self.public_value) if self.public_value is not None else None,
             expires_at=self.expires_at,
@@ -69,23 +74,30 @@ class ImportRecordData:
     proxy: str | None = field(default=None, repr=False)
     verifications: dict[str, str] = field(default_factory=dict)
     credential_records: list[ImportCredentialData] = field(default_factory=list, repr=False)
+    clear: list[str] = field(default_factory=list)
     row: int | None = None
 
-    def to_record(self) -> ImportRecord:
+    def to_record(self, service: Service) -> ImportRecord:
         return ImportRecord(
             external_ref=self.external_ref,
             id=self.id,
-            attributes=_decode_object(self.attributes),
-            profile=_decode_object(self.profile),
+            attributes=_decode_object(self.attributes, service.attributes),
+            profile=_decode_object(self.profile, service.profile),
             labels=self.labels,
             tags=frozenset(self.tags),
             note=self.note,
-            credentials=_decode_object(self.credentials) if self.credentials is not None else None,
-            sessions={slot: _decode_object(value) for slot, value in self.sessions.items()},
+            credentials=_decode_object(self.credentials, service.credentials)
+            if self.credentials is not None
+            else None,
+            sessions={
+                slot: _decode_object(value, service.session_slots.get(slot, service.session))
+                for slot, value in self.sessions.items()
+            },
             links=self.links,
             proxy=self.proxy,
             verifications=self.verifications,
-            credential_records=tuple(item.to_input() for item in self.credential_records),
+            credential_records=tuple(item.to_input(service) for item in self.credential_records),
+            clear=frozenset(self.clear),
         )
 
 
@@ -97,13 +109,15 @@ class ImportSourceRecord(ImportRecordData):
     def from_record(cls, service: Service, record: ImportRecord, row: int) -> ImportSourceRecord:
         values = {item.name: getattr(record, item.name) for item in fields(ImportRecord)}
         values["tags"] = sorted(record.tags)
+        values["clear"] = sorted(record.clear)
         for name in ("attributes", "profile", "credentials"):
-            values[name] = encode_value(values[name])
+            values[name] = json_value(values[name], input_model=getattr(service, name))
         values["sessions"] = {
-            slot: encode_value(service.session_input(slot, value)) for slot, value in record.sessions.items()
+            slot: json_value(service.session_input(slot, value), input_model=service.session_schema(slot))
+            for slot, value in record.sessions.items()
         }
         values["credential_records"] = [
-            ImportCredentialData.from_input(item) for item in record.credential_records
+            ImportCredentialData.from_input(item, service) for item in record.credential_records
         ]
         return cls(row=row, **values)
 
@@ -141,8 +155,8 @@ class ImportCheckRequest:
     records: list[ImportRecordData]
     on_existing: OnExisting = OnExisting.SKIP
 
-    def to_records(self) -> list[ImportRecord]:
-        return [item.to_record() for item in self.records]
+    def to_records(self, service: Service) -> list[ImportRecord]:
+        return [item.to_record(service) for item in self.records]
 
 
 @dataclass(slots=True)

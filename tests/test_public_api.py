@@ -349,6 +349,14 @@ def test_import_check_is_public_and_documented() -> None:
     assert all(f"`{name}`" in guide for name in (*names, "imports.check"))
 
 
+def test_import_update_is_public_and_documented() -> None:
+    assert identity_hub.OnExisting.UPDATE.value == "update"
+    assert identity_hub.ImportRecord("example").clear == frozenset()
+    assert identity_hub.ImportCheckRecord("example", "existing").changed_fields == ()
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert all(f"`{name}`" in guide for name in ("OnExisting.UPDATE", "ImportRecord.clear", "changed_fields"))
+
+
 def test_account_sources_are_public_and_documented() -> None:
     import inspect
 

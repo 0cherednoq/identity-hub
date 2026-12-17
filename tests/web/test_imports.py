@@ -22,6 +22,7 @@ IMPORTS = f"{SPACE}/imports"
 READ = {"x-user": "read"}
 WRITE = {"x-user": "write"}
 BINARY = b"\x00\xff"
+BINARY_JSON = {"$identity_hub.base64": "AP8="}
 
 
 class Profile(BaseModel):
@@ -68,8 +69,9 @@ def source_record(ref: str) -> ImportRecord:
             )
         ],
         sessions={
-            "default": ArchiveSession(token=BINARY, meta={"$bytes": "текст источника"}),
-            "base64": Base64Session(token=b"YWJj"),
+            "default": ArchiveSession(token=BINARY, meta={"key": "текст источника"}),
+            "raw": ArchiveSession(token=BINARY, meta={}),
+            "base64": Base64Session(token=b"YWJj") if ref == "keep" else {"token": b"YWJj"},
         },
     )
 
@@ -136,7 +138,7 @@ def make_service(archive: ArchiveSource) -> Service:
         credentials=Credentials,
         credential_kinds={"backup": Credentials},
         session=Session,
-        session_slots={"base64": Base64Session},
+        session_slots={"base64": Base64Session, "raw": ArchiveSession},
         sources=(archive, ParameterSource(), BrokenSource()),
         importers=(LegacyImporter(),),
     )
@@ -185,16 +187,20 @@ async def test_edit_and_import_matches_library(api_client, account_backend):
             assert keep["credentials"] == {"login": "keep", "password": "пароль"}
             assert keep["credential_records"][0]["value"]["password"] == "резерв"
             assert keep["sessions"]["default"] == {
-                "token": {"$bytes": "AP8="},
-                "meta": {"$object": {"$bytes": "текст источника"}},
+                "token": BINARY_JSON,
+                "meta": {"key": "текст источника"},
             }
+            assert keep["sessions"]["raw"] == {"token": BINARY_JSON, "meta": {}}
+            assert keep["sessions"]["base64"] == {"token": {"$identity_hub.base64": "YWJj"}}
+            assert exclude["sessions"]["base64"] == keep["sessions"]["base64"]
             keep["profile"]["name"] = "Исправленное имя"
             draft = {"service": "example", "records": [keep], "on_existing": "skip"}
             edited = replace(
                 source_record("keep"),
                 profile={"name": "Исправленное имя"},
                 sessions={
-                    "default": {"token": BINARY, "meta": {"$bytes": "текст источника"}},
+                    "default": {"token": BINARY, "meta": {"key": "текст источника"}},
+                    "raw": {"token": BINARY, "meta": {}},
                     "base64": {"token": b"YWJj"},
                 },
             )
@@ -202,7 +208,7 @@ async def test_edit_and_import_matches_library(api_client, account_backend):
             response = await client.post(f"{IMPORTS}/check", headers=READ, json=draft)
             assert response.status_code == 200, response.text
             assert response.json() == {
-                "records": [{**asdict(direct_check.records[0]), "errors": []}],
+                "records": [{**asdict(direct_check.records[0]), "errors": [], "changed_fields": []}],
                 "problems": [],
             }
             response = await client.post(f"{IMPORTS}/run", headers=WRITE, json=draft)
@@ -230,14 +236,34 @@ async def test_edit_and_import_matches_library(api_client, account_backend):
                 {item.slot: item.value for item in access.sessions}
                 == {item.slot: item.value for item in direct_access.sessions}
                 == {
-                    "default": {"token": "00ff", "meta": {"$bytes": "текст источника"}},
-                    "base64": {"token": "abc"},
+                    "default": {"token": "00ff", "meta": {"key": "текст источника"}},
+                    "raw": {"token": BINARY_JSON, "meta": {}},
+                    "base64": {"token": {"$identity_hub.base64": "YWJj"}},
                 }
             )
             assert {item.value["password"] for item in access.credentials} == {"пароль", "резерв"}
             again = await space.imports.run(service="example", records=[edited], actor="Оператор")
             result = await client.post(f"{IMPORTS}/run", headers=WRITE, json=draft)
             assert result.json()["skipped"] == [list(item) for item in again.skipped]
+
+            response = await client.post(
+                f"{IMPORTS}/stage", headers=WRITE, json={**draft, "records": [exclude]}
+            )
+            assert response.status_code == 202, response.text
+            await hub.dispatcher.drain()
+            background = await space.imports.get(UUID(response.json()["id"]))
+            assert (background.created, background.failed) == (1, 0)
+            staged = await space.identities.get_by_ref("example", exclude["external_ref"])
+            staged_access = await space.secrets.access(staged.id)
+            assert {item.slot: item.value for item in staged_access.sessions} == {
+                item.slot: item.value for item in access.sessions
+            }
+            for identity_id in (created_id, staged.id):
+                for slot, expected in (("raw", BINARY), ("base64", b"abc")):
+                    secret = await space.secrets.reveal(
+                        identity_id, SecretRef.session(slot), actor="тест", reason="проверка"
+                    )
+                    assert secret["token"] == expected
 
 
 async def test_sources_without_files_and_partial_errors(api_client):
@@ -287,7 +313,7 @@ async def test_stage_runs_and_cancel(api_client, account_backend):
                     {
                         "external_ref": "staged",
                         "profile": {"name": "Имя"},
-                        "sessions": {"default": {"token": {"$bytes": "AP8="}}},
+                        "sessions": {"default": {"token": BINARY_JSON}},
                     }
                 ],
                 "on_existing": "merge",
@@ -324,6 +350,42 @@ async def test_stage_runs_and_cancel(api_client, account_backend):
             response = await client.get(f"{IMPORTS}/runs/{cancelling}", headers=READ)
             assert response.json()["state"] == "cancelled"
             assert response.json()["verify_sessions"] is False
+
+
+async def test_run_and_stage_update(api_client, account_backend):
+    async with IdentityHub(**account_backend, services=[make_service(ArchiveSource())]) as hub:
+        space = await hub.spaces.ensure("main", "Основное")
+        original = await space.imports.run(
+            service="example",
+            records=[ImportRecord("patch", profile={"name": "Имя"}, note="Заметка")],
+            actor="тест",
+        )
+        [identity_id] = original.created
+        draft = {"service": "example", "on_existing": "update"}
+        async with api_client(create_identity_api(hub=hub, auth=auth)) as client:
+            response = await client.post(
+                f"{IMPORTS}/run",
+                headers=WRITE,
+                json={**draft, "records": [{"external_ref": "patch", "profile": {"name": "Новое имя"}}]},
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["updated"] == [str(identity_id)]
+            response = await client.post(
+                f"{IMPORTS}/stage",
+                headers=WRITE,
+                json={
+                    **draft,
+                    "records": [{"external_ref": "patch", "id": str(identity_id), "clear": ["note"]}],
+                },
+            )
+            assert response.status_code == 202, response.text
+
+        await hub.dispatcher.drain()
+        staged = await space.imports.get(UUID(response.json()["id"]))
+        assert (staged.on_existing, staged.created, staged.updated, staged.failed) == ("update", 0, 1, 0)
+        identity = await space.identities.get(identity_id)
+        assert identity.profile == {"name": "Новое имя"}
+        assert identity.note is None
 
 
 async def test_import_errors_and_body_limit(api_client):

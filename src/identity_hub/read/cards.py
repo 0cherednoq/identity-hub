@@ -14,6 +14,7 @@ from uuid import UUID
 from identity_hub._space import SpaceBase
 from identity_hub.domain.credentials import is_expired
 from identity_hub.domain.data import build_search_text
+from identity_hub.domain.payloads import restore_binary
 from identity_hub.domain.regions import RegionState
 from identity_hub.errors import NotFound, ValidationFailed
 from identity_hub.links import Links
@@ -322,7 +323,11 @@ class CardsMixin(SpaceBase):
             for lease in live
         )
         return IdentityCard(
-            identity=identity,
+            identity=replace(
+                identity,
+                profile=restore_binary(identity.profile),
+                attributes=restore_binary(identity.attributes),
+            ),
             regions=column_regions + [_region_info(r, k, s) for r, k, s in regions if r != "verification"],
             verifications=verifications,
             links=links,
