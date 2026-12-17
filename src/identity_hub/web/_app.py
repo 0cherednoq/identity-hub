@@ -15,8 +15,9 @@ from identity_hub.web._auth import Auth, require_principal
 from identity_hub.web._catalog import catalog_routes
 from identity_hub.web._errors import error_response, error_specs, schema_response
 from identity_hub.web._imports import imports_routes
+from identity_hub.web._leases import leases_routes
 
-_SECTIONS = frozenset({"catalog", "accounts", "imports"})
+_SECTIONS = frozenset({"leases", "catalog", "accounts", "imports"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +62,8 @@ def create_identity_api(
         routes.append(accounts_routes(hub, auth))
     if "imports" in sections:
         routes.append(imports_routes(hub, auth, max_upload_bytes))
+    if "leases" in sections:
+        routes.append(leases_routes(hub, auth))
     return Litestar(
         route_handlers=routes,
         exception_handlers={Exception: error_response},

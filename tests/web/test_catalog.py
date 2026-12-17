@@ -87,6 +87,15 @@ async def test_catalog_sections(api_client, options, enabled):
         else set()
     )
     expected = {"/v1/me"} | account_paths | import_paths | (CATALOG_PATHS if enabled else set())
+    if "include" not in options:
+        expected.update(
+            {
+                "/v1/spaces/{space}/leases",
+                "/v1/spaces/{space}/leases/history",
+                "/v1/spaces/{space}/leases/{lease_id}/revoke",
+                "/v1/spaces/{space}/leases/accounts/{id}/revoke",
+            }
+        )
     assert set(schema["paths"]) == expected
     if enabled:
         models = schema["components"]["schemas"]
