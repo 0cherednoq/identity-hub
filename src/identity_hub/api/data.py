@@ -29,6 +29,10 @@ class IdentityData(Namespace):
         """
         return await self._space._load_data(identity_id, namespace, schema, schema_version=schema_version)
 
+    async def load_declared(self, identity_id: UUID) -> dict[str, DataRecord[BaseModel] | None]:
+        """Прочитать все объявленные неймспейсы; отсутствующая запись представлена `None`."""
+        return await self._space._load_declared_data(identity_id)
+
     async def save(
         self,
         identity_id: UUID,

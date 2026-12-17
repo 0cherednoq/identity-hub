@@ -14,13 +14,21 @@ from pydantic import BaseModel
 
 from identity_hub._space import require_actor_and_reason
 from identity_hub.api._base import Namespace
-from identity_hub.api.batch import MAX_BATCH, BatchResult
+from identity_hub.api.batch import MAX_BATCH, BatchRejection, BatchResult
 from identity_hub.domain.credentials import CredentialInput
 from identity_hub.domain.data import normalize_tag
 from identity_hub.domain.query import SearchQuery, parse_query
 from identity_hub.domain.regions import RegionDecision
 from identity_hub.enums import AuthState, Availability, ChangeSource, Lifecycle, Standing
-from identity_hub.errors import AlreadyExists, NotFound, ValidationFailed
+from identity_hub.errors import (
+    AlreadyExists,
+    DatabaseBusy,
+    IdentityHubError,
+    NotFound,
+    SchemaIncompatible,
+    StorageError,
+    ValidationFailed,
+)
 from identity_hub.identities import UNSET, PreparedIdentity, _Unset, prepare_identity
 from identity_hub.service import Service
 from identity_hub.state import DEFAULT_SLOT, Observation, Override
@@ -713,6 +721,31 @@ class Identities(Namespace):
         return await space._unpin(identity_id, region, key, actor=actor, reason=reason)
 
     # ------------------------------------------------------------------ пачкой
+
+    async def apply_many(
+        self,
+        ids: Iterable[UUID],
+        command: Callable[[UUID], Awaitable[object]],
+    ) -> BatchResult[UUID]:
+        """Вызвать отдельную команду на каждый id, если для неё нет пакетного метода.
+
+        Команда использует обычные транзакции библиотеки. Отказ по аккаунту попадает
+        в результат. Сбой хранилища прерывает выполнение, ранее применённые команды сохраняются.
+        """
+        targets = sorted(set(ids))
+        if len(targets) > MAX_BATCH:
+            raise ValidationFailed(f"пачка: не больше {MAX_BATCH} элементов")
+        result: BatchResult[UUID] = BatchResult()
+        for identity_id in targets:
+            try:
+                await command(identity_id)
+            except (DatabaseBusy, StorageError, SchemaIncompatible):
+                raise
+            except IdentityHubError as exc:
+                result.rejected.append(BatchRejection(identity_id, exc.code, str(exc)))
+            else:
+                result.applied.append(identity_id)
+        return result
 
     async def activate_many(
         self, ids: Iterable[UUID], *, actor: str, reason: str | None = None, atomic: bool = False

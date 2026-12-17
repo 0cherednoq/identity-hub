@@ -300,3 +300,31 @@ def test_account_facets_api_is_public_and_documented() -> None:
     assert callable(Admin.account_facets)
     guide = (ROOT / "docs" / "guide" / "api.md").read_text(encoding="utf-8")
     assert all(f"`{name}`" in guide for name in ("AccountFacets", "account_page", "account_facets"))
+
+
+def test_account_view_api_is_public_and_documented() -> None:
+    from identity_hub.api.admin import Admin
+
+    assert {"AccountProjectionPage", "AccountViewOptions"} <= set(identity_hub.__all__)
+    assert callable(Admin.account_view_options)
+    assert callable(Admin.account_projection)
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert all(
+        f"`{name}`" in guide
+        for name in (
+            "AccountProjectionPage",
+            "AccountViewOptions",
+            "account_view_options",
+            "account_projection",
+        )
+    )
+
+
+def test_account_card_and_bulk_library_api_is_public_and_documented() -> None:
+    from identity_hub.api.data import IdentityData
+    from identity_hub.api.identities import Identities
+
+    assert callable(IdentityData.load_declared)
+    assert callable(Identities.apply_many)
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert all(f"`{name}`" in guide for name in ("load_declared", "apply_many", "require_complete"))

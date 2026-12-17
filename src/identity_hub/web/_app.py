@@ -9,11 +9,12 @@ from litestar.openapi.config import OpenAPIConfig
 from litestar.openapi.plugins import JsonRenderPlugin
 
 from identity_hub import IdentityHub
+from identity_hub.web._accounts import accounts_routes
 from identity_hub.web._auth import Auth, require_principal
 from identity_hub.web._catalog import catalog_routes
 from identity_hub.web._errors import error_response, error_specs, schema_response
 
-_SECTIONS = frozenset({"catalog"})
+_SECTIONS = frozenset({"catalog", "accounts"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,8 +49,9 @@ def create_identity_api(
             sorted(principal.spaces) if principal.spaces is not None else None,
         )
 
+    factories = {"catalog": catalog_routes, "accounts": accounts_routes}
     return Litestar(
-        route_handlers=[me, catalog_routes(hub, auth)] if "catalog" in sections else [me],
+        route_handlers=[me, *(factory(hub, auth) for name, factory in factories.items() if name in sections)],
         exception_handlers={Exception: error_response},
         logging_config=None,
         openapi_config=OpenAPIConfig(

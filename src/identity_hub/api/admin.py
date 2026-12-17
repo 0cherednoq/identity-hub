@@ -9,6 +9,14 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Literal
 
 from identity_hub.api._base import Namespace
+from identity_hub.errors import ValidationFailed
+from identity_hub.read.account_views import (
+    AccountProjectionPage,
+    AccountViewOptions,
+    project_account,
+    projection_columns,
+    view_options,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -114,6 +122,49 @@ class Admin(Namespace):
         )
 
     identity_page = account_page
+
+    async def account_view_options(self, service: str) -> AccountViewOptions:
+        """Колонки, блоки фильтров и вид по умолчанию для сервиса."""
+        return view_options(await self._space.hub.resolve_service(service))
+
+    async def account_projection(
+        self,
+        query: SearchQuery,
+        *,
+        options: AccountSearchOptions | None = None,
+        columns: Sequence[str] | None = None,
+        limit: int = 50,
+        after: str | None = None,
+        count: bool = True,
+    ) -> AccountProjectionPage:
+        """Страница выбранных колонок, включая сводку доступов по запросу."""
+        hub = self._space.hub
+        services = {
+            service.name: service
+            for service in await hub._active_services()
+            if not query.services or service.name in query.services
+        }
+        selected = projection_columns(tuple(services.values()), columns)
+        page = await self.account_page(
+            query,
+            options=options,
+            limit=limit,
+            after=after,
+            count=count,
+        )
+        accesses = (
+            await self._space.secrets.access_page([item.id for item in page.items])
+            if "access" in selected
+            else {}
+        )
+        return AccountProjectionPage(
+            tuple(
+                project_account(item, services.get(item.service), selected, accesses.get(item.id))
+                for item in page.items
+            ),
+            page.next_cursor,
+            page.total,
+        )
 
     async def import_runs(self, *, limit: int = 100) -> tuple[ImportRunInfo, ...]:
         """Последние фоновые прогоны импорта без входных данных и секретов."""
@@ -258,10 +309,19 @@ class Admin(Namespace):
         )
 
     async def selection_snapshot(
-        self, query: str | SearchQuery = "", *, options: AccountSearchOptions | None = None, limit: int = 1000
+        self,
+        query: str | SearchQuery = "",
+        *,
+        options: AccountSearchOptions | None = None,
+        limit: int = 1000,
+        require_complete: bool = False,
     ) -> AccountSelectionSnapshot:
         """Заморозить id и revision выборки для серверного bulk-действия.
 
+        С `require_complete=True` превышение лимита отклоняет всю выборку.
         Бывш. `account_selection_snapshot`.
         """
-        return await self._space._account_selection_snapshot(query, options=options, limit=limit)
+        snapshot = await self._space._account_selection_snapshot(query, options=options, limit=limit)
+        if require_complete and snapshot.truncated:
+            raise ValidationFailed(f"выборка содержит больше {limit} аккаунтов")
+        return snapshot

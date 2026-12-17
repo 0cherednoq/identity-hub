@@ -12,7 +12,7 @@ import contextlib
 import json
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -63,6 +63,8 @@ ACCOUNT_SORT_FIELDS = {
     "error_score": "error_score",
     "external_ref": "external_ref",
     "last_leased_at": "last_leased_at",
+    "last_synced_at": "synced_at",
+    "lease": "leased",
     "leased": "leased",
     "lifecycle": "lifecycle",
     "service": "service",
@@ -188,6 +190,9 @@ class AccountListItem:
     quotas: tuple[AccountQuotaInfo, ...]
     created_at: datetime
     updated_at: datetime
+    revision: int = 0
+    attributes: dict[str, Any] = field(default_factory=dict)
+    note: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,6 +429,7 @@ class SearchMixin(SpaceBase):
             history_by_id = await tx.last_lease_for(page_ids)
             usage_by_id = await tx.quota_usage_for(page_ids) if options.quota_kind is not None else {}
             now = await tx.now()
+            services = {service.name: service for service in self.hub.services}
             items: list[AccountListItem] = []
             for row in page_rows:
                 regions = regions_by_id.get(row.id, [])
@@ -432,20 +438,16 @@ class SearchMixin(SpaceBase):
                 proxy = proxies_by_id.get(row.id)
                 last_lease = history_by_id.get(row.id)
                 blockers = _account_blockers(row, now)
-                tier = _highest_tier(self.hub.service(row.service), frozenset(row.verified_factors))
+                service = services.get(row.service)
+                tier = _highest_tier(service, frozenset(row.verified_factors)) if service else None
+                tiers = service.tiers if service else ()
                 tier_rank = next(
-                    (
-                        index
-                        for index, candidate in enumerate(self.hub.service(row.service).tiers)
-                        if candidate.name == tier
-                    ),
-                    None,
+                    (index for index, candidate in enumerate(tiers) if candidate.name == tier), None
                 )
                 synced_values = [state.synced_at for _, _, state in regions if state.synced_at is not None]
                 outgoing, incoming, _ = link_counts.get(row.id, (0, 0, []))
                 quota_items: list[AccountQuotaInfo] = []
-                service = self.hub.service(row.service)
-                rule = service.operations.get(options.quota_kind) if options.quota_kind else None
+                rule = service.operations.get(options.quota_kind) if service and options.quota_kind else None
                 if rule is not None:
                     usage = usage_by_id.get(row.id, [])
                     used_by_window = {
@@ -517,6 +519,9 @@ class SearchMixin(SpaceBase):
                         quotas=tuple(quota_items),
                         created_at=row.created_at,
                         updated_at=row.updated_at,
+                        revision=row.revision,
+                        attributes=dict(row.attributes),
+                        note=row.note,
                     )
                 )
         next_cursor = (
@@ -543,7 +548,7 @@ class SearchMixin(SpaceBase):
         ):
             if unknown := values - allowed:
                 raise ValidationFailed(f"неизвестные значения {name}: {', '.join(sorted(unknown))}")
-        profile_key = options.sort_by.partition(":")[2] if options.sort_by.startswith("profile:") else None
+        profile_key = options.sort_by[8:] if options.sort_by.startswith(("profile:", "profile.")) else None
         available = (
             await self.hub._active_services()
             if q.filters or q.profile or profile_key is not None
@@ -582,7 +587,7 @@ class SearchMixin(SpaceBase):
             if len(kinds) > 1:
                 raise ValidationFailed(f"поле профиля имеет разные типы у выбранных сервисов: {profile_key}")
             profile_sort = ProfileSort({name: field.path for name, field in fields.items()}, kinds.pop())
-            sort_by = options.sort_by
+            sort_by = f"profile:{profile_key}"
         else:
             sort_by = ACCOUNT_SORT_FIELDS.get(options.sort_by, "")
             if not sort_by:

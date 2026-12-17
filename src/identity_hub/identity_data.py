@@ -23,6 +23,7 @@ from identity_hub.errors import (
     ServiceTemplateUnavailable,
     ValidationFailed,
 )
+from identity_hub.store.base import DataRow
 
 __all__ = ["DataRecord", "IdentityDataMixin"]
 
@@ -47,19 +48,23 @@ class IdentityDataMixin(SpaceBase):
                 identity.service, namespace, schema, schema_version
             )
             row = await tx.load_data(identity_id, namespace)
-        if row is None:
-            return None
-        if row.schema_version != schema_version:
-            raise ValidationFailed(
-                f"identity_data {namespace}: версия схемы {row.schema_version}, ожидалась {schema_version}"
-            )
-        try:
-            value = schema.model_validate(row.data)
-        except PydanticValidationError as exc:
-            raise ValidationFailed(
-                f"identity_data {namespace} не соответствует схеме", exc.errors()
-            ) from None
-        return DataRecord(value, row.schema_version, row.version, row.updated_at)
+        return _data_record(namespace, schema, schema_version, row)
+
+    async def _load_declared_data(self, identity_id: UUID) -> dict[str, DataRecord[BaseModel] | None]:
+        """Прочитать значения всех неймспейсов, объявленных сервисом аккаунта."""
+        async with self._tx() as tx:
+            identity = await self._identity(tx, identity_id)
+            try:
+                service = await self.hub._resolve_service(identity.service, include_disabled=True)
+            except NotFound:
+                return {}
+            records: dict[str, DataRecord[BaseModel] | None] = {}
+            for name, declaration in service.data.items():
+                spec = declaration if isinstance(declaration, DataNamespace) else DataNamespace(declaration)
+                records[name] = _data_record(
+                    name, spec.model, spec.version, await tx.load_data(identity_id, name)
+                )
+            return records
 
     async def _save_data(
         self,
@@ -103,3 +108,19 @@ class IdentityDataMixin(SpaceBase):
         if version is not None and version != declared.version:
             raise ValidationFailed(f"identity_data {namespace}: ожидалась версия схемы {declared.version}")
         return declared.version
+
+
+def _data_record[M: BaseModel](
+    namespace: str, schema: type[M], schema_version: int, row: DataRow | None
+) -> DataRecord[M] | None:
+    if row is None:
+        return None
+    if row.schema_version != schema_version:
+        raise ValidationFailed(
+            f"identity_data {namespace}: версия схемы {row.schema_version}, ожидалась {schema_version}"
+        )
+    try:
+        value = schema.model_validate(row.data)
+    except PydanticValidationError as exc:
+        raise ValidationFailed(f"identity_data {namespace} не соответствует схеме", exc.errors()) from None
+    return DataRecord(value, row.schema_version, row.version, row.updated_at)
