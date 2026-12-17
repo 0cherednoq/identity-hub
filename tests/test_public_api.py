@@ -347,3 +347,17 @@ def test_import_check_is_public_and_documented() -> None:
     assert callable(Imports.check)
     guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
     assert all(f"`{name}`" in guide for name in (*names, "imports.check"))
+
+
+def test_account_sources_are_public_and_documented() -> None:
+    import inspect
+
+    from identity_hub.api.imports import Imports
+
+    names = {"AccountSource", "Upload", "run_source_sync"}
+    assert names <= set(identity_hub.__all__)
+    assert callable(Imports.read_source)
+    param = inspect.signature(identity_hub.Service).parameters["sources"]
+    assert param.kind is inspect.Parameter.KEYWORD_ONLY and param.default == ()
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert all(f"`{name}`" in guide for name in (*names, "imports.read_source", "Service.sources"))

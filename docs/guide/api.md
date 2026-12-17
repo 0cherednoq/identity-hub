@@ -694,6 +694,15 @@ report = await space.imports.run(service=TELEGRAM, records=records, actor="opera
 Проверка ищет повторы и цели связей во всём входе. `run` делает это в пределах каждой пачки
 и учитывает уже записанные аккаунты предыдущих пачек.
 
+`Service.sources` — кортеж источников `AccountSource`. `imports.read_source` принимает сервис,
+индекс с нуля или точное название источника, `Upload` с путями к файлам, параметры Pydantic и
+`timeout` в секундах (по умолчанию 60, `None` снимает предел). Ошибка параметров при начале
+чтения поднимает `ValidationFailed`. Ошибка чтения или истечение времени даёт `ImportProblem`
+с названием источника и местом последнего элемента, если он был. Место записи — её
+`external_ref`, место проблемы — её `source`. Поток можно передать в `imports.check` или
+`imports.run`. При досрочном выходе из собственного цикла закройте поток через
+`contextlib.aclosing`. `run_source_sync` выполняет синхронный шаг источника в рабочем потоке.
+
 `verify_session` возвращает `SessionVerificationResult`; его `outcome` — `VALID`, `INVALID`,
 `CHALLENGED` или `FAILED`. `adopt_session` возвращает `SessionAdoptionResult` с исходами
 `ADOPTED`, `INVALID`, `CHALLENGED`, `FAILED`, итоговыми `auth` и `lifecycle`. `retryable=True`

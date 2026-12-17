@@ -7,10 +7,12 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Iterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
+
+from pydantic import BaseModel
 
 from identity_hub.acceptance import AcceptPolicy
 from identity_hub.api._base import Namespace
@@ -24,6 +26,7 @@ from identity_hub.importing import (
     OnExisting,
 )
 from identity_hub.service import Service
+from identity_hub.sources import Upload, _read_source
 
 if TYPE_CHECKING:
     from identity_hub.read.admin_state import ImportRunInfo
@@ -139,6 +142,25 @@ class Imports(Namespace):
             on_batch=on_batch,
             proxy_binding=proxy_binding,
             proxy_binding_reason=proxy_binding_reason,
+        )
+
+    def read_source(
+        self,
+        *,
+        service: Service | str,
+        source: int | str,
+        upload: Upload | None = None,
+        options: Mapping[str, Any] | BaseModel | None = None,
+        timeout: float | None = 60.0,
+    ) -> AsyncGenerator[ImportRecord | ImportProblem, None]:
+        """Читать источник по индексу с нуля или названию. Предел чтения задаётся в секундах."""
+        return _read_source(
+            self._space.hub,
+            service=service,
+            source=source,
+            upload=upload or Upload(),
+            options=options,
+            read_timeout=timeout,
         )
 
     async def stage(

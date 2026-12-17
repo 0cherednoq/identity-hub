@@ -203,12 +203,15 @@ from identity_hub.verifications import Verification
 
 __version__ = "1.0.0a13"
 
+from identity_hub.sources import AccountSource, Upload, run_source_sync
+
 __all__ = [
     "AcceptPolicy",
     "AccessDetail",
     "AccessSummary",
     "AccountFacets",
     "AccountProjectionPage",
+    "AccountSource",
     "AccountViewOptions",
     "AllOf",
     "AlreadyExists",
@@ -385,6 +388,7 @@ __all__ = [
     "TokenSession",
     "TransitionNotAllowed",
     "UpdateManyResult",
+    "Upload",
     "UserAgentData",
     "ValidationFailed",
     "Verification",
@@ -401,5 +405,6 @@ __all__ = [
     "current_lease",
     "exit_code",
     "http_status",
+    "run_source_sync",
     "structlog_processor",
 ]

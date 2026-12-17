@@ -338,6 +338,21 @@ report.merge_details                  # что MERGE добавил или на�
   пространством. Проблемы чтения из `ImportProblem` доступны в `report.problems`. Проверка
   учитывает вход как один список. При импорте связи между ещё не созданными аккаунтами
   должны оказаться в одной пачке либо вести в уже записанную пачку.
+- `space.imports.read_source(service=..., source=..., upload=..., options=..., timeout=...)`
+  читает источник сервиса и отдаёт поток для `run` или `check`. Передайте индекс с нуля или
+  название из `Service.sources`. При ошибке чтения или истечении времени поток заканчивается
+  проблемой, а ранее отданные записи остаются доступны потребителю. Для проверки и последующего
+  импорта создайте два потока либо сохраните выбранные записи между вызовами.
+
+  ```python
+  from identity_hub import Upload
+
+  records = space.imports.read_source(
+      service="example", source="Один аккаунт", upload=Upload(), options={"ref": "example-1"}
+  )
+  report = await space.imports.run(service="example", records=records, actor="operator")
+  ```
+
 - `space.imports.stage(...)` — фоновый импорт до 10 000 записей: данные сохраняются
   в JSON и обрабатываются диспетчером. Состояние — `imports.get(run_id)`, отмена —
   `imports.cancel(run_id)`.

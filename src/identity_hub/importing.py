@@ -7,7 +7,8 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import AsyncIterable, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -29,6 +30,7 @@ from identity_hub.enums import AuthState, ChangeSource, Lifecycle, SessionStatus
 from identity_hub.errors import IdentityHubError, NotFound, ValidationFailed, describe_error
 from identity_hub.events import EventDraft
 from identity_hub.service import Service
+from identity_hub.sources import _close_source, _file_importer, _iter_file_records
 from identity_hub.store.base import (
     ImportItemResult,
     NewCredentialRow,
@@ -43,7 +45,6 @@ from identity_hub.store.base import (
 if TYPE_CHECKING:
     from identity_hub.hub import IdentityHub
     from identity_hub.identities import PreparedIdentity
-    from identity_hub.protocols import FileImporter
 
 __all__ = [
     "BatchHook",
@@ -229,29 +230,30 @@ class ImportingMixin(SpaceBase):
             raise ValidationFailed("max_identities ≥ 1")
         report = ImportReport()
         batch: list[ImportRecord] = []
-        async for record in _aiter(records):
-            if isinstance(record, ImportProblem):
-                report.failed.append((record.source, record.message))
-                continue
-            batch.append(record)
-            if len(batch) >= batch_size:
-                await self._import_batch(
-                    svc,
-                    batch,
-                    mode,
-                    verify_sessions,
-                    on_batch_committed,
-                    actor,
-                    report,
-                    run_id,
-                    max_identities,
-                    merge_sessions,
-                    on_batch=on_batch,
-                    accept=accept_policy,
-                    proxy_binding=proxy_binding,
-                    proxy_binding_reason=proxy_binding_reason,
-                )
-                batch = []
+        async with _record_stream(records) as stream:
+            async for record in stream:
+                if isinstance(record, ImportProblem):
+                    report.failed.append((record.source, record.message))
+                    continue
+                batch.append(record)
+                if len(batch) >= batch_size:
+                    await self._import_batch(
+                        svc,
+                        batch,
+                        mode,
+                        verify_sessions,
+                        on_batch_committed,
+                        actor,
+                        report,
+                        run_id,
+                        max_identities,
+                        merge_sessions,
+                        on_batch=on_batch,
+                        accept=accept_policy,
+                        proxy_binding=proxy_binding,
+                        proxy_binding_reason=proxy_binding_reason,
+                    )
+                    batch = []
         if batch:
             await self._import_batch(
                 svc,
@@ -294,12 +296,12 @@ class ImportingMixin(SpaceBase):
             if problem is not None:
                 report.failed.append((path.name, problem))
                 continue
-            importer = next((i for i in svc.importers if i.can_import(path)), None)
+            importer = _file_importer(svc.importers, path)
             if importer is None:
                 report.failed.append((path.name, "нет импортёра для файла"))
                 continue
             try:
-                records = await _read_records(importer, path)
+                records = [record async for record in _iter_file_records(importer, path)]
             except Exception as exc:
                 # текст ошибки чтения содержит путь и фрагменты файла: в отчёт — только тип
                 logger.warning("импортёр не прочитал файл %s: %s", path.name, describe_error(exc))
@@ -454,25 +456,26 @@ class ImportingMixin(SpaceBase):
         report = ImportCheckReport()
         candidates: dict[int, _ImportCandidate] = {}
         seen: set[str] = set()
-        async for record in _aiter(records):
-            if isinstance(record, ImportProblem):
-                report.problems.append(record)
-                continue
-            ref = record.external_ref
-            try:
-                item = self._prepare_import_record(svc, record, seen, False, 3, "policy")
-            except Exception as exc:
-                report.records.append(
-                    ImportCheckRecord(ref, None, errors=_field_errors(exc), reason=_record_error(exc))
-                )
-                continue
-            if item is None:
-                report.records.append(ImportCheckRecord(ref, "duplicate", reason="дубликат в пачке"))
-                continue
-            candidate = item.candidate()
-            # Для поиска после чтения нужны только ключи и связи, а не подготовленные секреты.
-            candidates[len(report.records)] = replace(candidate, links=dict(candidate.links))
-            report.records.append(ImportCheckRecord(ref, "new"))
+        async with _record_stream(records) as stream:
+            async for record in stream:
+                if isinstance(record, ImportProblem):
+                    report.problems.append(record)
+                    continue
+                ref = record.external_ref
+                try:
+                    item = self._prepare_import_record(svc, record, seen, False, 3, "policy")
+                except Exception as exc:
+                    report.records.append(
+                        ImportCheckRecord(ref, None, errors=_field_errors(exc), reason=_record_error(exc))
+                    )
+                    continue
+                if item is None:
+                    report.records.append(ImportCheckRecord(ref, "duplicate", reason="дубликат в пачке"))
+                    continue
+                candidate = item.candidate()
+                # Для поиска после чтения нужны только ключи и связи, а не подготовленные секреты.
+                candidates[len(report.records)] = replace(candidate, links=dict(candidate.links))
+                report.records.append(ImportCheckRecord(ref, "new"))
         if not candidates:
             return report
 
@@ -1305,16 +1308,6 @@ def _record_error(exc: Exception) -> str:
     return str(exc) if isinstance(exc, IdentityHubError) else describe_error(exc)
 
 
-async def _read_records(importer: FileImporter, path: Path) -> list[ImportRecord]:
-    """`read` импортёра: async-генератор, `Iterable` или корутина со списком (R2-F27)."""
-    result: Any = importer.read(path)
-    if inspect.isawaitable(result):
-        result = await result
-    if hasattr(result, "__aiter__"):
-        return [record async for record in result]
-    return list(result)
-
-
 def _check_file(path: Path, base_dir: str | Path | None, max_bytes: int | None) -> tuple[Path, str | None]:
     """Путь с учётом `base_dir` и причина отказа: вне `base_dir`, нет файла, больше `max_bytes`."""
     if base_dir is not None:
@@ -1465,15 +1458,30 @@ def _to_json(value: Any) -> bytes:
     return pydantic_core.to_json(value)
 
 
-async def _aiter(
+@asynccontextmanager
+async def _record_stream(
     records: Iterable[ImportRecord | ImportProblem] | AsyncIterable[ImportRecord | ImportProblem],
-) -> AsyncIterable[ImportRecord | ImportProblem]:
+) -> AsyncIterator[AsyncIterator[ImportRecord | ImportProblem]]:
     if isinstance(records, AsyncIterable):
-        async for record in records:
-            yield record
+        stream = aiter(records)
+        try:
+            yield stream
+        except BaseException:
+            # Отмена возможна и между чтениями, пока потребитель записывает пачку.
+            try:
+                await _close_source(stream)
+            except Exception as exc:
+                logger.warning("поток импорта не закрыт: %s", describe_error(exc))
+            raise
     else:
-        for record in records:
-            yield record
+        yield _aiter_sync(records)
+
+
+async def _aiter_sync(
+    records: Iterable[ImportRecord | ImportProblem],
+) -> AsyncIterator[ImportRecord | ImportProblem]:
+    for record in records:
+        yield record
 
 
 def _identity_rows(prepared: Any, now: datetime) -> NewIdentityRows:
