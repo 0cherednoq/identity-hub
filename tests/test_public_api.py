@@ -337,3 +337,13 @@ def test_import_problem_is_public_and_documented() -> None:
     assert identity_hub.ImportProblem is ImportProblem
     guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
     assert "`ImportProblem`" in guide
+
+
+def test_import_check_is_public_and_documented() -> None:
+    from identity_hub.api.imports import Imports
+
+    names = {"ImportCheckReport", "ImportCheckRecord", "ImportFieldError"}
+    assert names <= set(identity_hub.__all__)
+    assert callable(Imports.check)
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert all(f"`{name}`" in guide for name in (*names, "imports.check"))

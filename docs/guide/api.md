@@ -686,6 +686,14 @@ report = await space.imports.run(service=TELEGRAM, records=records, actor="opera
 `ImportProblem` можно передавать вместе с `ImportRecord` в обычном или асинхронном потоке.
 Проблема чтения попадает в `ImportReport.failed` как пара `(source, message)`.
 
+`imports.check` принимает такой же поток и возвращает `ImportCheckReport` без записи в хранилище.
+В `records` лежат `ImportCheckRecord` в порядке чтения, в `problems` — ошибки источника.
+У записи есть `external_ref`, `match` (`new`, `existing`, `duplicate`, `other_space` или `None`
+при отказе подготовки), `identity_id` для совпадения в этом пространстве, `reason` и `errors`.
+У каждого `ImportFieldError` есть `path` и `message`. Пустой путь обозначает ошибку всей записи.
+Проверка ищет повторы и цели связей во всём входе. `run` делает это в пределах каждой пачки
+и учитывает уже записанные аккаунты предыдущих пачек.
+
 `verify_session` возвращает `SessionVerificationResult`; его `outcome` — `VALID`, `INVALID`,
 `CHALLENGED` или `FAILED`. `adopt_session` возвращает `SessionAdoptionResult` с исходами
 `ADOPTED`, `INVALID`, `CHALLENGED`, `FAILED`, итоговыми `auth` и `lifecycle`. `retryable=True`

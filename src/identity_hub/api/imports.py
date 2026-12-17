@@ -15,7 +15,14 @@ from uuid import UUID
 from identity_hub.acceptance import AcceptPolicy
 from identity_hub.api._base import Namespace
 from identity_hub.errors import NotFound
-from identity_hub.importing import BatchHook, ImportProblem, ImportRecord, ImportReport, OnExisting
+from identity_hub.importing import (
+    BatchHook,
+    ImportCheckReport,
+    ImportProblem,
+    ImportRecord,
+    ImportReport,
+    OnExisting,
+)
 from identity_hub.service import Service
 
 if TYPE_CHECKING:
@@ -78,6 +85,16 @@ class Imports(Namespace):
             proxy_binding=proxy_binding,
             proxy_binding_reason=proxy_binding_reason,
         )
+
+    async def check(
+        self,
+        *,
+        service: Service | str,
+        records: Iterable[ImportRecord | ImportProblem] | AsyncIterable[ImportRecord | ImportProblem],
+        on_existing: OnExisting | str = OnExisting.SKIP,
+    ) -> ImportCheckReport:
+        """Проверить записи и совпадения без записи. Повторы и связи проверяются во всём списке."""
+        return await self._space._check_import(service=service, records=records, on_existing=on_existing)
 
     async def run_files(
         self,

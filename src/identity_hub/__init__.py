@@ -129,7 +129,15 @@ from identity_hub.formats import (
     WebGl,
 )
 from identity_hub.hub import IdentityHub, Retention, SpaceHandle
-from identity_hub.importing import ImportProblem, ImportRecord, ImportReport, OnExisting
+from identity_hub.importing import (
+    ImportCheckRecord,
+    ImportCheckReport,
+    ImportFieldError,
+    ImportProblem,
+    ImportRecord,
+    ImportReport,
+    OnExisting,
+)
 from identity_hub.lease import Lease
 from identity_hub.logging import LeaseContextFilter, LeaseLogPolicy, structlog_processor
 from identity_hub.maintenance import MaintenanceSchedule
@@ -257,6 +265,9 @@ __all__ = [
     "IdentityHub",
     "IdentityHubError",
     "IdentityRef",
+    "ImportCheckRecord",
+    "ImportCheckReport",
+    "ImportFieldError",
     "ImportProblem",
     "ImportRecord",
     "ImportReport",
