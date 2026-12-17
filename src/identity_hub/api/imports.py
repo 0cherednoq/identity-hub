@@ -52,7 +52,7 @@ class Imports(Namespace):
         on_batch_committed: BatchHook | None = None,
         actor: str,
         run_id: UUID | None = None,
-        max_identities: int = 3,
+        max_identities: int | None = 3,
         on_batch: BatchHook | None = None,
         proxy_binding: Literal["policy", "trusted"] = "policy",
         proxy_binding_reason: str | None = None,
@@ -69,8 +69,9 @@ class Imports(Namespace):
         `on_existing="update"` применяет только переданные непустые поля и явную очистку
         через `ImportRecord.clear`. Повтор без изменений попадает в `skipped`. Негодная запись —
         в `failed` с причиной, остальные импортируются. `ImportProblem` добавляется в `failed`
-        парой `(source, message)`. `max_identities` — ёмкость прокси,
-        создаваемых из `ImportRecord.proxy`; запись сверх ёмкости прокси отклоняется.
+        парой `(source, message)`. `max_identities` — ёмкость прокси, создаваемых из
+        `ImportRecord.proxy` (по умолчанию 3, явное `None` снимает общий предел).
+        Запись сверх ёмкости прокси отклоняется.
         """
         return await self._space._import_many(
             service=service,
@@ -112,7 +113,7 @@ class Imports(Namespace):
         on_batch_committed: BatchHook | None = None,
         actor: str,
         run_id: UUID | None = None,
-        max_identities: int = 3,
+        max_identities: int | None = 3,
         base_dir: str | Path | None = None,
         max_bytes: int | None = None,
         on_batch: BatchHook | None = None,

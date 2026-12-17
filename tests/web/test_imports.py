@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 from zipfile import BadZipFile, ZipFile
 
+import pytest
 from pydantic import Base64Bytes, BaseModel, Field, field_validator
 
 from identity_hub import IdentityHub, ImportProblem, ImportRecord, OnExisting, SecretRef, Service
@@ -156,6 +157,31 @@ def archive_bytes() -> bytes:
         archive.writestr("keep", "")
         archive.writestr("exclude", "")
     return stream.getvalue()
+
+
+@pytest.mark.parametrize("unlimited", [False, True])
+async def test_import_proxy_capacity(api_client, account_backend, unlimited):
+    async with IdentityHub(**account_backend, services=[make_service(ArchiveSource())]) as hub:
+        space = await hub.spaces.ensure("main", "Основное")
+        app = create_identity_api(hub=hub, auth=auth)
+        body = {
+            "service": "example",
+            "records": [
+                {
+                    "external_ref": "proxy-import",
+                    "profile": {"name": "Импорт"},
+                    "proxy": "http://gate.example:80",
+                }
+            ],
+        }
+        if unlimited:
+            body["max_identities"] = None
+        async with api_client(app) as client:
+            response = await client.post(f"{IMPORTS}/run", headers=WRITE, json=body)
+        assert response.status_code == 200, response.text
+        assert len(response.json()["created"]) == 1 and not response.json()["failed"]
+        (proxy,) = (await space.proxies.list()).items
+        assert proxy.max_identities == (None if unlimited else 3)
 
 
 async def test_edit_and_import_matches_library(api_client, account_backend):

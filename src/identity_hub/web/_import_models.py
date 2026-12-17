@@ -169,7 +169,7 @@ class ImportExecuteRequest(ImportCheckRequest):
 @dataclass(slots=True)
 class ImportRunRequest(ImportExecuteRequest):
     batch_size: int = 500
-    max_identities: int = 3
+    max_identities: int | None = 3
 
 
 @dataclass(slots=True)

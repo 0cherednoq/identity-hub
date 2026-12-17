@@ -1079,7 +1079,12 @@ class ProxyRecord(IdentityHubBase):
     disabled_reason: Mapped[str | None] = mapped_column(Text)
     disabled_by: Mapped[str | None] = mapped_column(String(128))
     disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    max_identities: Mapped[int] = mapped_column(Integer, default=3)
+    max_identities: Mapped[int | None]
+    kind: Mapped[str | None] = mapped_column(String(16))
+    country: Mapped[str | None] = mapped_column(String(2))
+    country_source: Mapped[str | None] = mapped_column(String(16))
+    down_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resting_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     bound_count: Mapped[int] = mapped_column(
         Integer, default=0, server_default=text("0")
     )  # D-117, миграция 0004
@@ -1097,6 +1102,13 @@ class ProxyRecord(IdentityHubBase):
         CheckConstraint("draining_count >= 0", name="draining_count_nonnegative"),
         CheckConstraint("max_identities >= 1", name="max_identities_positive"),
         CheckConstraint("port BETWEEN 1 AND 65535", name="port_valid"),
+        CheckConstraint("kind IN ('residential', 'mobile', 'datacenter')", name="kind_valid"),
+        CheckConstraint("country ~ '^[A-Z]{2}$'", name="country_format"),
+        CheckConstraint("country_source IN ('manual', 'exit_ip', 'proxy_ip')", name="country_source_valid"),
+        CheckConstraint("(country IS NULL) = (country_source IS NULL)", name="country_source_pair"),
+        Index("ix_ih_proxies_space_country", "space_id", "country", "created_at", "id"),
+        Index("ix_ih_proxies_space_kind", "space_id", "kind", "created_at", "id"),
+        Index("ix_ih_proxies_space_status", "space_id", "status", "created_at", "id"),
         Index("ix_ih_proxies_pick", "space_id", "pool", "status"),
         Index("ix_ih_proxies_space_id", "space_id", "id"),
         Index("ix_ih_proxies_host", "host", postgresql_using="gin", postgresql_ops={"host": "gin_trgm_ops"}),
@@ -1115,9 +1127,34 @@ class ProxyGroupRecord(IdentityHubBase):
     )
     revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
 
+    title: Mapped[str] = mapped_column(String(200))
+    access: Mapped[list[str] | None] = mapped_column(ARRAY(String(64)))
+    provider_url: Mapped[str | None] = mapped_column(Text)
+    default_kind: Mapped[str | None] = mapped_column(String(16))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
     __table_args__ = (
+        CheckConstraint("default_kind IN ('residential', 'mobile', 'datacenter')", name="default_kind_valid"),
         CheckConstraint("capacity_accounting IN ('bindings', 'allocations')", name="accounting_valid"),
         CheckConstraint("revision > 0", name="revision_positive"),
+    )
+
+
+class ServiceProxyPolicyRecord(IdentityHubBase):
+    """Настройки прокси сервиса, общие для всех пространств."""
+
+    __tablename__ = "ih_service_proxy_policies"
+
+    service: Mapped[str] = mapped_column(ForeignKey("ih_services.name", ondelete="CASCADE"), primary_key=True)
+    settings: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    revision: Mapped[int]
+    updated_by: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint("revision > 0", name="revision_positive"),
+        CheckConstraint("jsonb_typeof(settings) = 'object'", name="settings_object"),
     )
 
 

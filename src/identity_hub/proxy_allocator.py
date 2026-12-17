@@ -75,7 +75,7 @@ async def validate_proxy_change(tx: StoreTx, proxy_id: UUID, values: dict[str, A
         for allocation in allocations:
             if allocation.state != "bound" or await tx.proxy_allocation_in_use(allocation.id):
                 raise ValidationFailed("managed proxy mutation requires drain")
-    if "max_identities" in values and values["max_identities"] < (
+    if values.get("max_identities") is not None and values["max_identities"] < (
         row.bound_count + row.reserved_count + row.draining_count
     ):
         raise ValidationFailed("proxy capacity cannot be lower than occupied slots")
@@ -105,7 +105,7 @@ async def _write(
     if min(counts.values()) < 0:
         raise ValidationFailed("proxy allocation counters require reconciliation")
     before = proxy.bound_count + proxy.reserved_count + proxy.draining_count
-    if sum(counts.values()) > before and sum(counts.values()) > proxy.max_identities:
+    if proxy.max_identities is not None and sum(counts.values()) > max(before, proxy.max_identities):
         raise LeaseUnavailable("proxy has no available capacity", reason=LeaseUnavailableReason.NO_PROXY)
     await tx.proxy_store_allocation(row)
     await tx.proxy_set_counters(row.proxy_id, **counts)
@@ -209,7 +209,7 @@ async def configure_group(tx: StoreTx, name: str, accounting: str) -> tuple[Prox
             raise ValidationFailed("drain active proxy allocations before switching accounting")
     counts = Counter(row.proxy_id for row in bindings)
     if accounting == "allocations":
-        if any(counts[row.id] > row.max_identities for row in proxies):
+        if any(row.max_identities is not None and counts[row.id] > row.max_identities for row in proxies):
             raise ValidationFailed("legacy bindings exceed physical proxy capacity")
         now = await tx.now()
         for binding in bindings:
@@ -220,7 +220,12 @@ async def configure_group(tx: StoreTx, name: str, accounting: str) -> tuple[Prox
             await tx.proxy_store_binding(binding.identity_id, allocation)
     for proxy in proxies:
         await tx.proxy_set_counters(proxy.id, bound=counts[proxy.id], reserved=0, draining=0)
-    row = ProxyGroupRow(tx.space.id, name, accounting, (current.revision + 1) if current else 1)
+    now = await tx.now()
+    row = (
+        replace(current, capacity_accounting=accounting, revision=current.revision + 1, updated_at=now)
+        if current is not None
+        else ProxyGroupRow(tx.space.id, name, accounting, title=name, created_at=now, updated_at=now)
+    )
     await tx.proxy_store_group(row)
     return row, True
 
@@ -299,7 +304,7 @@ async def reserve(
     if chosen is None or chosen.pool != group or not chosen.issuable:
         raise LeaseUnavailable("proxy became unavailable", reason=LeaseUnavailableReason.NO_PROXY)
     if max_identities is not None and (
-        isinstance(max_identities, bool) or max_identities < 1 or max_identities > chosen.max_identities
+        chosen.max_identities is not None and max_identities > chosen.max_identities
     ):
         raise ValidationFailed("proxy policy cannot exceed physical capacity")
     for row in active:
@@ -308,7 +313,10 @@ async def reserve(
                 return row
             raise ProxyAssignmentConflict("assignment_changed", row.id)
     capacity = chosen.max_identities if max_identities is None else max_identities
-    if chosen.bound_count + chosen.reserved_count + chosen.draining_count >= capacity:
+    if (
+        capacity is not None
+        and chosen.bound_count + chosen.reserved_count + chosen.draining_count >= capacity
+    ):
         raise ProxyCapacityChanged()
     now = await tx.now()
     binding = bindings[0] if bindings else None
@@ -737,7 +745,9 @@ async def rebind(
         for row in active:
             if row.proxy_id == proxy_id:
                 raise ProxyAssignmentConflict("assignment_changed", row.id)
-        if target.bound_count + target.reserved_count + target.draining_count >= target.max_identities:
+        if target.max_identities is not None and (
+            target.bound_count + target.reserved_count + target.draining_count >= target.max_identities
+        ):
             raise LeaseUnavailable(
                 "target proxy has no available capacity", reason=LeaseUnavailableReason.NO_PROXY
             )

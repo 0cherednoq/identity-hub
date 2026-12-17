@@ -137,8 +137,35 @@ proxy = await space.proxies.get(proxy.id)                                  # б�
 - Схемы: `http`, `https`, `socks4`, `socks5`, `socks5h`, `mtproxy`.
 - Логин, пароль, хост и порт хранятся открыто.
 - Дубликаты определяются по `схема + хост + порт + логин` и не создаются повторно.
-- `max_identities` — лимит постоянных пар в bindings; в allocations — общий лимит bound/reserved/draining.
+- `max_identities` — лимит постоянных пар в bindings, общий лимит bound/reserved/draining в
+  allocations. При создании и импорте прокси предел по умолчанию равен 3. Чтобы создать
+  прокси без общего предела, передайте `max_identities=None`.
 - Прокси из `ImportRecord.proxy` при импорте добавляются в группу `proxy_policy.group` сервиса.
+
+### Группы и метаданные
+
+```python
+await space.proxies.create_group(
+    "mobile-de", title="Мобильные в Германии", access=["telegram"],
+    provider_url="https://provider.example", default_kind="mobile",
+)
+proxy, _ = await space.proxies.ensure("http://gateway.example:8080", group="mobile-de")
+await space.proxies.update(proxy.id, country="DE", country_source="exit_ip", actor="operator")
+page = await space.proxies.list(group="mobile-de", kind="mobile", country="DE", status="alive")
+```
+
+Ключ группы используется в `ProxyPolicy.group`. Через `update_group` меняются название, доступ,
+ссылка на поставщика и тип по умолчанию. `access=None` означает общую группу, пустой список
+означает отсутствие разрешённых сервисов. Значение пока хранится для будущего применения
+правил выбора. `list_groups()` включает пустые группы, `delete_group(name)` удаляет только
+пустую группу. Создание через `create_group` сразу включает учёт allocations. Группы, которые
+появляются автоматически при добавлении или переносе прокси, используют bindings.
+
+Тип прокси может быть `residential`, `mobile`, `datacenter` или `None`. При добавлении прокси
+без типа берётся текущий тип группы. Страна задаётся кодом ISO 3166-1 alpha-2. Источники
+по убыванию точности — `manual`, `exit_ip`, `proxy_ip`. Если источник пропущен, явное указание
+страны считается ручным. Менее точное значение пропускается. Смена схемы, хоста или порта
+очищает страну и источник. При той же правке можно передать страну для нового адреса.
 
 Пачка из своей таблицы — структурными записями, со своим `id` и сопоставлением результата:
 
@@ -162,7 +189,8 @@ for item in result.items:                                 # в порядке в
   уже есть в пространстве или встретился в пачке раньше, даёт id существующего прокси и
   `created=False`; при `on_conflict="fail"` (по умолчанию) такая пачка откатывается целиком.
 - `ProxyCreate.id` задаёт id прокси — удобно, когда источник правды о прокси — таблица
-  приложения. `max_identities` записи перекрывает значение параметра.
+  приложения. Пропущенный `max_identities` записи наследует значение из `create_many`.
+  Явно переданное значение, включая `None`, перекрывает лимит пачки.
 - В пачке до 1000 записей; число запросов к БД от её размера не зависит.
 
 Изменить и удалить:

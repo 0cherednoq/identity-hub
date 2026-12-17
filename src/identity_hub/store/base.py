@@ -685,8 +685,11 @@ class NewProxy:
     host: str
     port: int
     fingerprint: str
-    max_identities: int
+    max_identities: int | None
     secret: dict[str, Any] = field(repr=False)
+    kind: str | None = None
+    country: str | None = None
+    country_source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -709,7 +712,7 @@ class ProxyRow:
     checked_at: datetime | None
     pinned_until: datetime | None
     pending_observation: str | None
-    max_identities: int
+    max_identities: int | None
     created_at: datetime
     secret: dict[str, Any] = field(repr=False)
     # намерение оператора (D-224): выключенный прокси не выдаётся и не трогается автоматикой
@@ -720,6 +723,11 @@ class ProxyRow:
     reserved_count: int = 0
     draining_count: int = 0
     bound_count: int = 0
+    kind: str | None = None
+    country: str | None = None
+    country_source: str | None = None
+    down_since: datetime | None = None
+    resting_until: datetime | None = None
 
     @property
     def issuable(self) -> bool:
@@ -745,10 +753,15 @@ class ProxyReadRow:
     checked_at: datetime | None
     pinned_until: datetime | None
     pending_observation: str | None
-    max_identities: int
+    max_identities: int | None
     bound_count: int
     in_lease_count: int
     created_at: datetime
+    kind: str | None = None
+    country: str | None = None
+    country_source: str | None = None
+    down_since: datetime | None = None
+    resting_until: datetime | None = None
     enabled: bool = True
     disabled_reason: str | None = None
     disabled_by: str | None = None
@@ -769,6 +782,23 @@ class ProxyGroupRow:
     name: str
     capacity_accounting: str = "bindings"
     revision: int = 1
+    title: str = ""
+    access: tuple[str, ...] | None = None
+    provider_url: str | None = None
+    default_kind: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceProxyPolicyRow:
+    """Сохранённые блоки правил сервиса, общие для всех пространств."""
+
+    service: str
+    settings: dict[str, Any]
+    revision: int
+    updated_by: str
+    updated_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -829,7 +859,7 @@ class ProxyPoolCapacityRow:
     quarantined: int
     dead: int
     other: int
-    max_identities: int
+    max_identities: int | None
     bound_count: int
     in_lease_count: int
     disabled: int = 0  # выключено оператором; статусы считаются по всем прокси группы
@@ -1833,6 +1863,21 @@ class StoreTx(ABC):
     async def proxy_store_group(self, row: ProxyGroupRow) -> None: ...
 
     @abstractmethod
+    async def proxy_list_groups(self) -> list[ProxyGroupRow]: ...
+
+    @abstractmethod
+    async def proxy_delete_group(self, name: str) -> bool: ...
+
+    @abstractmethod
+    async def get_service_proxy_policy(self, service: str) -> ServiceProxyPolicyRow | None: ...
+
+    @abstractmethod
+    async def put_service_proxy_policy(
+        self, service: str, settings: dict[str, Any], *, expected_revision: int, actor: str
+    ) -> ServiceProxyPolicyRow:
+        """Записать все блоки. Ревизия 0 означает отсутствие записи."""
+
+    @abstractmethod
     async def proxy_group_proxies(self, group: str) -> list[ProxyRow]: ...
 
     @abstractmethod
@@ -2024,6 +2069,8 @@ class StoreTx(ABC):
         status: str | None,
         capacity: str | None,
         enabled: bool | None = None,
+        kind: str | None = None,
+        country: str | None = None,
     ) -> list[ProxyReadRow]: ...
 
     @abstractmethod

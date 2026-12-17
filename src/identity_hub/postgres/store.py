@@ -146,6 +146,7 @@ from identity_hub.postgres.models import (
     ProxyRecord,
     QuotaUsageRecord,
     RegionStateRecord,
+    ServiceProxyPolicyRecord,
     ServiceRecord,
     SessionRecord,
     SpaceRecord,
@@ -241,6 +242,7 @@ from identity_hub.store.base import (
     QuotaWindow,
     RuntimeServiceRow,
     SearchFilter,
+    ServiceProxyPolicyRow,
     ServiceRow,
     SessionAccessRow,
     SessionHistoryRow,
@@ -283,6 +285,7 @@ PROVIDER_OPERATIONS = cast(Table, ProviderOperationRecord.__table__)
 PROXIES = cast(Table, ProxyRecord.__table__)
 BINDINGS = cast(Table, BindingRecord.__table__)
 PROXY_GROUPS = cast(Table, ProxyGroupRecord.__table__)
+SERVICE_PROXY_POLICIES = cast(Table, ServiceProxyPolicyRecord.__table__)
 PROXY_ALLOCATIONS = cast(Table, ProxyAllocationRecord.__table__)
 CHALLENGES = cast(Table, ChallengeRecord.__table__)
 VERIFICATIONS = cast(Table, VerificationRecord.__table__)
@@ -2852,21 +2855,77 @@ class PgTx(StoreTx):
             .mappings()
             .one_or_none()
         )
-        result = ProxyGroupRow(**row) if row else None
+        result = _proxy_group_row(row) if row else None
         self._proxy_group_cache[name] = result
         return result
 
     async def proxy_store_group(self, row: ProxyGroupRow) -> None:
         if row.space_id != self.space.id:
             raise SpaceMismatch("proxy group belongs to another space")
-        stmt = insert(PROXY_GROUPS).values(**{f.name: getattr(row, f.name) for f in fields(row)})
+        values = {f.name: getattr(row, f.name) for f in fields(row)}
+        values.update(
+            title=row.title or row.name,
+            created_at=row.created_at or func.now(),
+            updated_at=row.updated_at or func.now(),
+        )
+        stmt = insert(PROXY_GROUPS).values(**values)
         await self.execute(
             stmt.on_conflict_do_update(
                 index_elements=[PROXY_GROUPS.c.space_id, PROXY_GROUPS.c.name],
-                set_={"capacity_accounting": row.capacity_accounting, "revision": row.revision},
+                set_={
+                    key: stmt.excluded[key] for key in values if key not in {"space_id", "name", "created_at"}
+                },
             )
         )
         self._proxy_group_cache[row.name] = row
+
+    async def proxy_list_groups(self) -> list[ProxyGroupRow]:
+        rows = await self.execute(
+            select(PROXY_GROUPS).where(PROXY_GROUPS.c.space_id == self.space.id).order_by(PROXY_GROUPS.c.name)
+        )
+        return [_proxy_group_row(row) for row in rows.mappings()]
+
+    async def proxy_delete_group(self, name: str) -> bool:
+        stmt = (
+            delete(PROXY_GROUPS)
+            .where(PROXY_GROUPS.c.space_id == self.space.id, PROXY_GROUPS.c.name == name)
+            .where(
+                ~select(PROXIES.c.id)
+                .where(PROXIES.c.space_id == self.space.id, PROXIES.c.pool == name)
+                .exists()
+            )
+            .returning(PROXY_GROUPS.c.name)
+        )
+        removed = (await self.execute(stmt)).scalar_one_or_none() is not None
+        if removed:
+            self._proxy_group_cache.pop(name, None)
+        return removed
+
+    async def get_service_proxy_policy(self, service: str) -> ServiceProxyPolicyRow | None:
+        table = SERVICE_PROXY_POLICIES
+        row = (await self.execute(select(table).where(table.c.service == service))).mappings().one_or_none()
+        return ServiceProxyPolicyRow(**row) if row is not None else None
+
+    async def put_service_proxy_policy(
+        self, service: str, settings: dict[str, Any], *, expected_revision: int, actor: str
+    ) -> ServiceProxyPolicyRow:
+        if (
+            await self.execute(select(ServiceRecord.name).where(ServiceRecord.name == service))
+        ).scalar_one_or_none() is None:
+            raise NotFound("service", service)
+        table = SERVICE_PROXY_POLICIES
+        values = dict(
+            settings=settings, revision=expected_revision + 1, updated_by=actor, updated_at=func.now()
+        )
+        if expected_revision == 0:
+            stmt = insert(table).values(service=service, **values).on_conflict_do_nothing()
+            row = (await self.execute(stmt.returning(table))).mappings().one_or_none()
+        else:
+            change = update(table).where(table.c.service == service, table.c.revision == expected_revision)
+            row = (await self.execute(change.values(**values).returning(table))).mappings().one_or_none()
+        if row is None:
+            raise ConcurrentModification("service_proxy_policy", service)
+        return ServiceProxyPolicyRow(**row)
 
     async def proxy_group_proxies(self, group: str) -> list[ProxyRow]:
         rows = (
@@ -3273,6 +3332,9 @@ class PgTx(StoreTx):
                 port=row.port,
                 fingerprint=row.fingerprint,
                 max_identities=row.max_identities,
+                kind=self._proxy_insert_kind(row),
+                country=row.country,
+                country_source=row.country_source,
                 payload=row.secret,
             )
             .on_conflict_do_nothing(index_elements=[PROXIES.c.space_id, PROXIES.c.fingerprint])
@@ -3314,6 +3376,9 @@ class PgTx(StoreTx):
                             "port": row.port,
                             "fingerprint": row.fingerprint,
                             "max_identities": row.max_identities,
+                            "kind": self._proxy_insert_kind(row),
+                            "country": row.country,
+                            "country_source": row.country_source,
                             "payload": row.secret,
                         }
                         for row in pending.values()
@@ -3342,13 +3407,24 @@ class PgTx(StoreTx):
         )
         return {r["fingerprint"]: _proxy_row(r) for r in (await self.execute(stmt)).mappings()}
 
+    def _proxy_insert_kind(self, row: NewProxy) -> Any:
+        if row.kind is not None:
+            return row.kind
+        return (
+            select(PROXY_GROUPS.c.default_kind)
+            .where(PROXY_GROUPS.c.space_id == self.space.id, PROXY_GROUPS.c.name == row.pool)
+            .scalar_subquery()
+        )
+
     async def _proxy_ensure_groups(self, names: Sequence[str]) -> None:
         if names:
             for name in names:
                 self._proxy_group_cache.pop(name, None)
             await self.execute(
                 insert(PROXY_GROUPS)
-                .values([{"space_id": self.space.id, "name": name} for name in sorted(set(names))])
+                .values(
+                    [{"space_id": self.space.id, "name": name, "title": name} for name in sorted(set(names))]
+                )
                 .on_conflict_do_nothing(index_elements=[PROXY_GROUPS.c.space_id, PROXY_GROUPS.c.name])
             )
 
@@ -3495,7 +3571,10 @@ class PgTx(StoreTx):
             PROXIES.c.pool == pool,
             PROXIES.c.status == ProxyStatus.ALIVE,
             PROXIES.c.enabled.is_(True),
-            PROXIES.c.bound_count + PROXIES.c.reserved_count + PROXIES.c.draining_count < capacity,
+            or_(
+                capacity.is_(None),
+                PROXIES.c.bound_count + PROXIES.c.reserved_count + PROXIES.c.draining_count < capacity,
+            ),
         ]
         if proxy_id is not None:
             alive.append(PROXIES.c.id == proxy_id)
@@ -3582,7 +3661,10 @@ class PgTx(StoreTx):
                         PROXIES.c.space_id == self.space.id,
                         PROXIES.c.status == ProxyStatus.ALIVE,
                         PROXIES.c.enabled.is_(True),
-                        PROXIES.c.bound_count < PROXIES.c.max_identities,
+                        or_(
+                            PROXIES.c.max_identities.is_(None),
+                            PROXIES.c.bound_count < PROXIES.c.max_identities,
+                        ),
                     )
                     .values(bound_count=PROXIES.c.bound_count + 1)
                     .returning(*PROXIES.c)
@@ -3661,6 +3743,8 @@ class PgTx(StoreTx):
         status: str | None,
         capacity: str | None,
         enabled: bool | None = None,
+        kind: str | None = None,
+        country: str | None = None,
     ) -> list[ProxyReadRow]:
         binding_counts = (
             select(BINDINGS.c.proxy_id, func.count().label("bound_count"))
@@ -3701,6 +3785,11 @@ class PgTx(StoreTx):
                 PROXIES.c.checked_at,
                 PROXIES.c.pinned_until,
                 PROXIES.c.pending_observation,
+                PROXIES.c.kind,
+                PROXIES.c.country,
+                PROXIES.c.country_source,
+                PROXIES.c.down_since,
+                PROXIES.c.resting_until,
                 PROXIES.c.max_identities,
                 bound.label("bound_count"),
                 PROXIES.c.reserved_count,
@@ -3729,8 +3818,12 @@ class PgTx(StoreTx):
             stmt = stmt.where(PROXIES.c.status == status)
         if enabled is not None:
             stmt = stmt.where(PROXIES.c.enabled.is_(enabled))
+        if country is not None:
+            stmt = stmt.where(PROXIES.c.country == country)
+        if kind is not None:
+            stmt = stmt.where(PROXIES.c.kind == kind)
         if capacity == "available":
-            stmt = stmt.where(occupied < PROXIES.c.max_identities)
+            stmt = stmt.where(or_(PROXIES.c.max_identities.is_(None), occupied < PROXIES.c.max_identities))
         elif capacity == "full":
             stmt = stmt.where(occupied >= PROXIES.c.max_identities)
         elif capacity == "unbound":
@@ -3806,6 +3899,11 @@ class PgTx(StoreTx):
                         PROXIES.c.checked_at,
                         PROXIES.c.pinned_until,
                         PROXIES.c.pending_observation,
+                        PROXIES.c.kind,
+                        PROXIES.c.country,
+                        PROXIES.c.country_source,
+                        PROXIES.c.down_since,
+                        PROXIES.c.resting_until,
                         PROXIES.c.max_identities,
                         bound.label("bound_count"),
                         PROXIES.c.reserved_count,
@@ -3869,7 +3967,12 @@ class PgTx(StoreTx):
                     func.count()
                     .filter(PROXIES.c.status.not_in(("alive", "quarantined", "dead")))
                     .label("other"),
-                    func.sum(PROXIES.c.max_identities).label("max_identities"),
+                    case(
+                        (
+                            func.count(PROXIES.c.max_identities) == func.count(),
+                            func.sum(PROXIES.c.max_identities),
+                        ),
+                    ).label("max_identities"),
                     func.sum(bound).label("bound_count"),
                     func.sum(PROXIES.c.reserved_count).label("reserved_count"),
                     func.sum(PROXIES.c.draining_count).label("draining_count"),
@@ -6687,6 +6790,12 @@ def _new_cursor(consumer: str, start_now: bool) -> dict[str, Any]:
 
 def _proxy_allocation_row(row: Any) -> ProxyAllocationRow:
     return ProxyAllocationRow(**{field.name: row[field.name] for field in fields(ProxyAllocationRow)})
+
+
+def _proxy_group_row(row: Any) -> ProxyGroupRow:
+    return ProxyGroupRow(
+        **(dict(row) | {"access": tuple(row["access"]) if row["access"] is not None else None})
+    )
 
 
 def _proxy_row(row: Any) -> ProxyRow:

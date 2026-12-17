@@ -9,6 +9,7 @@ from uuid import UUID
 
 from identity_hub._space import SpaceBase
 from identity_hub.errors import NotFound, ValidationFailed
+from identity_hub.proxy_metadata import normalize_country, validate_kind
 from identity_hub.store.base import (
     ProxyBindingHistoryRow,
     ProxyBoundIdentityRow,
@@ -25,6 +26,8 @@ class ProxyFilters:
     status: str | None = None
     capacity: ProxyCapacity | None = None
     enabled: bool | None = None  # None — все; False — только выключенные оператором
+    kind: str | None = None
+    country: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,14 +47,19 @@ class ProxyCard:
     checked_at: datetime | None
     pinned_until: datetime | None
     pending_observation: str | None
-    max_identities: int
+    max_identities: int | None
     bound_count: int
-    available_capacity: int
-    capacity_utilization: float
+    available_capacity: int | None
+    capacity_utilization: float | None
     in_lease_count: int
     created_at: datetime
     actions_available: bool
     actions_unavailable_reason: str
+    kind: str | None = None
+    country: str | None = None
+    country_source: str | None = None
+    down_since: datetime | None = None
+    resting_until: datetime | None = None
     enabled: bool = True
     disabled_reason: str | None = None
     disabled_by: str | None = None
@@ -71,11 +79,11 @@ class ProxyPoolCapacity:
     quarantined: int
     dead: int
     other: int
-    max_identities: int
+    max_identities: int | None
     bound_count: int
-    available_capacity: int
+    available_capacity: int | None
     in_lease_count: int
-    utilization: float
+    utilization: float | None
     disabled: int = 0
     reserved_count: int = 0
     draining_count: int = 0
@@ -105,7 +113,7 @@ class ProxyDetail:
 
 
 def _card(row: ProxyReadRow) -> ProxyCard:
-    available = max(0, row.max_identities - row.occupied_count)
+    available = max(0, row.max_identities - row.occupied_count) if row.max_identities is not None else None
     return ProxyCard(
         id=row.id,
         pool=row.pool,
@@ -125,11 +133,16 @@ def _card(row: ProxyReadRow) -> ProxyCard:
         max_identities=row.max_identities,
         bound_count=row.bound_count,
         available_capacity=available,
-        capacity_utilization=row.occupied_count / row.max_identities,
+        capacity_utilization=row.occupied_count / row.max_identities if row.max_identities else None,
         in_lease_count=row.in_lease_count,
         created_at=row.created_at,
         actions_available=False,
         actions_unavailable_reason="Действия станут доступны после A3.4.",
+        kind=row.kind,
+        country=row.country,
+        country_source=row.country_source,
+        down_since=row.down_since,
+        resting_until=row.resting_until,
         enabled=row.enabled,
         disabled_reason=row.disabled_reason,
         disabled_by=row.disabled_by,
@@ -143,7 +156,7 @@ def _card(row: ProxyReadRow) -> ProxyCard:
 
 
 def _pool(row: ProxyPoolCapacityRow) -> ProxyPoolCapacity:
-    available = max(0, row.max_identities - row.occupied_count)
+    available = max(0, row.max_identities - row.occupied_count) if row.max_identities is not None else None
     return ProxyPoolCapacity(
         pool=row.pool,
         proxies=row.proxies,
@@ -155,7 +168,7 @@ def _pool(row: ProxyPoolCapacityRow) -> ProxyPoolCapacity:
         bound_count=row.bound_count,
         available_capacity=available,
         in_lease_count=row.in_lease_count,
-        utilization=row.occupied_count / row.max_identities if row.max_identities else 0.0,
+        utilization=row.occupied_count / row.max_identities if row.max_identities else None,
         disabled=row.disabled,
         reserved_count=row.reserved_count,
         draining_count=row.draining_count,
@@ -184,6 +197,8 @@ class ProxyReadMixin(SpaceBase):
     ) -> ProxyPage:
         filters = filters or ProxyFilters()
         _validate(limit, filters)
+        validate_kind(filters.kind)
+        country = normalize_country(filters.country)
         async with self._tx(own=True) as tx:
             rows = await tx.proxy_read_page(
                 limit=limit + 1,
@@ -192,6 +207,8 @@ class ProxyReadMixin(SpaceBase):
                 status=filters.status,
                 capacity=filters.capacity,
                 enabled=filters.enabled,
+                kind=filters.kind,
+                country=country,
             )
             pools = await tx.proxy_pool_capacities()
         visible = rows[:limit]
