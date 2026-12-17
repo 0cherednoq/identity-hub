@@ -25,7 +25,6 @@ _SYSTEM_FILTERS = {
     "last_synced_at",
     "requirements",
 }
-_EXTRA_SORTS = {"lease": "leased", "last_synced_at": "synced_at"}
 _SYSTEM_COLUMNS = (
     *(field.name for field in fields(AccountListItem) if field.name != "verification_tier_rank"),
     "access",
@@ -75,7 +74,7 @@ def _column_catalog(service: Service) -> tuple[FieldInfo, ...]:
     system = tuple(
         replace(
             catalog[key] if key in catalog else FieldInfo(key, "system", None, (key,), "object", key),
-            sortable=key in ACCOUNT_SORT_FIELDS or key in _EXTRA_SORTS,
+            sortable=key in ACCOUNT_SORT_FIELDS,
             filterable=key in _SYSTEM_FILTERS,
         )
         for key in _SYSTEM_COLUMNS
@@ -115,23 +114,19 @@ def view_options(service: Service) -> AccountViewOptions:
 
 
 def projection_columns(services: Sequence[Service], columns: Sequence[str] | None) -> tuple[str, ...]:
-    available = set(_SYSTEM_COLUMNS) | {"id", "revision"}
+    if columns is None:
+        return view_options(services[0]).default_columns if len(services) == 1 else _DEFAULT_COLUMNS
+    available = set(_SYSTEM_COLUMNS)
     for service in services:
         available.update(field.key for field in _column_catalog(service))
-    selected = tuple(dict.fromkeys(columns if columns is not None else _DEFAULT_COLUMNS))
+    selected = tuple(dict.fromkeys(columns))
     if unknown := set(selected) - available:
         raise ValidationFailed(f"неизвестные колонки: {', '.join(sorted(unknown))}")
     return selected
 
 
-def sort_column(key: str) -> str:
-    if key.startswith("profile."):
-        return "profile:" + key[8:]
-    return _EXTRA_SORTS.get(key, key)
-
-
 def project_account(
-    item: AccountListItem, service: Service, columns: Sequence[str], access: Any
+    item: AccountListItem, service: Service | None, columns: Sequence[str], access: Any
 ) -> dict[str, Any]:
     row: dict[str, Any] = {"id": item.id, "revision": item.revision}
     for key in columns:
@@ -139,7 +134,7 @@ def project_account(
             row[key] = access
         elif "." not in key:
             row[key] = getattr(item, key)
-        elif (field := service.fields.get(key)) is None:
+        elif service is None or (field := service.fields.get(key)) is None:
             row[key] = None
         else:
             value: Any = getattr(item, field.source)

@@ -32,3 +32,12 @@ async def test_account_view_and_projection(space: SpaceHandle) -> None:
     )
     with pytest.raises(ValidationFailed, match="неизвестные колонки"):
         await space.admin.account_projection(query, columns=("data.extra",))
+
+
+async def test_account_selection_requires_complete_snapshot(space: SpaceHandle) -> None:
+    for ref in ("selection-first", "selection-second"):
+        await space.identities.create(IdentityCreate(service="fake_tg", external_ref=ref), actor="тест")
+    partial = await space.admin.selection_snapshot("selection-", limit=1)
+    assert partial.truncated and len(partial.entries) == 1
+    with pytest.raises(ValidationFailed, match="больше 1 аккаунтов"):
+        await space.admin.selection_snapshot("selection-", limit=1, require_complete=True)

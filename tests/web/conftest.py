@@ -9,6 +9,9 @@ from httpx import ASGITransport, AsyncClient
 from litestar import Litestar, Request, asgi, get
 from litestar.exceptions import NotAuthorizedException
 from litestar.types import Receive, Scope, Send
+from tests._backends import selected_backends
+
+from identity_hub.testing import MemoryStore
 
 ClientFactory = Callable[[Litestar], AbstractAsyncContextManager[AsyncClient]]
 
@@ -63,3 +66,15 @@ def api_client(request: pytest.FixtureRequest) -> ClientFactory:
             yield http
 
     return client
+
+
+@pytest.fixture(
+    params=[
+        pytest.param(backend, marks=pytest.mark.pg) if backend == "postgres" else backend
+        for backend in selected_backends()
+    ]
+)
+def account_backend(request):
+    if request.param == "postgres":
+        return {"sessionmaker": request.getfixturevalue("sessionmaker")}
+    return {"store": MemoryStore()}

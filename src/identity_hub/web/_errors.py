@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from litestar import MediaType, Request, Response
-from litestar.exceptions import HTTPException
+from litestar.exceptions import HTTPException, ValidationException
 from litestar.openapi.datastructures import ResponseSpec
 
 from identity_hub.errors import (
@@ -84,6 +84,13 @@ def schema_response(response: Response[Any]) -> Response[Any]:
         code, message = _HTTP_ERRORS[404]
         return _error(404, code, message)
     return response
+
+
+def validation_response(
+    _request: Request[Any, Any, Any], _exc: ValidationException
+) -> Response[ErrorResponse]:
+    """Отказ при проверке типизированного тела запроса аккаунта."""
+    return _error(422, "validation_error", "Неверные параметры запроса")
 
 
 def error_response(_request: Request[Any, Any, Any], exc: Exception) -> Response[ErrorResponse]:

@@ -6,19 +6,17 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 from identity_hub.api._base import Namespace
+from identity_hub.errors import ValidationFailed
 from identity_hub.read.account_views import (
     AccountProjectionPage,
     AccountViewOptions,
     project_account,
     projection_columns,
-    sort_column,
     view_options,
 )
-from identity_hub.read.search import AccountSearchOptions
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -39,6 +37,7 @@ if TYPE_CHECKING:
     from identity_hub.read.search import (
         AccountFacets,
         AccountPage,
+        AccountSearchOptions,
         AccountSelectionSnapshot,
     )
     from identity_hub.store.base import LeaseHistoryRow
@@ -125,7 +124,7 @@ class Admin(Namespace):
     identity_page = account_page
 
     async def account_view_options(self, service: str) -> AccountViewOptions:
-        """???????, ????? ???????? ? ??? ?? ????????? ??? ???????."""
+        """Колонки, блоки фильтров и вид по умолчанию для сервиса."""
         return view_options(await self._space.hub.resolve_service(service))
 
     async def account_projection(
@@ -138,18 +137,17 @@ class Admin(Namespace):
         after: str | None = None,
         count: bool = True,
     ) -> AccountProjectionPage:
-        """???????? ????????? ???????, ??????? ?????? ???????? ?? ???????."""
+        """Страница выбранных колонок, включая сводку доступов по запросу."""
         hub = self._space.hub
-        services = (
-            [await hub.resolve_service(name) for name in sorted(query.services)]
-            if query.services
-            else await hub._active_services()
-        )
-        selected = projection_columns(services, columns)
-        options = options or AccountSearchOptions()
+        services = {
+            service.name: service
+            for service in await hub._active_services()
+            if not query.services or service.name in query.services
+        }
+        selected = projection_columns(tuple(services.values()), columns)
         page = await self.account_page(
             query,
-            options=replace(options, sort_by=sort_column(options.sort_by)),
+            options=options,
             limit=limit,
             after=after,
             count=count,
@@ -161,7 +159,7 @@ class Admin(Namespace):
         )
         return AccountProjectionPage(
             tuple(
-                project_account(item, hub.service(item.service), selected, accesses.get(item.id))
+                project_account(item, services.get(item.service), selected, accesses.get(item.id))
                 for item in page.items
             ),
             page.next_cursor,
@@ -311,10 +309,19 @@ class Admin(Namespace):
         )
 
     async def selection_snapshot(
-        self, query: str | SearchQuery = "", *, options: AccountSearchOptions | None = None, limit: int = 1000
+        self,
+        query: str | SearchQuery = "",
+        *,
+        options: AccountSearchOptions | None = None,
+        limit: int = 1000,
+        require_complete: bool = False,
     ) -> AccountSelectionSnapshot:
         """Заморозить id и revision выборки для серверного bulk-действия.
 
+        С `require_complete=True` превышение лимита отклоняет всю выборку.
         Бывш. `account_selection_snapshot`.
         """
-        return await self._space._account_selection_snapshot(query, options=options, limit=limit)
+        snapshot = await self._space._account_selection_snapshot(query, options=options, limit=limit)
+        if require_complete and snapshot.truncated:
+            raise ValidationFailed(f"выборка содержит больше {limit} аккаунтов")
+        return snapshot

@@ -153,3 +153,18 @@ async def test_override_many_applies_one_override_to_all(space: SpaceHandle) -> 
     assert refused.applied == [] and [r.key for r in refused.rejected] == [first]
     with pytest.raises(NotFound):
         await space.identities.override_many([first, missing], ban, atomic=True)
+
+
+async def test_apply_many_executes_independent_commands(space: SpaceHandle) -> None:
+    missing = UUID(int=1)
+    first = await _account(space, "+1")
+    second = await _account(space, "+2")
+
+    async def change_note(identity_id: UUID) -> None:
+        await space.identities.set_note(identity_id, "Проверен", actor="оператор")
+
+    result = await space.identities.apply_many([second, missing, first, first], change_note)
+    assert result.applied == sorted([first, second])
+    assert [(item.key, item.code) for item in result.rejected] == [(missing, "not_found")]
+    assert (await space.identities.get(first)).note == "Проверен"
+    assert (await space.identities.get(second)).note == "Проверен"

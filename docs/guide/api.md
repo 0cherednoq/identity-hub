@@ -59,7 +59,7 @@ Credentials, сессии и другие значения доступов хр
 | `space.sync` | сверка с платформой | `refresh`, `refresh_many` | [Состояния](04-states.md#синхронизация-статусов-с-платформой) |
 | `space.verifications` | верификация | `status`, `review`, `requirements.add`, `requirements.resolve` | [Верификация](06-verification.md) |
 | `space.links` | связи identity | `add`, `remove`, `of`, `impact` | [Аккаунты](03-accounts.md#связи-между-аккаунтами) |
-| `space.data` | данные приложения | `load`, `save` | [Аккаунты](03-accounts.md#свои-данные-домена) |
+| `space.data` | данные приложения | `load`, `load_declared`, `save` | [Аккаунты](03-accounts.md#свои-данные-домена) |
 | `space.webhooks`, `space.notifications` | доставки | `create`, `create_rule`, `send_test`… | [События](10-events.md) |
 | `space.admin` | read-модели UI | `overview`, `account_page` (`identity_page`), `account_facets`, `lease_dashboard`, `event_page`, `human_queue`… | для админок |
 | `space.analytics` | отчёты | `series`, `funnel`, `cohorts`, `ban_rate`, `utilization`… | для админок |
@@ -250,6 +250,17 @@ JSON. Неизвестный ввод завершается `ValidationFailed`;
 фильтрами и исходным видом для сервиса. Метод `account_projection` возвращает
 `AccountProjectionPage` с выбранными колонками и обязательными `id`, `revision`.
 Колонка `access` запрашивает сводки доступов одной пачкой для всей страницы.
+
+Метод `selection_snapshot` фиксирует идентификаторы и ревизии выбранных аккаунтов.
+При `require_complete` со значением `True` превышение лимита вызывает `ValidationFailed`.
+
+Метод `load_declared` в `space.data` читает все неймспейсы `Service.data` для аккаунта
+и возвращает словарь имён с `DataRecord` либо `None`, если запись ещё не сохранена.
+
+Метод `apply_many` в `space.identities` вызывает переданную асинхронную команду
+для каждого уникального UUID и возвращает `BatchResult`. Команды используют свои
+транзакции. Ошибка отдельного аккаунта попадает в результат, а сбой хранилища
+прерывает обработку, сохраняя результаты уже выполненных команд.
 
 ## Значения по умолчанию
 

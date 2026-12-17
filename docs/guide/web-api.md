@@ -54,7 +54,7 @@ def create_app(hub: IdentityHub) -> Litestar:
 ## Права и пространства
 
 - Чтение требует `read`, изменения требуют `write`. У `Principal("operator")`
-  по умолчанию есть право `read`. Все ручки в таблице читают данные.
+  по умолчанию есть право `read`.
 - `spaces=None` даёт доступ ко всем пространствам. Множество содержит точные имена,
   а пустое множество закрывает доступ ко всем пространствам.
 - Список пространств учитывает разрешения пользователя. Запрос по имени вне его списка
@@ -69,6 +69,12 @@ def create_app(hub: IdentityHub) -> Litestar:
 | `GET /v1/spaces/{space}/services` | Список активных сервисов и счётчики для указанного пространства | `catalog` |
 | `GET /v1/spaces/{space}/services/{service}` | Описание сервиса, в том числе созданного во время работы | `catalog` |
 | `GET /v1/spaces/{space}/services/{service}/fields` | Каталог полей сервиса | `catalog` |
+| `GET /v1/spaces/{space}/services/{service}/view-options` | Колонки, фильтры и вид по умолчанию | `accounts` |
+| `POST /v1/spaces/{space}/accounts/query` | Страница аккаунтов | `accounts` |
+| `POST /v1/spaces/{space}/accounts/facets` | Числа по фильтрам | `accounts` |
+| `GET /v1/spaces/{space}/accounts/{id}` | Карточка аккаунта | `accounts` |
+| `POST /v1/spaces/{space}/accounts/{id}/commands` | Команда для одного аккаунта | `accounts` |
+| `POST /v1/spaces/{space}/accounts/bulk` | Результаты по выбранным аккаунтам | `accounts` |
 
 По умолчанию включены все разделы. Передайте `include={"catalog"}`, чтобы включить
 только каталог, или `exclude={"catalog"}`, чтобы выключить его. `include=set()`
@@ -96,7 +102,7 @@ def create_app(hub: IdentityHub) -> Litestar:
 | 404 | Объект или ручка не найдены, код `not_found` |
 | 405 | Метод для ручки не поддерживается, код `method_not_allowed` |
 | 409 | Конфликт, например `already_exists` или `concurrent_modification` |
-| 422 | Ошибка проверки данных в хабе, код `validation_error`. В `details` передаются её подробности |
+| 422 | Ошибка проверки параметров или данных, код `validation_error`. В `details` передаются её подробности |
 | 500 | Внутренняя ошибка, код `internal`. Подробности исключения остаются в журнале проекта |
 ## Список
 
@@ -128,6 +134,8 @@ def create_app(hub: IdentityHub) -> Litestar:
 а для `auth`, `standing`, `availability`, `lifecycle` — списки значений.
 Условия `profile.<key>` проверяют равенство типизированному значению. Для полей
 дат указывайте часовой пояс. В строках всегда есть `id` и `revision`.
+При пропуске `columns` используется исходный вид сервиса, а для нескольких
+сервисов — основные системные колонки.
 `limit` — от 1 до 500. Передайте `next_cursor` как `cursor` в запросе с той же
 сортировкой. При `count: false` поле `total` равно `null`.
 
@@ -144,3 +152,66 @@ def create_app(hub: IdentityHub) -> Litestar:
 `proxy_status: ["<состояние>"]`. Значения `yes` и `no` блоков `leased` и
 `has_override` соответствуют `true` и `false`. Если подсчёт блоков не уложился
 в срок, `timed_out` равен `true`, а `blocks` — `null`.
+
+## Карточка
+
+`GET /v1/spaces/{space}/accounts/{id}` требует право `read`. Возвращаются
+`revision`, профиль, атрибуты, метки, теги и заметка, а также состояния,
+верификации, связи, аренды, прокси и прочие поля карточки. В `data` перечислены
+все неймспейсы из `Service.data`. Каждый содержит `value`, `schema_version`,
+`version` и `updated_at` или `null`, если запись ещё не сохранена.
+`credentials` содержит все записи доступов, а `sessions` — записи сессий.
+Оба массива включают исходные значения в поле `value`.
+
+## Команды
+
+`POST /v1/spaces/{space}/accounts/{id}/commands` требует `write`.
+В теле передаются `action`, параметры в `params` и необязательная `revision`.
+Хаб использует имя пользователя из `Principal` как автора. При устаревшей
+ревизии возвращается 409 с кодом `revision_conflict`. Успешный ответ содержит
+`id`, `ok: true` и `error: null`.
+
+```json
+{"action": "add_tags", "params": {"tags": ["checked"]}, "revision": 12}
+```
+
+| `action` | Поля `params` |
+|---|---|
+| `add_tags`, `remove_tags`, `set_tags` | `tags` |
+| `update_labels`, `replace_labels` | `labels` |
+| `set_note` | `note` (строка или `null`) |
+| `update_profile`, `replace_profile` | `profile` |
+| `replace_attributes` | `attributes` |
+| `activate`, `retire` | `reason` по правилам перехода |
+| `set_lifecycle` | `state`, `reason` по правилам перехода |
+| `restore_standing`, `ban`, `freeze` | `reason` |
+| `cool_down` | Одно из `until` или `for_`, необязательная `reason` |
+| `override` | `region`, `state`, `reason`, необязательные `key`, `code`, `until`, `pin_for` |
+| `unpin` | `region`, `reason`, необязательный `key` |
+| `replace_credentials` | `credentials`, необязательный `reset_auth` |
+| `replace_session` | `session`, необязательные `slot`, `expires_at`, `mode`, `expected_session_revision` |
+| `delete` | Необязательный `revoke` для отзыва живой аренды |
+
+Длительности `for_` и `pin_for` принимают секунды или строки ISO 8601.
+Для `until` и `expires_at` указывайте часовой пояс. Параметры `update_labels`
+и `update_profile` сливаются с текущими значениями, `null` в значении удаляет ключ.
+
+## Действия с выбранными
+
+`POST /v1/spaces/{space}/accounts/bulk` требует `write`. Передайте `action`
+и `params` так же, как для одной команды. Укажите либо `ids` (до 500 UUID),
+либо условия списка `service`, `q`, `filters`. Для выборки всех аккаунтов
+передайте `q: ""`. Если условия отбирают больше 500 аккаунтов, запрос
+получает 422 до выполнения команд.
+
+Ответ содержит массив `results` с полями `id`, `ok` и `error`.
+Ошибка одного аккаунта возвращается в общем формате `code`, `message`,
+`details`; другие аккаунты могут быть успешно изменены. Повторяющиеся UUID
+обрабатываются один раз.
+
+`activate`, `retire`, `restore_standing`, `override` и `delete`
+используют пакетные команды библиотеки с изоляцией отказов отдельных аккаунтов.
+Остальные команды работают в отдельных транзакциях для каждого аккаунта.
+При сбое хранилища запрос прерывается. В случае отдельных транзакций
+ранее завершённые команды сохраняются. Команда по фильтрам фиксирует набор
+UUID перед выполнением. Проверка ожидаемой ревизии доступна в одиночной команде.

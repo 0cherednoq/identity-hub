@@ -62,6 +62,9 @@ async def test_catalog_sections(api_client, options, enabled):
             "/v1/spaces/{space}/services/{service}/view-options",
             "/v1/spaces/{space}/accounts/query",
             "/v1/spaces/{space}/accounts/facets",
+            "/v1/spaces/{space}/accounts/{id}",
+            "/v1/spaces/{space}/accounts/{id}/commands",
+            "/v1/spaces/{space}/accounts/bulk",
         }
         if "include" not in options
         else set()

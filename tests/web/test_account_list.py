@@ -1,8 +1,6 @@
 """HTTP-контракт списка аккаунтов."""
 
-import pytest
 from pydantic import BaseModel
-from tests._backends import selected_backends
 
 from identity_hub import IdentityCreate, IdentityHub, Service
 from identity_hub.testing import MemoryStore
@@ -49,18 +47,6 @@ def auth(request):
     }.get(request.headers.get("x-user"))
 
 
-@pytest.fixture(
-    params=[
-        pytest.param(backend, marks=pytest.mark.pg) if backend == "postgres" else backend
-        for backend in selected_backends()
-    ]
-)
-def account_backend(request):
-    if request.param == "postgres":
-        return {"sessionmaker": request.getfixturevalue("sessionmaker")}
-    return {"store": MemoryStore()}
-
-
 async def test_account_projection_and_counts(api_client, account_backend):
     async with IdentityHub(**account_backend, services=[SERVICE]) as hub:
         space = await hub.spaces.ensure("main")
@@ -103,6 +89,12 @@ async def test_account_projection_and_counts(api_client, account_backend):
             assert response.status_code == 200, response.text
             counts = response.json()
             assert counts["total"] == counts["blocks"]["lifecycle"]["ready"] == 88
+            response = await client.post(
+                f"{PATH}/accounts/query", json={**common, "columns": [], "limit": 100}
+            )
+            assert response.status_code == 200, response.text
+            assert len(response.json()["rows"]) == counts["blocks"]["lifecycle"]["ready"]
+
             query = {
                 **common,
                 "columns": ["profile.score", "attributes.group", "access"],
