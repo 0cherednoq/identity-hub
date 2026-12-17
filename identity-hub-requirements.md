@@ -408,7 +408,6 @@ IdentityHub                 точка входа: хранилище, реес�
 | `Authenticator` | `login(ctx) -> Session`, `refresh(creds, session) -> Session | None`; может бросать `LoginChallenge` |
 | `Probes` | активные наблюдения по регионам: `auth`, `standing`, `verification(factor)` |
 | `ErrorClassifier` | исключение → вина + наблюдение |
-| `SecretsProvider` | источник мастер-ключей (по умолчанию из конфигурации) |
 | колбэк-потребитель событий | Python-функция, получающая события после коммита |
 
 Протоколы используются только на публичных границах библиотеки; внутри — конкретные классы.

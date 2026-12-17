@@ -6,7 +6,6 @@ from uuid import uuid4
 import pytest
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from tests.conftest import TEST_KEYS
 
 from identity_hub import (
     DataNamespace,
@@ -15,7 +14,6 @@ from identity_hub import (
     RuntimeServiceCreate,
     RuntimeServiceDefinition,
     Service,
-    StaticSecretsProvider,
     ValidationFailed,
 )
 from identity_hub.testing import MemoryStore
@@ -53,10 +51,8 @@ async def test_catalog_and_declared_data(
 ) -> None:
     hub_under_test = IdentityHub(
         backend_sessionmaker,
-        secrets=StaticSecretsProvider(TEST_KEYS, "k1"),
         store=MemoryStore() if backend_sessionmaker is None else None,
         service_templates=[Template()],
-        secret_storage="encrypted",
     )
     await hub_under_test.start()
     space = hub_under_test.space(f"s-{uuid4().hex[:8]}", create=True)

@@ -7,7 +7,6 @@ from uuid import uuid4
 import pytest
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from tests.conftest import TEST_KEYS
 
 from identity_hub import (
     IdentityCreate,
@@ -15,7 +14,6 @@ from identity_hub import (
     IdentityHub,
     Service,
     SpaceHandle,
-    StaticSecretsProvider,
     ValidationFailed,
 )
 from identity_hub.read.search import AccountSearchOptions
@@ -45,7 +43,6 @@ class OtherProfile(BaseModel):
 async def profile_space(backend_sessionmaker: async_sessionmaker[AsyncSession] | None) -> SpaceHandle:
     hub = IdentityHub(
         backend_sessionmaker,
-        secrets=StaticSecretsProvider(TEST_KEYS, "k1"),
         store=MemoryStore() if backend_sessionmaker is None else None,
         services=[
             Service(
@@ -58,7 +55,6 @@ async def profile_space(backend_sessionmaker: async_sessionmaker[AsyncSession] |
             ),
             Service(name="other", title="Other", profile=OtherProfile, filterable_profile=frozenset({"age"})),
         ],
-        secret_storage="encrypted",
     )
     await hub.start()
     return hub.space(f"s-{uuid4().hex[:8]}", create=True)
