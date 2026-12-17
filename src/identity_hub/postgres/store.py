@@ -55,6 +55,7 @@ from sqlalchemy.engine import Result, RowMapping
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement, Executable, Select
+from sqlalchemy.sql.base import ColumnCollection
 
 from identity_hub._ids import new_id
 from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEGACY_FINGERPRINT_VERSION
@@ -245,7 +246,7 @@ from identity_hub.store.base import (
     YieldRequest,
     expiry_reason,
 )
-from identity_hub.store.facets import FacetFilters
+from identity_hub.store.facets import REGION_COLUMNS, FacetFilters
 
 __all__ = ["NOTIFY_CHANNEL", "PgStore", "PgTx"]
 
@@ -4250,6 +4251,18 @@ class PgTx(StoreTx):
         )
 
     @staticmethod
+    def _search_active_override(now: ColumnElement[datetime]) -> ColumnElement[bool]:
+        return (
+            select(literal(1))
+            .where(
+                REGION_STATES.c.identity_id == IDENTITIES.c.id,
+                REGION_STATES.c.pinned_until.is_not(None),
+                REGION_STATES.c.pinned_until > now,
+            )
+            .exists()
+        )
+
+    @staticmethod
     def _search_eligible(now: ColumnElement[datetime]) -> ColumnElement[bool]:
         i = IDENTITIES.c
         currently_available = or_(
@@ -4267,8 +4280,13 @@ class PgTx(StoreTx):
             currently_available,
         )
 
-    def _search_conditions(self, flt: SearchFilter, now: ColumnElement[datetime]) -> list[Any]:
-        i = IDENTITIES.c
+    def _search_conditions(
+        self,
+        flt: SearchFilter,
+        now: ColumnElement[datetime],
+        facet_columns: ColumnCollection[str, ColumnElement[Any]] | None = None,
+    ) -> list[Any]:
+        i = IDENTITIES.c if facet_columns is None else facet_columns
         conditions: list[Any] = []
         if flt.exact_id is not None:
             conditions.append(i.id == flt.exact_id)
@@ -4308,7 +4326,7 @@ class PgTx(StoreTx):
             escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             conditions.append(i.search_text.ilike(f"%{escaped}%", escape="\\"))
         if flt.leased is not None:
-            live_lease = self._search_live_lease(now)
+            live_lease = self._search_live_lease(now) if facet_columns is None else facet_columns.live_lease
             conditions.append(live_lease if flt.leased else ~live_lease)
         if flt.attention is not None:
             open_challenge = (
@@ -4327,13 +4345,7 @@ class PgTx(StoreTx):
             conditions.append(eligible if flt.eligible else ~eligible)
         if flt.has_override is not None:
             override = (
-                select(literal(1))
-                .where(
-                    REGION_STATES.c.identity_id == i.id,
-                    REGION_STATES.c.pinned_until.is_not(None),
-                    REGION_STATES.c.pinned_until > now,
-                )
-                .exists()
+                self._search_active_override(now) if facet_columns is None else facet_columns.active_override
             )
             conditions.append(override if flt.has_override else ~override)
         if flt.requirement is not None:
@@ -4374,13 +4386,20 @@ class PgTx(StoreTx):
             )
             conditions.append(proxy_match)
         if flt.has_proxy is not None or flt.proxy_status:
-            assigned = select(literal(1)).where(BINDINGS.c.identity_id == i.id).exists()
+            assigned = (
+                select(literal(1)).where(BINDINGS.c.identity_id == i.id).exists()
+                if facet_columns is None
+                else facet_columns.proxy_status.is_not(None)
+            )
             if flt.proxy_status:
+                statuses = sorted(flt.proxy_status)
                 status_match = (
                     select(literal(1))
                     .select_from(BINDINGS.join(PROXIES, BINDINGS.c.proxy_id == PROXIES.c.id))
-                    .where(BINDINGS.c.identity_id == i.id, PROXIES.c.status.in_(sorted(flt.proxy_status)))
+                    .where(BINDINGS.c.identity_id == i.id, PROXIES.c.status.in_(statuses))
                     .exists()
+                    if facet_columns is None
+                    else facet_columns.proxy_status.in_(statuses)
                 )
                 conditions.append(or_(~assigned, status_match) if flt.has_proxy is False else status_match)
             else:
@@ -4526,7 +4545,28 @@ class PgTx(StoreTx):
 
     def _account_facets_statement(self, facets: FacetFilters) -> Select[Any]:
         now = func.now()
-        selected = {name: self._search_conditions(flt, now) for name, flt in facets.selected.items()}
+        i = IDENTITIES.c
+        common = [i.space_id == self.space.id, *self._search_conditions(facets.common, now)]
+        if not facets.choices:
+            return select(func.count().label("account_total")).select_from(IDENTITIES).where(*common)
+
+        accounts = select(*(i[column] for column in REGION_COLUMNS.values())).where(*common)
+        if "proxy" in facets.choices:
+            # PK привязки — identity_id, а внешний ключ гарантирует наличие прокси.
+            bound_proxies = BINDINGS.join(PROXIES, BINDINGS.c.proxy_id == PROXIES.c.id)
+            accounts = accounts.add_columns(PROXIES.c.status.label("proxy_status")).select_from(
+                IDENTITIES.outerjoin(bound_proxies, i.id == BINDINGS.c.identity_id)
+            )
+        if "leased" in facets.choices:
+            accounts = accounts.add_columns(self._search_live_lease(now).label("live_lease"))
+        if "has_override" in facets.choices:
+            accounts = accounts.add_columns(self._search_active_override(now).label("active_override"))
+        if "leased" in facets.choices or "has_override" in facets.choices:
+            # OFFSET 0 мешает PostgreSQL подставить EXISTS обратно в каждый FILTER агрегата.
+            accounts = accounts.offset(0)
+        rows = accounts.subquery("facet_accounts")
+
+        selected = {name: self._search_conditions(flt, now, rows.c) for name, flt in facets.selected.items()}
         total_conditions = [condition for group in selected.values() for condition in group]
         total = func.count().filter(*total_conditions) if total_conditions else func.count()
         counts = [total.label("account_total")]
@@ -4534,14 +4574,11 @@ class PgTx(StoreTx):
             others = [condition for block, group in selected.items() if block != name for condition in group]
             for value, flt in choices.items():
                 counts.append(
-                    func.count().filter(*others, *self._search_conditions(flt, now)).label(f"{name}_{value}")
+                    func.count()
+                    .filter(*others, *self._search_conditions(flt, now, rows.c))
+                    .label(f"{name}_{value}")
                 )
-        return (
-            select()
-            .add_columns(*counts)
-            .select_from(IDENTITIES)
-            .where(IDENTITIES.c.space_id == self.space.id, *self._search_conditions(facets.common, now))
-        )
+        return select().add_columns(*counts).select_from(rows)
 
     async def search_identities(
         self,
@@ -6726,6 +6763,7 @@ class PgStore(Store):
             async with self._own() as session:
                 await _execute(session, text("SET TRANSACTION READ ONLY"))
                 await _execute(session, text(f"SET LOCAL statement_timeout = {int(timeout_ms)}"))
+                await _execute(session, text("SET LOCAL jit = off"))
                 await self._bind(session, space)
                 tx = PgTx(self, session, space)
                 return (await tx.execute(tx._account_facets_statement(facets))).mappings().one()

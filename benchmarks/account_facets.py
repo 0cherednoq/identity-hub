@@ -347,9 +347,13 @@ def _force_slow_facets(engine: AsyncEngine) -> Iterator[None]:
 
 async def _explain(engine: AsyncEngine, operation: Callable[[], Awaitable[Any]], slug: str) -> str:
     queries: list[tuple[str, Any]] = []
+    jit_off = False
 
     def capture(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_rest: Any) -> None:
-        if statement.startswith("SELECT ") and "ih_identities" in statement:
+        nonlocal jit_off
+        if statement == "SET LOCAL jit = off":
+            jit_off = True
+        elif statement.startswith("SELECT ") and "ih_identities" in statement:
             queries.append((statement, parameters))
 
     event.listen(engine.sync_engine, "before_cursor_execute", capture)
@@ -362,6 +366,8 @@ async def _explain(engine: AsyncEngine, operation: Callable[[], Awaitable[Any]],
     plans = []
     async with engine.begin() as conn:
         await conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+        if jit_off:
+            await conn.exec_driver_sql("SET LOCAL jit = off")
         await conn.exec_driver_sql("SELECT set_config('ih.space', $1, true)", (slug,))
         for statement, parameters in queries:
             rows = await conn.exec_driver_sql("EXPLAIN (ANALYZE, BUFFERS) " + statement, parameters)

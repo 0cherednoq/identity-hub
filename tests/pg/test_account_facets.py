@@ -34,9 +34,13 @@ async def test_all_requested_blocks_share_one_read_only_query(space: SpaceHandle
         )
         assert result.blocks is not None and result.total == 1 and len(result.blocks) == 7
         assert statements[:2] == ["SET TRANSACTION READ ONLY", "SET LOCAL statement_timeout = 2000"]
+        assert statements[2] == "SET LOCAL jit = off"
         queries = [sql for sql in statements if sql.startswith("SELECT") and "set_config" not in sql]
         assert len(queries) == 1
         assert "FILTER (WHERE" in queries[0]
+        assert queries[0].count("EXISTS (SELECT") == 2
+        assert "LEFT OUTER JOIN" in queries[0]
+        assert "OFFSET" in queries[0]
         statements.clear()
 
         result = await space.admin.account_facets(blocks=["auth"])
