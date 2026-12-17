@@ -274,8 +274,8 @@ class Service(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unp
     disable_rejected_credentials: bool = False
     # Допуск явной диагностики (auth.revalidate); None — политика по умолчанию (D-335).
     diagnostics: DiagnosticPolicy | None = None
-    login_field: str | None = None
-    password_field: str | None = None
+    login_field: str | None = field(default=None, kw_only=True)
+    password_field: str | None = field(default=None, kw_only=True)
 
     def diagnostic_policy(self) -> DiagnosticPolicy:
         """Политика диагностического допуска сервиса или политика по умолчанию."""
