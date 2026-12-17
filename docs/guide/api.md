@@ -213,6 +213,7 @@ JSON. Неизвестный ввод завершается `ValidationFailed`;
 | Read-схема `hub.read` и её версия `READ_SCHEMA_VERSION` | [Интеграции](../integrations.md#read-схема-join-с-таблицами-приложения) |
 | Durable-подписчики, `failure_policy`, `ConsumerCursorExpired` и рецепт внешней проекции | [События](10-events.md#внешняя-read-модель-состояния) |
 | Команды и коды выхода CLI `identity-hub` | [CLI](../cli.md) |
+| Встраиваемое HTTP API `identity_hub.web` (дополнение `identity-hub[litestar]`) | `create_identity_api`, `Principal` |
 | Совместимость кода и схемы БД (`SCHEMA_COMPATIBLE`) | [Обновление без простоя](../integrations.md#обновление-без-простоя) |
 
 Всё остальное внутреннее и меняется без предупреждения: модули и имена с `_`, подмодули, не

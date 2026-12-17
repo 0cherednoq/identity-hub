@@ -1,0 +1,63 @@
+"""Сборка HTTP API для проекта, который управляет хабом."""
+
+from collections.abc import Collection
+from dataclasses import dataclass
+from typing import Any
+
+from litestar import Litestar, Request, get
+from litestar.openapi.config import OpenAPIConfig
+from litestar.openapi.datastructures import ResponseSpec
+
+from identity_hub import IdentityHub
+from identity_hub.web._auth import Auth, require_principal
+from identity_hub.web._errors import ErrorResponse, error_response
+
+_SECTIONS = frozenset({"catalog"})
+
+
+@dataclass(frozen=True, slots=True)
+class MeResponse:
+    name: str
+    permissions: list[str]
+    spaces: list[str] | None
+
+
+def create_identity_api(
+    *,
+    hub: IdentityHub,
+    auth: Auth,
+    include: Collection[str] | None = None,
+    exclude: Collection[str] | None = None,
+    openapi: bool = True,
+) -> Litestar:
+    """Создать HTTP API. За запуск и закрытие hub отвечает проект."""
+    if include is not None and exclude is not None:
+        raise ValueError("Задайте только один из параметров include и exclude")
+    specified = frozenset((include if include is not None else exclude) or ())
+    if unknown := specified - _SECTIONS:
+        raise ValueError(f"Неизвестные разделы HTTP API: {', '.join(sorted(unknown))}")
+
+    @get(
+        "/v1/me",
+        responses={
+            401: ResponseSpec(ErrorResponse, description="Требуется вход"),
+            403: ResponseSpec(ErrorResponse, description="Доступ запрещён"),
+            500: ResponseSpec(ErrorResponse, description="Внутренняя ошибка"),
+        },
+    )
+    async def me(request: Request[Any, Any, Any]) -> MeResponse:
+        principal = await require_principal(auth, request, "read")
+        return MeResponse(
+            principal.name,
+            sorted(principal.permissions),
+            sorted(principal.spaces) if principal.spaces is not None else None,
+        )
+
+    return Litestar(
+        route_handlers=[me],
+        exception_handlers={Exception: error_response},
+        logging_config=None,
+        openapi_config=OpenAPIConfig(title="Identity Hub", version="1.0", path="/schema")
+        if openapi
+        else None,
+    )

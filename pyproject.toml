@@ -35,6 +35,7 @@ alembic = ["alembic>=1.13"]
 telegram = ["httpx>=0.27"]
 structlog = ["structlog>=24.1"]
 webhooks = ["httpx>=0.27"]
+litestar = ["litestar>=2.24,<3"]
 testing = ["pytest>=8.2", "pytest-asyncio>=0.24"]
 
 [project.scripts]
@@ -163,3 +164,23 @@ type = "forbidden"
 allow_indirect_imports = true
 source_modules = ["identity_hub.api", "identity_hub.read", "identity_hub.domain"]
 forbidden_modules = ["sqlalchemy", "alembic"]
+
+[[tool.importlinter.contracts]]
+name = "Litestar используется только в HTTP API"
+type = "forbidden"
+source_modules = ["identity_hub"]
+forbidden_modules = ["litestar", "identity_hub.web"]
+ignore_imports = [
+    "identity_hub.web.** -> litestar",
+    "identity_hub.web.** -> litestar.**",
+    "identity_hub.web -> litestar",
+    "identity_hub.web -> litestar.**",
+]
+unmatched_ignore_imports_alerting = "none"
+
+[[tool.importlinter.contracts]]
+name = "HTTP API не ходит в SQL напрямую"
+type = "forbidden"
+source_modules = ["identity_hub.web"]
+forbidden_modules = ["identity_hub.postgres", "sqlalchemy"]
+allow_indirect_imports = true

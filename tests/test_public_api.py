@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 import tomllib
 from datetime import timedelta
 from importlib.metadata import version
@@ -26,6 +28,27 @@ from identity_hub import (
 )
 
 ROOT = Path(__file__).parents[1]
+
+
+def test_core_imports_without_litestar() -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.modules['litestar'] = None; import identity_hub; "
+            "assert 'identity_hub.web' not in sys.modules",
+        ],
+        check=True,
+    )
+
+
+def test_optional_web_exports_are_documented() -> None:
+    from identity_hub import web
+
+    assert set(web.__all__) == {"Principal", "create_identity_api"}
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert "`identity_hub.web`" in guide
+    assert all(f"`{name}`" in guide for name in web.__all__)
 
 
 def test_release_candidate_version_is_consistent() -> None:
