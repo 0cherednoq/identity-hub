@@ -27,7 +27,16 @@ the first release.
 ## Publish a release
 
 1. Update `version` in `pyproject.toml` and record user-visible changes in `CHANGELOG.md`.
-2. Run the local gate (PostgreSQL tests need Docker or `IH_TEST_DATABASE_URL`):
+2. Проверьте совместимость OpenAPI с прошлым выпуском. После успешной проверки
+   обновите снимок и закоммитьте `tests/web/openapi-v1.json`. Следующий выпуск
+   сравнивается с этим снимком.
+
+   ```bash
+   uv run --extra litestar python scripts/openapi_snapshot.py --check
+   uv run --extra litestar python scripts/openapi_snapshot.py --write
+   ```
+
+3. Run the local gate (PostgreSQL tests need Docker or `IH_TEST_DATABASE_URL`):
 
    ```bash
    bash scripts/check.sh
@@ -36,8 +45,8 @@ the first release.
    bash scripts/check_package.sh dist
    ```
 
-3. Merge through a pull request and wait for the required `Library CI` checks.
-4. Create a GitHub Release whose tag is exactly `v<project.version>`, for example `v1.0.0a1`.
+4. Merge through a pull request and wait for the required `Library CI` checks.
+5. Create a GitHub Release whose tag is exactly `v<project.version>`, for example `v1.0.0a1`.
 
 Publishing starts only after the GitHub Release is published. The workflow builds once, verifies the
 wheel and source distribution, stores build provenance, attaches both files to the GitHub Release,
