@@ -1226,6 +1226,11 @@ class LoginMixin(SpaceBase):
                 login_credentials=credentials,
             )
             entered = False
+            if lease.proxy_id is not None:
+                try:
+                    await self._report_proxy_success(lease.proxy_id, actor=lease.holder)  # type: ignore[attr-defined]
+                except Exception:
+                    logger.exception("не удалось учесть успех прокси %s", lease.proxy_id)
             return LoginOutcome.SUCCEEDED, None
         except asyncio.CancelledError:
             if entered:

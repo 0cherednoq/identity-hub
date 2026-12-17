@@ -3466,9 +3466,13 @@ class PgTx(StoreTx):
                     PROXIES.c.id == proxy_id,
                     PROXIES.c.space_id == self.space.id,
                     PROXIES.c.status == ProxyStatus.ALIVE,
+                    PROXIES.c.enabled.is_(True),
                 )
                 # сложение в SQL: параллельные сообщения об ошибках не затирают друг друга (R2-F23)
-                .values(error_score=PROXIES.c.error_score + weight)
+                .values(
+                    error_score=PROXIES.c.error_score + weight,
+                    checked_at=func.coalesce(PROXIES.c.checked_at, func.now()),
+                )
                 .returning(PROXIES.c.error_score)
             )
         ).scalar_one_or_none()

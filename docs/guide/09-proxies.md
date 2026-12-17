@@ -279,6 +279,7 @@ flowchart TD
     B -- да --> H{"прокси alive?"}
     H -- да --> U["использовать привязку"]
     H -- нет --> P{"on_proxy_down"}
+    P -- "не указан" --> U
     P -- WAIT --> W["аккаунт не выдаётся,<br/>пока прокси не поднимется"]
     P -- REBIND --> C
     C -- "нет свободных" --> X["событие proxy.pool.exhausted,<br/>аккаунт не выдаётся"]
@@ -290,6 +291,7 @@ flowchart TD
 
 | Режим | Когда |
 |---|---|
+| `on_proxy_down` пропущен | Сохраняется включённый прокси с любым статусом здоровья |
 | `sticky=True, WAIT` | Платформа чувствительна к смене IP (Telegram, соцсети). Лучше подождать, чем засветить аккаунт на новом IP |
 | `sticky=True, REBIND` | Смена IP допустима, но постоянный IP предпочтителен |
 | `sticky=False` | Постоянная пара не нужна; в bindings временные uses не занимают места, в allocations каждый use учитывается |
@@ -319,15 +321,17 @@ moved = await space.proxies.rebind_many(
 stateDiagram-v2
     [*] --> alive
     alive --> quarantined : error_score ≥ error_threshold
-    quarantined --> alive : 2 успешные проверки подряд
+    quarantined --> alive : успешная операция / 2 успешные перепроверки
     quarantined --> dead : dead_after неудачных проверок
-    dead --> alive : 2 успешные проверки подряд / override
+    dead --> alive : успешная операция / 2 успешные перепроверки / override
 ```
 
 - Ошибки прокси приходят от классификатора ошибок (`Fault(Blame.PROXY)`) или напрямую:
   `await space.proxies.report_failure(proxy_id, weight=1.0, actor="operator")`.
-- Успехи уменьшают счёт: `await space.proxies.report_success(proxy_id)` — библиотека сама его
-  не вызывает.
+- Успешная операция в `lease.operation(...)` сбрасывает счёт ошибок и `down_since` и возвращает
+  прокси в `alive`. Вне операции сообщите об успехе через `await space.proxies.report_success(proxy_id)`.
+  При пороге в 3 одинаковые ошибки с весом 1 переводят прокси в карантин. `down_since` хранит
+  начало непрерывного периода недоступности.
 - Порог и backoff задаёт `IdentityHub(proxy_health=ProxyHealthPolicy(error_threshold=3.0,
   base_backoff=timedelta(seconds=60), max_backoff=timedelta(hours=1), dead_after=5))`.
   К паузам добавляется случайная доля до `jitter` (20 %), чтобы прокси одной группы не
@@ -348,8 +352,8 @@ stateDiagram-v2
 ### Выключение оператором
 
 У прокси два независимых измерения. `status` (`alive`, `quarantined`, `dead`) — наблюдаемое
-здоровье, его меняют проверки и ошибки. `enabled` — намерение оператора, его меняет только
-команда. Выдаётся только прокси, который включён и жив.
+здоровье, его меняют проверки и результаты операций. `enabled` — намерение оператора,
+его меняет только команда. Новые пары получают включённый прокси в статусе `alive`.
 
 ```python
 await space.proxies.disable(proxy.id, reason="работы у провайдера", actor="ops:ivan")
@@ -371,7 +375,9 @@ page = await space.proxies.list(enabled=False)        # причина, авто
   заново), `rebind` переносит на конкретный прокси.
 - Закрепление (`pin_for`) решает другую задачу — запрещает автоматике менять статус до срока;
   на выдачу оно не влияет.
-- «Не проверен» — не состояние: это пустой `checked_at` (есть в `hub.read.proxies`).
+- «Не проверен» соответствует `status=alive` и `checked_at=None`. Поле `checked_at` доступно
+  в результатах `proxies.get/list` и `hub.read.proxies`. Оно заполняется при первой выдаче,
+  отчёте об ошибке или перепроверке.
 - События: `proxy.disabled` (`reason`, при `unbind` — `unbound`) и `proxy.enabled`.
 
 **Перепроверку запускает ваш код** — в обслуживание она не входит:

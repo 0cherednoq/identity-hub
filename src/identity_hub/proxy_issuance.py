@@ -85,9 +85,9 @@ def request_base(pool: Pool[Any, Any], primary: ProxyGroupRow | None) -> dict[st
         if policy is None
         else {
             "group": policy.group,
-            "sticky": policy.sticky,
+            "sticky": policy.sticky is not False,
             "max_identities": policy.max_identities,
-            "on_proxy_down": str(policy.on_proxy_down),
+            "on_proxy_down": policy.on_proxy_down,
             "binding": policy.binding.to_dict() if policy.binding else None,
         },
         "primary_group": _group(primary, policy.group) if policy else None,
@@ -134,7 +134,7 @@ async def issue(
     policy = pool.proxy_policy
     if policy is None:
         return ProxyIssuance()
-    current = await tx.get_binding(candidate.id) if policy.sticky else None
+    current = await tx.get_binding(candidate.id) if policy.sticky is not False else None
     current_group = await tx.proxy_group(current.pool) if current else None
     if (
         current is not None
@@ -142,9 +142,9 @@ async def issue(
         and (not current.enabled or policy.on_proxy_down is ProxyDownPolicy.WAIT)
     ):
         raise ProxyCandidateBlocked
-    reuse = current is not None and current.issuable
+    reuse = current is not None and (current.issuable or policy.on_proxy_down is None)
     # Opt-in строгой группы переносит прежнюю legacy-пару через резерв, не присваивая ей новый режим.
-    if reuse and managed(primary) and not managed(current_group):
+    if reuse and current is not None and current.issuable and managed(primary) and not managed(current_group):
         reuse = False
     actual = current_group if reuse else primary
     if managed(actual):
@@ -156,6 +156,7 @@ async def issue(
             actual.name,
             owner_lease_id=lease_id,
             proxy_id=current.id if reuse and current else None,
+            allow_down=policy.on_proxy_down is None and reuse,
             max_identities=policy.max_identities,
             policy_fingerprint=assignment_fingerprint(request),
             policy=request,
@@ -169,12 +170,16 @@ async def issue(
     for row in await tx.proxy_allocations(identity_id=candidate.id):
         await close_use(tx, row.id)
     chosen = await tx.get_proxy(chosen.id)
-    if chosen is None or not chosen.issuable:
+    if (
+        chosen is None
+        or not chosen.enabled
+        or (not chosen.issuable and (not reuse or policy.on_proxy_down is not None))
+    ):
         raise LeaseUnavailable("proxy became unavailable", reason=LeaseUnavailableReason.NO_PROXY)
     if reuse:
         return ProxyIssuance(chosen)
     drafts: list[EventDraft] = []
-    if policy.sticky:
+    if policy.sticky is not False:
         if current is not None and managed(current_group):
             await detach(tx, candidate.id, cancel_reservations=False)
         claimed = await tx.choose_proxy(policy.group, policy.max_identities, claim=True, proxy_id=chosen.id)

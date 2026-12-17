@@ -238,6 +238,7 @@ async def reserve(
     owner_lease_id: UUID,
     max_identities: int | None = None,
     proxy_id: UUID | None = None,
+    allow_down: bool = False,
     policy_fingerprint: str | None = None,
     policy: dict[str, object] | None = None,
 ) -> ProxyAllocationRow:
@@ -290,7 +291,12 @@ async def reserve(
             ):
                 chosen = candidate
                 break
-    if chosen is None or chosen.pool != group or not chosen.issuable:
+    if (
+        chosen is None
+        or chosen.pool != group
+        or not chosen.enabled
+        or (not allow_down and not chosen.issuable)
+    ):
         raise LeaseUnavailable("no available proxy", reason=LeaseUnavailableReason.NO_PROXY)
     bindings = await tx.proxy_bindings(identity_id=identity_id)
     await tx.proxy_lock_rows(
@@ -301,7 +307,12 @@ async def reserve(
             await close_use(tx, stale.id)
     active = await tx.proxy_allocations(identity_id=identity_id)
     chosen = await tx.get_proxy(chosen.id)
-    if chosen is None or chosen.pool != group or not chosen.issuable:
+    if (
+        chosen is None
+        or chosen.pool != group
+        or not chosen.enabled
+        or (not allow_down and not chosen.issuable)
+    ):
         raise LeaseUnavailable("proxy became unavailable", reason=LeaseUnavailableReason.NO_PROXY)
     if max_identities is not None and (
         chosen.max_identities is not None and max_identities > chosen.max_identities

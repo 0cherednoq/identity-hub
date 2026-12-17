@@ -1485,6 +1485,8 @@ async def acquire(
                     lease_id = new_id()
                     issuance = await _resolve_proxy(pool, tx, candidate, lease_id, primary)
                     proxy, drafts = issuance.proxy, issuance.drafts
+                    if proxy is not None and proxy.checked_at is None:
+                        await tx.update_proxy(proxy.id, {"checked_at": await tx.now()})
                     if (
                         issuance.allocation is not None
                         and key_claim is not None
@@ -1517,7 +1519,9 @@ async def acquire(
                         fence = LeaseFence(row.identity_id, row.lease_id, row.token, row.fencing)
                         await attach_use(tx, fence, allocation.id, request=issuance.request)
                         assert policy is not None
-                        if policy.sticky and (policy.binding is None or policy.binding.mode == "immediate"):
+                        if policy.sticky is not False and (
+                            policy.binding is None or policy.binding.mode == "immediate"
+                        ):
                             previous = await tx.proxy_bindings(identity_id=candidate.id)
                             allocation, changed = await confirm(
                                 tx,

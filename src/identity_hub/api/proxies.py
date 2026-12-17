@@ -106,8 +106,8 @@ def _validate_group_metadata(title: str, provider_url: str | None, default_kind:
 class Proxy:
     """Прокси без логина и пароля. `bound_count` заполняется только в `list()`.
 
-    `status` — наблюдаемое здоровье, `enabled` — намерение оператора: выдаётся только включённый
-    и живой прокси. У выключенного заполнены `disabled_reason`, `disabled_by`, `disabled_at`.
+    `status` — наблюдаемое здоровье, `enabled` — намерение оператора. У выключенного
+    заполнены `disabled_reason`, `disabled_by`, `disabled_at`. У нового прокси `checked_at=None`.
     """
 
     id: UUID
@@ -138,6 +138,7 @@ class Proxy:
     country_source: str | None = None
     down_since: datetime | None = None
     resting_until: datetime | None = None
+    checked_at: datetime | None = None
 
     @classmethod
     def from_row(cls, row: ProxyRow | ProxyReadRow) -> Proxy:
@@ -172,6 +173,7 @@ class Proxy:
             country_source=row.country_source,
             down_since=row.down_since,
             resting_until=row.resting_until,
+            checked_at=row.checked_at,
         )
 
 
@@ -651,7 +653,7 @@ class Proxies(Namespace):
         )
 
     async def report_success(self, proxy_id: UUID) -> None:
-        """Успешный запрос: `error_score` затухает."""
+        """Успешный запрос сбрасывает счёт ошибок и возвращает прокси в работу."""
         await self._space._report_proxy_success(proxy_id)
 
     async def report_many(
@@ -669,7 +671,7 @@ class Proxies(Namespace):
         for proxy_id, outcome in sorted(outcomes.items(), key=lambda item: item[0]):
             try:
                 if outcome is True:
-                    await self._space._report_proxy_success(proxy_id)
+                    await self._space._report_proxy_success(proxy_id, actor=actor)
                     statuses[proxy_id] = (await self.get(proxy_id)).status
                 else:
                     weight = 1.0 if outcome is False else float(outcome)

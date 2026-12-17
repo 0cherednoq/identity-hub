@@ -181,9 +181,9 @@ class ProxyPolicy:
     """Привязка прокси (FR-8.2, 8.3). `group` — группа прокси, из которой выдаются адреса."""
 
     group: str = ""
-    sticky: bool = True
+    sticky: bool | None = None  # None — привязка по умолчанию, без явного правила
     max_identities: int | None = None  # None — берётся из прокси (ih_proxies.max_identities)
-    on_proxy_down: ProxyDownPolicy = ProxyDownPolicy.WAIT
+    on_proxy_down: ProxyDownPolicy | None = None
     binding: ProxyBindingPolicy | None = None
 
     def __post_init__(self) -> None:
@@ -192,7 +192,7 @@ class ProxyPolicy:
         if self.binding is not None:
             if not isinstance(self.binding, ProxyBindingPolicy):
                 raise ValueError("ProxyPolicy.binding: нужен ProxyBindingPolicy")
-            if not self.sticky:
+            if self.sticky is False:
                 raise ValueError("ProxyPolicy.binding требует sticky=True")
 
 

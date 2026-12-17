@@ -289,10 +289,10 @@ class Pool(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpara
             pool_max_holders=self.max_holders,
             proxy_wait=bool(
                 self.proxy_policy
-                and self.proxy_policy.sticky
+                and self.proxy_policy.sticky is not False
                 and self.proxy_policy.on_proxy_down is ProxyDownPolicy.WAIT
             ),
-            proxy_enabled=bool(self.proxy_policy and self.proxy_policy.sticky),
+            proxy_enabled=self.proxy_policy is not None and self.proxy_policy.sticky is not False,
             quotas=quotas,
             without_link=frozenset([without_link] if isinstance(without_link, str) else (without_link or ())),
             not_target_of=not_target_of,

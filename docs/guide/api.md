@@ -463,6 +463,10 @@ await space.proxies.recheck_due(checker)
 Подробно — [Прокси](09-proxies.md).
 
 `ProxyPolicy.binding` принимает `ProxyBindingPolicy(mode="deferred", bind_when=..., unbind_when=...)`.
+
+При пропущенном `ProxyPolicy.on_proxy_down` закреплённый включённый прокси сохраняется независимо
+от здоровья. `Proxy.checked_at` доступен при чтении прокси; `None` у нового прокси соответствует
+отображаемому статусу «Не проверен».
 Условия строятся через `RegionIn(region, states={...}, key=...)`, `AllOf(*rules)`, `AnyOf(*rules)`.
 Пустые композиции запрещены; неизвестный факт не удовлетворяет условию. У `auth` ключ по умолчанию
 `default`, у `verification` обязателен объявленный фактор. Правила поддерживают строгий JSON roundtrip

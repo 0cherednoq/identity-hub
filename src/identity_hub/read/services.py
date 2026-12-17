@@ -215,9 +215,9 @@ def _descriptor(service: Service, counts: Mapping[str, int]) -> ServiceDescripto
         proxy_policy=ServiceProxyPolicy(
             supported=proxy is not None,
             pool=proxy.group if proxy else None,
-            sticky=proxy.sticky if proxy else None,
+            sticky=proxy.sticky is not False if proxy else None,
             max_identities=proxy.max_identities if proxy else None,
-            on_proxy_down=proxy.on_proxy_down.value if proxy else None,
+            on_proxy_down=proxy.on_proxy_down.value if proxy and proxy.on_proxy_down is not None else None,
         ),
         capabilities=ServiceCapabilities(
             authenticator=service.authenticator is not None,

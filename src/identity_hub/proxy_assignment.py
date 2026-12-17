@@ -222,7 +222,7 @@ def compose_proxy_policy(base: ProxyPolicy | None, override: ProxyPolicy | None)
         return base
     if base is None or base.binding is None:
         return override
-    if not override.sticky:
+    if override.sticky is False:
         raise ValueError("proxy policy: пул не может отключить привязку сервиса")
     if override.binding is None:
         return replace(override, binding=base.binding)

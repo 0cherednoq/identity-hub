@@ -2133,10 +2133,10 @@ class MemoryTx(StoreTx):
 
     async def add_proxy_error(self, proxy_id: UUID, weight: float) -> float | None:
         row = await self.get_proxy(proxy_id)
-        if row is None or row.status != "alive":
+        if row is None or not row.issuable:
             return None
         score = row.error_score + weight
-        self.state.proxies[proxy_id] = replace(row, error_score=score)
+        self.state.proxies[proxy_id] = replace(row, error_score=score, checked_at=row.checked_at or self._now)
         return score
 
     async def proxy_by_fingerprint(self, fingerprints: Sequence[str]) -> UUID | None:

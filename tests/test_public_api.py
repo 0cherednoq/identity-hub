@@ -391,3 +391,9 @@ def test_proxy_group_commands_and_metadata_are_public_and_documented() -> None:
     assert all(hasattr(identity_hub.Proxy, name) for name in fields)
     guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
     assert all(f"`{name}`" in guide for name in (*commands, *fields))
+
+
+def test_proxy_check_time_is_public_and_documented() -> None:
+    assert hasattr(identity_hub.Proxy, "checked_at")
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert "`Proxy.checked_at`" in guide
