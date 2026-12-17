@@ -12,7 +12,7 @@ import contextlib
 import json
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -188,6 +188,9 @@ class AccountListItem:
     quotas: tuple[AccountQuotaInfo, ...]
     created_at: datetime
     updated_at: datetime
+    revision: int = 0
+    attributes: dict[str, Any] = field(default_factory=dict)
+    note: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -517,6 +520,9 @@ class SearchMixin(SpaceBase):
                         quotas=tuple(quota_items),
                         created_at=row.created_at,
                         updated_at=row.updated_at,
+                        revision=row.revision,
+                        attributes=dict(row.attributes),
+                        note=row.note,
                     )
                 )
         next_cursor = (

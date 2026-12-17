@@ -165,6 +165,7 @@ from identity_hub.read.access import (
     SessionAccess,
     SessionSummary,
 )
+from identity_hub.read.account_views import AccountProjectionPage, AccountViewOptions
 from identity_hub.read.search import AccountFacets
 from identity_hub.revalidation import (
     AuthRevalidationResult,
@@ -199,6 +200,8 @@ __all__ = [
     "AccessDetail",
     "AccessSummary",
     "AccountFacets",
+    "AccountProjectionPage",
+    "AccountViewOptions",
     "AllOf",
     "AlreadyExists",
     "AnyOf",

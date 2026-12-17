@@ -1,0 +1,195 @@
+"""HTTP-контракт списка аккаунтов."""
+
+import pytest
+from pydantic import BaseModel
+from tests._backends import selected_backends
+
+from identity_hub import IdentityCreate, IdentityHub, Service
+from identity_hub.testing import MemoryStore
+from identity_hub.web import Principal, create_identity_api
+
+
+class Profile(BaseModel):
+    score: int
+
+
+class Attributes(BaseModel):
+    group: str
+
+
+class Credentials(BaseModel):
+    login: str
+    password: str
+    extra: str
+
+
+class Session(BaseModel):
+    token: str
+
+
+SERVICE = Service(
+    name="farm",
+    title="Ферма",
+    profile=Profile,
+    attributes=Attributes,
+    data={"extra": Attributes},
+    filterable_profile={"score"},
+    credentials=Credentials,
+    session=Session,
+    login_field="login",
+    password_field="password",
+)
+PATH = "/v1/spaces/main"
+
+
+def auth(request):
+    return {
+        "reader": Principal("Читатель", spaces=frozenset({"main", "missing"})),
+        "writer": Principal("Оператор", permissions=frozenset({"write"})),
+    }.get(request.headers.get("x-user"))
+
+
+@pytest.fixture(
+    params=[
+        pytest.param(backend, marks=pytest.mark.pg) if backend == "postgres" else backend
+        for backend in selected_backends()
+    ]
+)
+def account_backend(request):
+    if request.param == "postgres":
+        return {"sessionmaker": request.getfixturevalue("sessionmaker")}
+    return {"store": MemoryStore()}
+
+
+async def test_account_projection_and_counts(api_client, account_backend):
+    async with IdentityHub(**account_backend, services=[SERVICE]) as hub:
+        space = await hub.spaces.ensure("main")
+        await space.identities.create_many(
+            [
+                IdentityCreate(
+                    service=SERVICE,
+                    external_ref=f"farm-{index:02}",
+                    profile={"score": index},
+                    attributes={"group": "A"},
+                    lifecycle="ready" if index < 88 else "retired",
+                )
+                for index in range(89)
+            ],
+            actor="тест",
+        )
+        identity = await space.identities.get_by_ref("farm", "farm-87")
+        await space.secrets.replace_credentials(
+            identity.id,
+            {"login": "worker", "password": "example", "extra": "hidden"},
+            actor="тест",
+        )
+        await space.secrets.replace_session(identity.id, {"token": "hidden-session"}, actor="тест")
+        app = create_identity_api(hub=hub, auth=auth, include={"accounts"})
+        async with api_client(app) as client:
+            client.headers["x-user"] = "reader"
+            response = await client.get(f"{PATH}/services/farm/view-options")
+            assert response.status_code == 200, response.text
+            view = response.json()
+            columns = {column["key"]: column for column in view["columns"]}
+            assert columns["profile.score"]["sortable"] and columns["profile.score"]["filterable"]
+            assert not columns["attributes.group"]["sortable"]
+            assert "data.extra.group" not in columns
+            assert "proxy" not in view["defaults"]["blocks"]
+            assert "credential_unverified" not in view["defaults"]["blocks"]
+            assert {block["key"]: block["has_counts"] for block in view["blocks"]}["lifecycle"]
+
+            common = {"service": "farm", "q": "farm-", "filters": {"lifecycle": ["ready"]}}
+            response = await client.post(f"{PATH}/accounts/facets", json={**common, "blocks": ["lifecycle"]})
+            assert response.status_code == 200, response.text
+            counts = response.json()
+            assert counts["total"] == counts["blocks"]["lifecycle"]["ready"] == 88
+            query = {
+                **common,
+                "columns": ["profile.score", "attributes.group", "access"],
+                "sort": "profile.score",
+                "desc": True,
+                "limit": 1,
+            }
+            response = await client.post(f"{PATH}/accounts/query", json=query)
+            assert response.status_code == 200, response.text
+            first = response.json()
+            assert first["total"] == counts["total"]
+            (row,) = first["rows"]
+            assert set(row) == {"id", "revision", "profile.score", "attributes.group", "access"}
+            assert row["id"] == str(identity.id)
+            assert row["revision"] == (await space.identities.get(identity.id)).revision
+            assert row["profile.score"] == 87
+            assert row["attributes.group"] == "A"
+            assert row["access"]["login"] == "worker"
+            assert row["access"]["password"] == "example"
+            assert row["access"]["credential_count"] == 1
+            assert row["access"]["sessions"][0]["slot"] == "default"
+            assert "hidden" not in response.text
+
+            response = await client.post(
+                f"{PATH}/accounts/query",
+                json={
+                    **query,
+                    "cursor": first["next_cursor"],
+                    "count": False,
+                },
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["rows"][0]["profile.score"] == 86
+            assert response.json()["total"] is None
+
+            response = await client.post(
+                f"{PATH}/accounts/query",
+                json={
+                    **common,
+                    "filters": {"profile.score": 87},
+                    "columns": [],
+                },
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["rows"] == [{"id": row["id"], "revision": row["revision"]}]
+
+
+async def test_account_list_permissions_and_invalid_input(api_client):
+    async with IdentityHub(store=MemoryStore(), services=[SERVICE]) as hub:
+        await hub.spaces.ensure("main")
+        await hub.spaces.ensure("hidden")
+        async with api_client(create_identity_api(hub=hub, auth=auth)) as client:
+            for method, suffix in [
+                ("GET", "/services/farm/view-options"),
+                ("POST", "/accounts/query"),
+                ("POST", "/accounts/facets"),
+            ]:
+                payload = {"json": {}} if method == "POST" else {}
+                assert (await client.request(method, PATH + suffix, **payload)).status_code == 401
+                for user, slug, status in [
+                    ("writer", "main", 403),
+                    ("reader", "hidden", 403),
+                    ("reader", "missing", 404),
+                ]:
+                    response = await client.request(
+                        method,
+                        f"/v1/spaces/{slug}{suffix}",
+                        headers={"x-user": user},
+                        **payload,
+                    )
+                    assert response.status_code == status, response.text
+
+            client.headers["x-user"] = "reader"
+            assert (await client.get(f"{PATH}/services/missing/view-options")).status_code == 404
+            for suffix, body in [
+                ("query", {"columns": ["data.extra.group"]}),
+                ("query", {"filters": {"missing": True}}),
+                ("query", {"filters": {"profile.missing": True}}),
+                ("query", {"filters": {"auth": ["wrong"]}}),
+                ("query", {"filters": {"created_from": "2026-01-01"}}),
+                ("query", {"limit": 501}),
+                ("query", {"cursor": "wrong"}),
+                ("query", {"sort": "attributes.group"}),
+                ("facets", {"blocks": ["attention"]}),
+                ("facets", {"timeout": 0}),
+                ("facets", {"filters": {"missing": True}}),
+            ]:
+                response = await client.post(f"{PATH}/accounts/{suffix}", json=body)
+                assert response.status_code == 422, response.text
+                assert response.json()["error"]["code"] == "validation_error"

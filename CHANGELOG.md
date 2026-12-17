@@ -8,6 +8,8 @@
 
 ### Added
 
+- HTTP API списка аккаунтов, настройки вида и счётчики выбранных фильтров.
+
 - Встраиваемое HTTP API на Litestar с входом проекта и каталогом пространств, сервисов и полей.
   Устанавливается через `identity-hub[litestar]`.
 - Каталог полей сервисов в `Service.fields`, `space.fields.catalog()` и `ServiceDescriptor.fields`.

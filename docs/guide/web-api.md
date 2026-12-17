@@ -98,3 +98,49 @@ def create_app(hub: IdentityHub) -> Litestar:
 | 409 | Конфликт, например `already_exists` или `concurrent_modification` |
 | 422 | Ошибка проверки данных в хабе, код `validation_error`. В `details` передаются её подробности |
 | 500 | Внутренняя ошибка, код `internal`. Подробности исключения остаются в журнале проекта |
+## Список
+
+Раздел `accounts` включён по умолчанию. Ручки списка и чисел требуют `read`.
+Префикс ниже — `/v1/spaces/{space}`.
+
+`GET /services/{service}/view-options` возвращает каталог `columns` с признаками
+`sortable` и `filterable`, доступные `blocks` с признаком `has_counts` и
+`defaults` с ключами колонок и блоков. Состав исходного вида зависит от описания
+сервиса. Колонки `data.*` доступны в карточке.
+
+`POST /accounts/query` возвращает `rows`, `next_cursor` и `total`. Пример тела:
+
+```json
+{
+  "service": "telegram",
+  "q": "tag:work",
+  "filters": {"lifecycle": ["ready"], "profile.country": "UA"},
+  "columns": ["external_ref", "profile.country", "access"],
+  "sort": "external_ref",
+  "desc": false,
+  "limit": 50,
+  "count": true
+}
+```
+
+`service` и остальные поля необязательны. `q` использует синтаксис поиска
+библиотеки. В `filters` передавайте условия `AccountSearchOptions` по их именам,
+а для `auth`, `standing`, `availability`, `lifecycle` — списки значений.
+Условия `profile.<key>` проверяют равенство типизированному значению. Для полей
+дат указывайте часовой пояс. В строках всегда есть `id` и `revision`.
+`limit` — от 1 до 500. Передайте `next_cursor` как `cursor` в запросе с той же
+сортировкой. При `count: false` поле `total` равно `null`.
+
+`access` содержит логин и пароль лучшей записи, её состояние, число записей и
+сводки сессий без значений. Пароль передаётся открыто в JSON.
+
+## Числа
+
+`POST /v1/spaces/{space}/accounts/facets` принимает те же `service`, `q` и
+`filters`, а также `blocks` (ключи блоков с `has_counts: true`) и `timeout`
+в секундах (по умолчанию 2). В ответе `total` точный, а `blocks` содержит
+числа по значениям выбранных блоков. Каждый блок учитывает условия остальных
+блоков. Для значений прокси используйте `has_proxy: false` для `none` или
+`proxy_status: ["<состояние>"]`. Значения `yes` и `no` блоков `leased` и
+`has_override` соответствуют `true` и `false`. Если подсчёт блоков не уложился
+в срок, `timed_out` равен `true`, а `blocks` — `null`.

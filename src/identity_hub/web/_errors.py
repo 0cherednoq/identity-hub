@@ -72,6 +72,7 @@ def error_specs(*statuses: int) -> dict[int, ResponseSpec]:
         403: "Доступ запрещён",
         404: "Объект не найден",
         409: "Конфликт",
+        422: "Ошибка проверки данных",
         500: "Внутренняя ошибка",
     }
     return {status: ResponseSpec(ErrorResponse, description=descriptions[status]) for status in statuses}

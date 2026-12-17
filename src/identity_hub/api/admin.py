@@ -6,9 +6,19 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 from identity_hub.api._base import Namespace
+from identity_hub.read.account_views import (
+    AccountProjectionPage,
+    AccountViewOptions,
+    project_account,
+    projection_columns,
+    sort_column,
+    view_options,
+)
+from identity_hub.read.search import AccountSearchOptions
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -29,7 +39,6 @@ if TYPE_CHECKING:
     from identity_hub.read.search import (
         AccountFacets,
         AccountPage,
-        AccountSearchOptions,
         AccountSelectionSnapshot,
     )
     from identity_hub.store.base import LeaseHistoryRow
@@ -114,6 +123,50 @@ class Admin(Namespace):
         )
 
     identity_page = account_page
+
+    async def account_view_options(self, service: str) -> AccountViewOptions:
+        """???????, ????? ???????? ? ??? ?? ????????? ??? ???????."""
+        return view_options(await self._space.hub.resolve_service(service))
+
+    async def account_projection(
+        self,
+        query: SearchQuery,
+        *,
+        options: AccountSearchOptions | None = None,
+        columns: Sequence[str] | None = None,
+        limit: int = 50,
+        after: str | None = None,
+        count: bool = True,
+    ) -> AccountProjectionPage:
+        """???????? ????????? ???????, ??????? ?????? ???????? ?? ???????."""
+        hub = self._space.hub
+        services = (
+            [await hub.resolve_service(name) for name in sorted(query.services)]
+            if query.services
+            else await hub._active_services()
+        )
+        selected = projection_columns(services, columns)
+        options = options or AccountSearchOptions()
+        page = await self.account_page(
+            query,
+            options=replace(options, sort_by=sort_column(options.sort_by)),
+            limit=limit,
+            after=after,
+            count=count,
+        )
+        accesses = (
+            await self._space.secrets.access_page([item.id for item in page.items])
+            if "access" in selected
+            else {}
+        )
+        return AccountProjectionPage(
+            tuple(
+                project_account(item, hub.service(item.service), selected, accesses.get(item.id))
+                for item in page.items
+            ),
+            page.next_cursor,
+            page.total,
+        )
 
     async def import_runs(self, *, limit: int = 100) -> tuple[ImportRunInfo, ...]:
         """Последние фоновые прогоны импорта без входных данных и секретов."""

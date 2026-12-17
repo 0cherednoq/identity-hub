@@ -57,7 +57,17 @@ async def test_catalog_sections(api_client, options, enabled):
                     }
             schema = (await client.get("/schema")).json()
 
-    assert set(schema["paths"]) == ({"/v1/me"} | CATALOG_PATHS if enabled else {"/v1/me"})
+    account_paths = (
+        {
+            "/v1/spaces/{space}/services/{service}/view-options",
+            "/v1/spaces/{space}/accounts/query",
+            "/v1/spaces/{space}/accounts/facets",
+        }
+        if "include" not in options
+        else set()
+    )
+    expected = {"/v1/me"} | account_paths | (CATALOG_PATHS if enabled else set())
+    assert set(schema["paths"]) == expected
     if enabled:
         models = schema["components"]["schemas"]
         assert set(models["SpaceResponse"]["properties"]) == {"id", "slug", "title", "timezone"}

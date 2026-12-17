@@ -65,6 +65,9 @@ _BLOCKS = {
 }
 
 
+FACET_BLOCKS = tuple(_BLOCKS)
+
+
 @dataclass(frozen=True)
 class FacetFilters:
     full: SearchFilter
