@@ -63,9 +63,15 @@ def classify_health(
 async def background_snapshot(
     hub: IdentityHub,
     allowed_spaces: Collection[str] | None = None,
+    *,
+    literal_scope: bool = False,
 ) -> BackgroundSnapshot:
     now = hub.clock.now()
-    slugs = None if allowed_spaces is None or "*" in allowed_spaces else frozenset(allowed_spaces)
+    slugs = (
+        None
+        if allowed_spaces is None or (not literal_scope and "*" in allowed_spaces)
+        else frozenset(allowed_spaces)
+    )
     metrics = await hub._store.metrics_snapshot(slugs)
     runtime = hub.dispatcher.runtime
     processes: list[BackgroundProcess] = []

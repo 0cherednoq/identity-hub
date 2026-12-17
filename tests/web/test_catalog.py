@@ -31,6 +31,54 @@ CATALOG_PATHS = {
     "/v1/spaces/{space}/services/{service}/fields",
 }
 
+ADDED_PATHS = {
+    "leases": {
+        "/v1/spaces/{space}/leases",
+        "/v1/spaces/{space}/leases/history",
+        "/v1/spaces/{space}/leases/{lease_id}/revoke",
+        "/v1/spaces/{space}/leases/accounts/{id}/revoke",
+    },
+    "events": {
+        "/v1/spaces/{space}/events",
+        "/v1/spaces/{space}/events/{id}",
+    },
+    "notifications": {
+        "/v1/spaces/{space}/notifications/channels",
+        "/v1/spaces/{space}/notifications/channels/{id}",
+        "/v1/spaces/{space}/notifications/channels/{id}/enabled",
+        "/v1/spaces/{space}/notifications/channels/{id}/test",
+        "/v1/spaces/{space}/notifications/rules",
+        "/v1/spaces/{space}/notifications/rules/{id}",
+        "/v1/spaces/{space}/notifications/deliveries",
+        "/v1/spaces/{space}/notifications/deliveries/{id}/retry",
+    },
+    "webhooks": {
+        "/v1/spaces/{space}/webhooks/endpoints",
+        "/v1/spaces/{space}/webhooks/endpoints/{id}",
+        "/v1/spaces/{space}/webhooks/endpoints/{id}/enabled",
+        "/v1/spaces/{space}/webhooks/endpoints/{id}/test",
+        "/v1/spaces/{space}/webhooks/endpoints/{id}/rotate-secret",
+        "/v1/spaces/{space}/webhooks/deliveries",
+        "/v1/spaces/{space}/webhooks/deliveries/{id}/retry",
+    },
+    "overview": {
+        "/v1/spaces/{space}/overview",
+        "/v1/spaces/{space}/overview/pool-capacity",
+        "/v1/spaces/matrix",
+        "/v1/spaces/create",
+        "/v1/background",
+    },
+    "analytics": {
+        "/v1/spaces/{space}/analytics/series",
+        "/v1/spaces/{space}/analytics/funnel",
+        "/v1/spaces/{space}/analytics/time-to",
+        "/v1/spaces/{space}/analytics/cohorts",
+        "/v1/spaces/{space}/analytics/ban-rate",
+        "/v1/spaces/{space}/analytics/utilization",
+        "/v1/spaces/{space}/analytics/proxy-quality",
+    },
+}
+
 
 @pytest.mark.parametrize(
     ("options", "enabled"),
@@ -41,6 +89,7 @@ CATALOG_PATHS = {
         ({"exclude": {"catalog"}}, False),
         ({"exclude": set()}, True),
         ({"exclude": {"imports"}}, True),
+        ({"exclude": set(ADDED_PATHS)}, True),
         ({"include": {"imports"}}, False),
     ],
 )
@@ -87,6 +136,9 @@ async def test_catalog_sections(api_client, options, enabled):
         else set()
     )
     expected = {"/v1/me"} | account_paths | import_paths | (CATALOG_PATHS if enabled else set())
+    for section in options.get("include", ADDED_PATHS):
+        if section in ADDED_PATHS and section not in options.get("exclude", set()):
+            expected.update(ADDED_PATHS[section])
     assert set(schema["paths"]) == expected
     if enabled:
         models = schema["components"]["schemas"]

@@ -86,6 +86,39 @@ def create_app(hub: IdentityHub) -> Litestar:
 | `GET /v1/spaces/{space}/imports/runs` | Последние фоновые прогоны | `imports` |
 | `GET /v1/spaces/{space}/imports/runs/{id}` | Состояние и отчёт прогона | `imports` |
 | `POST /v1/spaces/{space}/imports/runs/{id}/cancel` | Подтверждение запроса на отмену | `imports` |
+| `GET /v1/spaces/{space}/leases` | Активные аренды, окна и срезы сводки | `leases` |
+| `GET /v1/spaces/{space}/leases/history` | Страница истории аренд | `leases` |
+| `POST /v1/spaces/{space}/leases/{lease_id}/revoke` | Отзыв одной аренды | `leases` |
+| `POST /v1/spaces/{space}/leases/accounts/{id}/revoke` | Отзыв всех аренд аккаунта | `leases` |
+| `GET /v1/spaces/{space}/events` | Страница журнала событий | `events` |
+| `GET /v1/spaces/{space}/events/{id}` | Подробности события | `events` |
+| `GET, POST /v1/spaces/{space}/notifications/channels` | Список и создание каналов Telegram | `notifications` |
+| `PATCH /v1/spaces/{space}/notifications/channels/{id}` | Правка канала Telegram | `notifications` |
+| `POST /v1/spaces/{space}/notifications/channels/{id}/enabled` | Включение или отключение канала | `notifications` |
+| `POST /v1/spaces/{space}/notifications/channels/{id}/test` | Тестовое сообщение | `notifications` |
+| `GET, POST /v1/spaces/{space}/notifications/rules` | Список и создание правил | `notifications` |
+| `PATCH, DELETE /v1/spaces/{space}/notifications/rules/{id}` | Правка и удаление правила | `notifications` |
+| `GET /v1/spaces/{space}/notifications/deliveries` | Журнал уведомлений | `notifications` |
+| `POST /v1/spaces/{space}/notifications/deliveries/{id}/retry` | Повтор уведомления | `notifications` |
+| `GET, POST /v1/spaces/{space}/webhooks/endpoints` | Список и создание получателей | `webhooks` |
+| `PUT /v1/spaces/{space}/webhooks/endpoints/{id}` | Замена параметров получателя | `webhooks` |
+| `POST /v1/spaces/{space}/webhooks/endpoints/{id}/enabled` | Включение или отключение получателя | `webhooks` |
+| `POST /v1/spaces/{space}/webhooks/endpoints/{id}/test` | Тестовый запрос | `webhooks` |
+| `POST /v1/spaces/{space}/webhooks/endpoints/{id}/rotate-secret` | Смена ключа подписи | `webhooks` |
+| `GET /v1/spaces/{space}/webhooks/deliveries` | Журнал вебхуков | `webhooks` |
+| `POST /v1/spaces/{space}/webhooks/deliveries/{id}/retry` | Повтор доставки вебхука | `webhooks` |
+| `GET /v1/spaces/{space}/overview` | Счётчики пространства и сервисов | `overview` |
+| `POST /v1/spaces/{space}/overview/pool-capacity` | Ёмкость пула по переданным условиям | `overview` |
+| `GET /v1/spaces/matrix` | Сводка доступных пространств | `overview` |
+| `POST /v1/spaces/create` | Создание пространства | `overview` |
+| `GET /v1/background` | Снимок фоновых процессов | `overview` |
+| `POST /v1/spaces/{space}/analytics/series` | Временной ряд с группировкой и фильтрами | `analytics` |
+| `GET /v1/spaces/{space}/analytics/funnel` | Воронка | `analytics` |
+| `GET /v1/spaces/{space}/analytics/time-to` | Время до события | `analytics` |
+| `GET /v1/spaces/{space}/analytics/cohorts` | Когорты | `analytics` |
+| `GET /v1/spaces/{space}/analytics/ban-rate` | Доля банов | `analytics` |
+| `GET /v1/spaces/{space}/analytics/utilization` | Загрузка парка и тепловая карта | `analytics` |
+| `GET /v1/spaces/{space}/analytics/proxy-quality` | Качество прокси | `analytics` |
 
 По умолчанию включены все разделы. Передайте `include={"catalog"}`, чтобы включить
 только каталог, или `exclude={"catalog"}`, чтобы выключить его. `include=set()`
@@ -285,3 +318,79 @@ UUID перед выполнением. Проверка ожидаемой ре
 `create_identity_api(max_upload_bytes=...)` задаёт предел тела запроса в байтах
 для раздела `imports`. По умолчанию предел составляет 100 МиБ и включает весь JSON
 или multipart вместе с его служебными полями.
+
+
+## Аренды и события
+
+Для журнала событий, истории аренд и обоих журналов доставок передайте `limit` от 1 до 200.
+По умолчанию возвращается до 50 записей. Если ответ содержит `next_before`, передайте
+его первый элемент в `before_at`, а второй в `before_id`. Используйте тот же набор фильтров.
+Время курсора содержит часовой пояс. У аренды и события идентификатор — UUID, у доставки — целое число.
+
+Сводка аренд возвращает `live` и `expired_unclosed`, окна за 15 минут, час, 6 и 24 часа,
+срезы и точки графика. Сводка и история принимают `pool`, `service` и `holder`. Для сводки
+`group_by` принимает `pool` (по умолчанию), `service`, `holder` или `purpose`.
+Для отзыва требуется `write` и непустое поле `reason`. Автор берётся из `Principal.name`.
+Отзыв по UUID аренды возвращает 404, если живой аренды нет. Для существующего аккаунта
+без живых аренд массовый отзыв возвращает `{"revoked": false}`.
+
+Журнал событий принимает `type`, `group`, `severity`, `service`, `identity_id`, `proxy_id`,
+`lease_id`, `actor`, `occurred_from` и `occurred_to` с часовым поясом. Передайте
+`include_journal=true`, чтобы включить служебные события. Подробности по UUID содержат полные
+данные события, доступные в библиотечном журнале.
+
+## Уведомления и вебхуки
+
+Списки и журналы требуют `read`. Создание, правка, включение, удаление, тест и повтор
+доставки требуют `write`. Создание возвращает 201 с `id`. Правка, включение, удаление,
+ротация ключа и повтор доставки возвращают 204. Автор успешной команды интеграции
+записывается в аудит из `Principal.name`. Команда и запись аудита выполняются отдельными
+вызовами библиотеки.
+
+- Для канала Telegram передайте `title`, `chat_id`, `bot_token` и при наличии темы
+  `thread_id`. В `PATCH` передаются изменяемые поля. `thread_id: null` сбрасывает тему.
+  Ручка `/enabled` принимает `enabled`, а `/test` принимает `text` и возвращает 204.
+- Для правила укажите `name`, `channel_id`, `event_types` и при необходимости
+  `min_severity`, `filter`, `digest_seconds`, `template`. При правке можно также
+  менять `enabled`. `digest_seconds: null` включает отправку без сводки, а
+  `template: null` сбрасывает шаблон.
+- Для нового вебхука передайте `url`, `secret` и `event_types`. Создание и правка
+  принимают `min_severity`, `filter`, `description` и `ordered`. При правке укажите
+  заново `url` и `event_types`. `ordered` можно пропустить, чтобы сохранить порядок.
+  Ручка `/enabled` принимает `enabled` и необязательный `reason`.
+- Ручка `/rotate-secret` принимает новый `secret` и `overlap` в секундах или
+  формате ISO 8601. В течение этого периода обычные доставки подписываются обоими
+  ключами. По умолчанию период длится час.
+- Ручка `/test` вебхука возвращает `response_code` получателя. Тестовые отправки
+  используют библиотечные пробы и проходят вне журнала доставок.
+
+Списки и ответы команд скрывают ключи подписи и токены ботов. Для вебхука список
+содержит `masked_target` без пути и параметров URL. Текущие библиотечные модели
+каналов и вебхуков не содержат метаданных о наличии и времени смены секрета.
+
+## Обзор и фоновые процессы
+
+`GET /v1/spaces/{space}/overview` и `GET /v1/spaces/matrix` принимают необязательный
+`service`. Матрица использует точные имена из `Principal.spaces`. `GET /v1/background`
+доступен без выбора пространства и ограничивает счётчики очередей той же областью доступа.
+
+Для запроса ёмкости нужны `name` и `service`. Можно указать `tags`, `labels`,
+`profile`, `capacity_low`, `max_holders` и `proxy_policy` с полями `group`, `sticky`
+и `on_proxy_down`. Вызов требует `read` и использует временное определение пула.
+
+Создание пространства принимает `slug` и необязательный `title`. Требуется `write`
+для переданного имени. При успехе ответ 201 содержит `id`, `slug`, `title` и
+`timezone`. Занятое имя возвращает 409.
+
+## Аналитика
+
+Все отчёты требуют `read`. Передайте `start` и `end` в ISO 8601 с часовым поясом.
+Для `POST /series` в теле нужны также `metric` и `bucket_size` из `1m`, `1h`, `1d`.
+`group_by` группирует ряд, а `dimensions` задаёт фильтры по измерениям. Пример метрики —
+`identities.added` с группировкой по `service`. Ряды читаются из готовых rollups.
+
+Для остальных отчётов передайте период и дополнительные параметры в URL.
+`time-to` требует `metric`, например `added_to_banned`. Для `ban-rate` укажите
+`group_by` из `service`, `batch`, `tag`, `proxy_pool`. Для `cohorts` повторяйте
+параметр `offsets` для каждого смещения в днях. `funnel`, `time-to`, `cohorts`,
+`ban-rate` и `utilization` принимают необязательный `service`.
