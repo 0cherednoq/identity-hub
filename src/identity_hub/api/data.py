@@ -21,7 +21,7 @@ class IdentityData(Namespace):
     __slots__ = ()
 
     async def load[M: BaseModel](
-        self, identity_id: UUID, namespace: str, schema: type[M], *, schema_version: int = 1
+        self, identity_id: UUID, namespace: str, schema: type[M], *, schema_version: int | None = None
     ) -> DataRecord[M] | None:
         """Прочитать неймспейс (`farm.warmup`); `None` — записи нет.
 
@@ -36,7 +36,7 @@ class IdentityData(Namespace):
         value: BaseModel,
         *,
         expected_version: int | None,
-        schema_version: int = 1,
+        schema_version: int | None = None,
     ) -> int:
         """Записать неймспейс и вернуть новую версию.
 

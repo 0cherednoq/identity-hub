@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Каталог полей сервисов в `Service.fields`, `space.fields.catalog()` и `ServiceDescriptor.fields`.
+  Объявленные в `Service.data` схемы и их версии проверяются в `space.data.save()` и `load()`.
+
 ## [1.0.0a13] - 2026-12-10
 
 Ревизия схемы — `0049`, новых миграций нет. Обновление с `1.0.0a12` — обычная замена пакета.

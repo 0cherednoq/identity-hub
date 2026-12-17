@@ -15,6 +15,7 @@ NAMESPACES = {
     "analytics",
     "auth",
     "data",
+    "fields",
     "identities",
     "imports",
     "links",

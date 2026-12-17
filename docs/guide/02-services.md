@@ -183,6 +183,32 @@ service = Service(
 `default` в этом примере проверяется как `BrowserSession`, `api` — как `TokenSession`; любой
 необъявленный слот сохраняет совместимое прежнее поведение и использует общую `session`.
 
+## Каталог полей и данные сервиса
+
+`Service.data` сопоставляет имя неймспейса с Pydantic-моделью или с `DataNamespace(model, version=...)`.
+Краткая форма с моделью использует версию 1.
+
+```python
+from typing import Annotated
+
+from pydantic import BaseModel
+
+from identity_hub import DataField, DataNamespace, Service
+
+
+class Wallet(BaseModel):
+    coins: Annotated[int, DataField("Монетки", unit="шт.", aggregate={"sum"}, history=True)]
+
+
+farm = Service(name="farm", title="Ферма", data={"farm.wallet": DataNamespace(Wallet, version=2)})
+```
+
+`Service.fields` строится при создании сервиса и включает системные поля, профиль, атрибуты и
+объявленные данные. `DataField` задаёт подпись, единицу, описание, агрегаты и признак истории.
+Подпись без `DataField` берётся из `Field(title=...)` или из имени поля.
+Каталог ищет поле по полному ключу, например `data.farm.wallet.coins`. Путь внутри документа
+хранится отдельно.
+
 ## Стандартные форматы
 
 Модели из `identity_hub.formats` необязательны: сервис может по-прежнему объявить свою

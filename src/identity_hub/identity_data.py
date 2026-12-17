@@ -6,7 +6,6 @@ Escape hatch для небольшого состояния домена (`farm.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
@@ -16,11 +15,16 @@ from pydantic import ValidationError as PydanticValidationError
 
 from identity_hub._space import SpaceBase
 from identity_hub.domain.data import validate_json_payload
-from identity_hub.errors import ConcurrentModification, ValidationFailed
+from identity_hub.domain.fields import DataNamespace, check_namespace
+from identity_hub.errors import (
+    ConcurrentModification,
+    NotFound,
+    OperationNotAllowed,
+    ServiceTemplateUnavailable,
+    ValidationFailed,
+)
 
 __all__ = ["DataRecord", "IdentityDataMixin"]
-
-_NAMESPACE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z0-9_]+)*$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,12 +37,15 @@ class DataRecord[M: BaseModel]:
 
 class IdentityDataMixin(SpaceBase):
     async def _load_data[M: BaseModel](
-        self, identity_id: UUID, namespace: str, schema: type[M], *, schema_version: int = 1
+        self, identity_id: UUID, namespace: str, schema: type[M], *, schema_version: int | None = None
     ) -> DataRecord[M] | None:
         """Прочитать неймспейс. Другая версия схемы — ValidationFailed (миграция — у пользователя)."""
-        _check_namespace(namespace)
+        check_namespace(namespace)
         async with self._tx() as tx:
-            await self._identity(tx, identity_id)
+            identity = await self._identity(tx, identity_id)
+            schema_version = await self._data_schema_version(
+                identity.service, namespace, schema, schema_version
+            )
             row = await tx.load_data(identity_id, namespace)
         if row is None:
             return None
@@ -61,24 +68,38 @@ class IdentityDataMixin(SpaceBase):
         value: BaseModel,
         *,
         expected_version: int | None,
-        schema_version: int = 1,
+        schema_version: int | None = None,
     ) -> int:
         """Записать неймспейс. `expected_version=None` — создать; иначе — версия из `load_data`.
 
         Возвращает новую версию; параллельное изменение — ConcurrentModification.
         Выполняется в транзакции пользователя, если она передана (ТЗ §7.2).
         """
-        _check_namespace(namespace)
-        data = value.model_dump(mode="json")
-        validate_json_payload(data, f"identity_data.{namespace}")
+        check_namespace(namespace)
         async with self._tx() as tx:
-            await self._identity(tx, identity_id)
+            identity = await self._identity(tx, identity_id)
+            schema_version = await self._data_schema_version(
+                identity.service, namespace, type(value), schema_version
+            )
+            data = value.model_dump(mode="json")
+            validate_json_payload(data, f"identity_data.{namespace}")
             version = await tx.save_data(identity_id, namespace, data, schema_version, expected_version)
         if version is None:
             raise ConcurrentModification("identity_data", f"{identity_id}/{namespace}", expected_version)
         return version
 
-
-def _check_namespace(namespace: str) -> None:
-    if len(namespace) > 128 or not _NAMESPACE.match(namespace):
-        raise ValidationFailed(f"неймспейс {namespace!r}: формат `farm.notcoin`, до 128 символов")
+    async def _data_schema_version(
+        self, service: str, namespace: str, model: type[BaseModel], version: int | None
+    ) -> int:
+        try:
+            declaration = (await self.hub.resolve_service(service)).data.get(namespace)
+        except (NotFound, OperationNotAllowed, ServiceTemplateUnavailable):
+            declaration = None
+        if declaration is None:
+            return 1 if version is None else version
+        declared = declaration if isinstance(declaration, DataNamespace) else DataNamespace(declaration)
+        if model is not declared.model:
+            raise ValidationFailed(f"identity_data {namespace}: ожидалась модель {declared.model.__name__}")
+        if version is not None and version != declared.version:
+            raise ValidationFailed(f"identity_data {namespace}: ожидалась версия схемы {declared.version}")
+        return declared.version

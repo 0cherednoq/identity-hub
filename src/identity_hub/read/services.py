@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any, get_args, get_origin
 
 from pydantic import BaseModel, SecretBytes, SecretStr
 
+from identity_hub.domain.fields import FieldInfo
+
 if TYPE_CHECKING:
     from identity_hub.hub import IdentityHub
     from identity_hub.service import Service
@@ -114,6 +116,7 @@ class ServiceDescriptor:
     standing_codes: tuple[ServiceCode, ...]
     proxy_policy: ServiceProxyPolicy
     capabilities: ServiceCapabilities
+    fields: tuple[FieldInfo, ...] = ()
 
 
 def _kind(annotation: Any) -> str:
@@ -173,6 +176,7 @@ def _descriptor(service: Service, counts: Mapping[str, int]) -> ServiceDescripto
         total=sum(counts.values()),
         spaces=tuple(ServiceSpaceCount(slug, count) for slug, count in sorted(counts.items())),
         schemas=_schemas(service),
+        fields=tuple(service.fields.values()),
         operations=tuple(
             ServiceOperation(
                 kind=kind,
