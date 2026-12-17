@@ -16,7 +16,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
 from itertools import chain
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from identity_hub._ids import new_id
@@ -143,6 +143,7 @@ from identity_hub.store.base import (
     YieldRequest,
     expiry_reason,
 )
+from identity_hub.store.facets import FacetFilters
 
 __all__ = ["MemoryStore", "MemoryTx"]
 
@@ -2608,41 +2609,39 @@ class MemoryTx(StoreTx):
         haystack = row.search_text.casefold()
         if not all(term.casefold() in haystack for term in flt.terms):
             return False
-        is_leased = bool(self._live(row.id))
-        if flt.leased is not None and is_leased != flt.leased:
+        if flt.leased is not None and bool(self._live(row.id)) != flt.leased:
             return False
-        has_open_challenge = any(
-            challenge.identity_id == row.id and challenge.resolved_at is None
-            for challenge in self.state.challenges.values()
-        )
-        needs_attention = (
-            row.auth_state == AuthState.CHALLENGE or bool(row.requirements) or has_open_challenge
-        )
-        if flt.attention is not None and needs_attention != flt.attention:
+        if flt.attention is not None:
+            needs_attention = (
+                row.auth_state == AuthState.CHALLENGE
+                or bool(row.requirements)
+                or any(
+                    challenge.identity_id == row.id and challenge.resolved_at is None
+                    for challenge in self.state.challenges.values()
+                )
+            )
+            if needs_attention != flt.attention:
+                return False
+        if flt.eligible is not None and self._search_is_eligible(row) != flt.eligible:
             return False
-        is_available = row.availability == Availability.AVAILABLE or (
-            row.availability in (Availability.PAUSED, Availability.COOLING)
-            and row.availability_until is not None
-            and row.availability_until <= self._now
-        )
-        is_eligible = (
-            row.lifecycle == Lifecycle.READY
-            and row.standing in ("good", "limited")
-            and row.auth_state == AuthState.AUTHENTICATED
-            and is_available
-        )
-        if flt.eligible is not None and is_eligible != flt.eligible:
-            return False
-        regions = [
-            (region, key, state)
-            for (owner, region, key), state in self.state.regions.items()
-            if owner == row.id
-        ]
-        has_override = any(
-            state.pinned_until is not None and state.pinned_until > self._now for _, _, state in regions
-        )
-        if flt.has_override is not None and has_override != flt.has_override:
-            return False
+        regions = []
+        if (
+            flt.has_override is not None
+            or flt.factor_state is not None
+            or flt.synced_from is not None
+            or flt.synced_to is not None
+            or flt.standing_changed_from is not None
+            or flt.standing_changed_to is not None
+        ):
+            regions = [
+                (region, key, state)
+                for (owner, region, key), state in self.state.regions.items()
+                if owner == row.id
+            ]
+        if flt.has_override is not None:
+            has_override = any(state.is_pinned(self._now) for _, _, state in regions)
+            if has_override != flt.has_override:
+                return False
         if flt.credential_unverified is not None:
             waiting = any(
                 record.lifecycle == "active"
@@ -2699,21 +2698,24 @@ class MemoryTx(StoreTx):
             if tier_factors is None or not tier_factors.issubset(row.verified_factors):
                 return False
         proxy_id = self.state.bindings.get(row.id)
-        if flt.has_proxy is not None and (proxy_id is not None) != flt.has_proxy:
-            return False
-        if flt.proxy is not None or flt.proxy_status:
-            proxy = self.state.proxies.get(proxy_id) if proxy_id is not None else None
-            if proxy is None or (flt.proxy_status and proxy.status not in flt.proxy_status):
+        proxy = self.state.proxies.get(proxy_id) if proxy_id is not None else None
+        if flt.proxy_status:
+            if proxy is None and flt.has_proxy is not False:
                 return False
-            if flt.proxy is not None:
-                wanted = flt.proxy.casefold()
-                if wanted not in proxy.host.casefold() and not str(proxy.id).casefold().startswith(wanted):
-                    return False
-        is_linked = any(
+            if proxy is not None and proxy.status not in flt.proxy_status:
+                return False
+        elif flt.has_proxy is not None and (proxy_id is not None) != flt.has_proxy:
+            return False
+        if flt.proxy is not None:
+            wanted = flt.proxy.casefold()
+            if proxy is None or (
+                wanted not in proxy.host.casefold() and not str(proxy.id).casefold().startswith(wanted)
+            ):
+                return False
+        if flt.linked is not None and flt.linked != any(
             identity_id == row.id or linked_id == row.id
             for (identity_id, _), linked_id in self.state.links.items()
-        )
-        if flt.linked is not None and is_linked != flt.linked:
+        ):
             return False
         if flt.without_link and any(
             source == row.id and role in flt.without_link for source, role in self.state.links
@@ -2727,11 +2729,11 @@ class MemoryTx(StoreTx):
             return False
         if flt.created_to is not None and row.created_at >= flt.created_to:
             return False
-        history = [item for item in self.state.history.values() if item.identity_id == row.id]
         if (flt.last_leased_from is not None or flt.last_leased_to is not None) and not any(
             (flt.last_leased_from is None or item.acquired_at >= flt.last_leased_from)
             and (flt.last_leased_to is None or item.acquired_at < flt.last_leased_to)
-            for item in history
+            for item in self.state.history.values()
+            if item.identity_id == row.id
         ):
             return False
         if (flt.synced_from is not None or flt.synced_to is not None) and not any(
@@ -2757,6 +2759,37 @@ class MemoryTx(StoreTx):
                 and (flt.auth_lost_to is None or auth.changed_at < flt.auth_lost_to)
             )
         return True
+
+    def _search_is_eligible(self, row: IdentityRow) -> bool:
+        return (
+            row.lifecycle == Lifecycle.READY
+            and row.standing in ("good", "limited")
+            and row.auth_state == AuthState.AUTHENTICATED
+            and (
+                row.availability == Availability.AVAILABLE
+                or (
+                    row.availability in (Availability.PAUSED, Availability.COOLING)
+                    and row.availability_until is not None
+                    and row.availability_until <= self._now
+                )
+            )
+        )
+
+    def _account_facet_counts(self, facets: FacetFilters) -> tuple[int, dict[str, dict[str, int]]]:
+        total = 0
+        counts = {name: dict.fromkeys(choices, 0) for name, choices in facets.choices.items()}
+        for row in self.state.identities.values():
+            if row.space_id != self.space.id or not self._matches_search(row, facets.common):
+                continue
+            failed = {name for name, flt in facets.selected.items() if not self._matches_search(row, flt)}
+            total += not failed
+            for name, choices in facets.choices.items():
+                if failed - {name}:
+                    continue
+                for value, flt in choices.items():
+                    if self._matches_search(row, flt):
+                        counts[name][value] += 1
+        return total, counts
 
     def _verification_bucket(self, identity_id: UUID) -> str:
         credentials = (
@@ -2807,7 +2840,7 @@ class MemoryTx(StoreTx):
         *,
         limit: int,
         after: tuple[Any, UUID] | None,
-        count_limit: int | None,
+        count_limit: int | Literal["exact"] | None,
     ) -> tuple[list[IdentityRow], int | None]:
         rows = [
             row
@@ -2822,7 +2855,9 @@ class MemoryTx(StoreTx):
             reverse=flt.sort_desc,
         )
         rows = non_null + nulls
-        count = None if count_limit is None else min(len(rows), count_limit + 1)
+        count = None if count_limit is None else len(rows)
+        if isinstance(count_limit, int):
+            count = min(len(rows), count_limit + 1)
         if after is not None:
             after_value, after_id = after
             if after_value is None:
@@ -2850,19 +2885,7 @@ class MemoryTx(StoreTx):
         if flt.profile_sort is not None:
             return flt.profile_sort.value(row.service, row.profile)
         if flt.sort_by == "eligible":
-            return int(
-                row.lifecycle == "ready"
-                and row.standing in {"good", "limited"}
-                and row.auth_state == "authenticated"
-                and (
-                    row.availability == "available"
-                    or (
-                        row.availability in {"paused", "cooling"}
-                        and row.availability_until is not None
-                        and row.availability_until <= self._now
-                    )
-                )
-            )
+            return int(self._search_is_eligible(row))
         if flt.sort_by == "leased":
             return int(bool(self._live(row.id)))
         if flt.sort_by == "last_leased_at":
@@ -4210,6 +4233,16 @@ class MemoryStore(Store):
         self.clock = clock
         self._own_clock = True
         return clock
+
+    async def account_facet_counts(
+        self,
+        space: SpaceRef,
+        facets: FacetFilters,
+        *,
+        timeout_ms: int,
+    ) -> tuple[int, dict[str, dict[str, int]] | None]:
+        async with self._lock:
+            return MemoryTx(self, space, self.clock.now())._account_facet_counts(facets)
 
     @asynccontextmanager
     async def transaction(

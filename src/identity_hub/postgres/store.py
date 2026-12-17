@@ -17,7 +17,7 @@ from contextlib import asynccontextmanager
 from dataclasses import fields, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
@@ -51,7 +51,7 @@ from sqlalchemy import values as sa_values
 from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.dialects.postgresql import array as pg_array
-from sqlalchemy.engine import Result
+from sqlalchemy.engine import Result, RowMapping
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement, Executable, Select
@@ -245,6 +245,7 @@ from identity_hub.store.base import (
     YieldRequest,
     expiry_reason,
 )
+from identity_hub.store.facets import FacetFilters
 
 __all__ = ["NOTIFY_CHANNEL", "PgStore", "PgTx"]
 
@@ -4240,16 +4241,35 @@ class PgTx(StoreTx):
         )
         return [(str(row["tag"]), int(row["total"])) for row in rows.mappings()]
 
-    async def search_identities(
-        self,
-        flt: SearchFilter,
-        *,
-        limit: int,
-        after: tuple[Any, UUID] | None,
-        count_limit: int | None,
-    ) -> tuple[list[IdentityRow], int | None]:
+    @staticmethod
+    def _search_live_lease(now: ColumnElement[datetime]) -> ColumnElement[bool]:
+        return (
+            select(literal(1))
+            .where(LEASES.c.identity_id == IDENTITIES.c.id, LEASES.c.expires_at > now)
+            .exists()
+        )
+
+    @staticmethod
+    def _search_eligible(now: ColumnElement[datetime]) -> ColumnElement[bool]:
         i = IDENTITIES.c
-        conditions: list[Any] = [i.space_id == self.space.id]
+        currently_available = or_(
+            i.availability == Availability.AVAILABLE,
+            and_(
+                i.availability.in_([Availability.PAUSED, Availability.COOLING]),
+                i.availability_until.is_not(None),
+                i.availability_until <= now,
+            ),
+        )
+        return and_(
+            i.lifecycle == Lifecycle.READY,
+            i.standing.in_(["good", "limited"]),
+            i.auth_state == AuthState.AUTHENTICATED,
+            currently_available,
+        )
+
+    def _search_conditions(self, flt: SearchFilter, now: ColumnElement[datetime]) -> list[Any]:
+        i = IDENTITIES.c
+        conditions: list[Any] = []
         if flt.exact_id is not None:
             conditions.append(i.id == flt.exact_id)
         if flt.short_id is not None:
@@ -4287,30 +4307,8 @@ class PgTx(StoreTx):
         for term in flt.terms:
             escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             conditions.append(i.search_text.ilike(f"%{escaped}%", escape="\\"))
-        now = await self.now()
-        live_lease = (
-            select(literal(1))
-            .where(
-                LEASES.c.identity_id == i.id,
-                LEASES.c.expires_at > now,
-            )
-            .exists()
-        )
-        currently_available = or_(
-            i.availability == Availability.AVAILABLE,
-            and_(
-                i.availability.in_([Availability.PAUSED, Availability.COOLING]),
-                i.availability_until.is_not(None),
-                i.availability_until <= now,
-            ),
-        )
-        eligible = and_(
-            i.lifecycle == Lifecycle.READY,
-            i.standing.in_(["good", "limited"]),
-            i.auth_state == AuthState.AUTHENTICATED,
-            currently_available,
-        )
         if flt.leased is not None:
+            live_lease = self._search_live_lease(now)
             conditions.append(live_lease if flt.leased else ~live_lease)
         if flt.attention is not None:
             open_challenge = (
@@ -4325,6 +4323,7 @@ class PgTx(StoreTx):
             )
             conditions.append(attention if flt.attention else ~attention)
         if flt.eligible is not None:
+            eligible = self._search_eligible(now)
             conditions.append(eligible if flt.eligible else ~eligible)
         if flt.has_override is not None:
             override = (
@@ -4374,16 +4373,18 @@ class PgTx(StoreTx):
                 .exists()
             )
             conditions.append(proxy_match)
-        if flt.has_proxy is not None:
+        if flt.has_proxy is not None or flt.proxy_status:
             assigned = select(literal(1)).where(BINDINGS.c.identity_id == i.id).exists()
-            conditions.append(assigned if flt.has_proxy else ~assigned)
-        if flt.proxy_status:
-            conditions.append(
-                select(literal(1))
-                .select_from(BINDINGS.join(PROXIES, BINDINGS.c.proxy_id == PROXIES.c.id))
-                .where(BINDINGS.c.identity_id == i.id, PROXIES.c.status.in_(sorted(flt.proxy_status)))
-                .exists()
-            )
+            if flt.proxy_status:
+                status_match = (
+                    select(literal(1))
+                    .select_from(BINDINGS.join(PROXIES, BINDINGS.c.proxy_id == PROXIES.c.id))
+                    .where(BINDINGS.c.identity_id == i.id, PROXIES.c.status.in_(sorted(flt.proxy_status)))
+                    .exists()
+                )
+                conditions.append(or_(~assigned, status_match) if flt.has_proxy is False else status_match)
+            else:
+                conditions.append(assigned if flt.has_proxy else ~assigned)
         if flt.linked is not None:
             linked = (
                 select(literal(1))
@@ -4442,7 +4443,8 @@ class PgTx(StoreTx):
                 .scalar_subquery()
             )
             latest = func.greatest(credential_verified, session_verified)
-            day, week = now - timedelta(days=1), now - timedelta(days=7)
+            day = now - func.make_interval(0, 0, 0, 0, 24, type_=Interval())
+            week = now - func.make_interval(0, 0, 0, 0, 168, type_=Interval())
             buckets = {
                 "day": latest >= day,
                 "week": and_(latest < day, latest >= week),
@@ -4520,6 +4522,38 @@ class PgTx(StoreTx):
             if flt.auth_lost_to is not None:
                 auth_changed = auth_changed.where(REGION_STATES.c.changed_at < flt.auth_lost_to)
             conditions.extend((i.auth_state != AuthState.AUTHENTICATED, auth_changed.exists()))
+        return conditions
+
+    def _account_facets_statement(self, facets: FacetFilters) -> Select[Any]:
+        now = func.now()
+        selected = {name: self._search_conditions(flt, now) for name, flt in facets.selected.items()}
+        total_conditions = [condition for group in selected.values() for condition in group]
+        total = func.count().filter(*total_conditions) if total_conditions else func.count()
+        counts = [total.label("account_total")]
+        for name, choices in facets.choices.items():
+            others = [condition for block, group in selected.items() if block != name for condition in group]
+            for value, flt in choices.items():
+                counts.append(
+                    func.count().filter(*others, *self._search_conditions(flt, now)).label(f"{name}_{value}")
+                )
+        return (
+            select()
+            .add_columns(*counts)
+            .select_from(IDENTITIES)
+            .where(IDENTITIES.c.space_id == self.space.id, *self._search_conditions(facets.common, now))
+        )
+
+    async def search_identities(
+        self,
+        flt: SearchFilter,
+        *,
+        limit: int,
+        after: tuple[Any, UUID] | None,
+        count_limit: int | Literal["exact"] | None,
+    ) -> tuple[list[IdentityRow], int | None]:
+        i = IDENTITIES.c
+        now = literal(await self.now(), type_=DateTime(timezone=True))
+        conditions = [i.space_id == self.space.id, *self._search_conditions(flt, now)]
         # строки сравниваются по кодам символов (COLLATE "C"): порядок не зависит от локали базы
         # и совпадает с MemoryStore (R2-P16)
         direct_sort = {
@@ -4535,9 +4569,9 @@ class PgTx(StoreTx):
         if flt.profile_sort is not None:
             sort_expr = _profile_sort_expression(i.profile, i.service, flt.profile_sort)
         elif flt.sort_by == "eligible":
-            sort_expr = case((eligible, 1), else_=0)
+            sort_expr = case((self._search_eligible(now), 1), else_=0)
         elif flt.sort_by == "leased":
-            sort_expr = case((live_lease, 1), else_=0)
+            sort_expr = case((self._search_live_lease(now), 1), else_=0)
         elif flt.sort_by == "last_leased_at":
             sort_expr = (
                 select(func.max(HISTORY.c.acquired_at)).where(HISTORY.c.identity_id == i.id).scalar_subquery()
@@ -4594,8 +4628,12 @@ class PgTx(StoreTx):
         ]
         total = None
         if count_limit is not None:
-            capped = select(i.id).where(*conditions).limit(count_limit + 1).subquery()
-            total = int((await self.execute(select(func.count()).select_from(capped))).scalar_one())
+            matching = select(i.id).where(*conditions)
+            if isinstance(count_limit, int):
+                matching = matching.limit(count_limit + 1)
+            total = int(
+                (await self.execute(select(func.count()).select_from(matching.subquery()))).scalar_one()
+            )
         return rows, total
 
     # --------------------------------------------------------- логи аренды
@@ -6660,6 +6698,41 @@ class PgStore(Store):
                 yield session
         except DBAPIError as exc:  # ошибка вне отдельного запроса: connect, commit, savepoint
             raise _translate(exc) from None
+
+    async def account_facet_counts(
+        self,
+        space: SpaceRef,
+        facets: FacetFilters,
+        *,
+        timeout_ms: int,
+    ) -> tuple[int, dict[str, dict[str, int]] | None]:
+        row = await self._read_account_facet_counts(space, facets, timeout_ms)
+        if row is not None:
+            return int(row["account_total"]), {
+                name: {value: int(row[f"{name}_{value}"]) for value in choices}
+                for name, choices in facets.choices.items()
+            }
+        if facets.choices:
+            # После отмены запроса транзакция прервана. Повторяем только total в новой транзакции.
+            row = await self._read_account_facet_counts(
+                space, FacetFilters.split(facets.full, ()), timeout_ms
+            )
+        return (int(row["account_total"]) if row is not None else 0), None
+
+    async def _read_account_facet_counts(
+        self, space: SpaceRef, facets: FacetFilters, timeout_ms: int
+    ) -> RowMapping | None:
+        try:
+            async with self._own() as session:
+                await _execute(session, text("SET TRANSACTION READ ONLY"))
+                await _execute(session, text(f"SET LOCAL statement_timeout = {int(timeout_ms)}"))
+                await self._bind(session, space)
+                tx = PgTx(self, session, space)
+                return (await tx.execute(tx._account_facets_statement(facets))).mappings().one()
+        except DatabaseBusy as exc:
+            if exc.sqlstate != "57014":
+                raise
+            return None
 
     @asynccontextmanager
     async def transaction(

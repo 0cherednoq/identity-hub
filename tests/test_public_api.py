@@ -265,3 +265,15 @@ def test_access_exports_are_allowlisted_and_documented() -> None:
     assert names <= set(identity_hub.__all__)
     guide = (ROOT / "docs" / "guide" / "api.md").read_text(encoding="utf-8")
     assert all(f"`{name}`" in guide for name in names)
+
+
+def test_account_facets_api_is_public_and_documented() -> None:
+    from identity_hub.api.admin import Admin
+    from identity_hub.read.search import AccountFacets
+
+    assert "AccountFacets" in identity_hub.__all__
+    assert identity_hub.AccountFacets is AccountFacets
+    assert Admin.account_page is Admin.identity_page
+    assert callable(Admin.account_facets)
+    guide = (ROOT / "docs" / "guide" / "api.md").read_text(encoding="utf-8")
+    assert all(f"`{name}`" in guide for name in ("AccountFacets", "account_page", "account_facets"))

@@ -111,7 +111,7 @@ page = await space.identities.search("service:telegram standing:banned farm:eu-1
 
 Строка запроса — не длиннее 1000 символов и не больше 50 условий; иначе `ValidationFailed`.
 
-Страница для админки `space.admin.identity_page(query, options=AccountSearchOptions(sort_by=...))`
+Страница для админки `space.admin.account_page(query, options=AccountSearchOptions(sort_by=...))`
 сортирует по `created_at`, `external_ref`, `service`, регионам, `error_score`, `last_leased_at`,
 `synced_at`, `eligible`, `leased`, `verification_tier` или по полю профиля — `profile:<key>` для
 ключа из `filterable_profile`, в том числе вложенного. Числа и `Decimal` сортируются
@@ -120,6 +120,7 @@ page = await space.identities.search("service:telegram standing:banned farm:eu-1
 конце. Если у выбранных сервисов поле имеет разные типы, запрос возвращает `ValidationFailed`.
 Курсор `after` хранит значение в типе сортировки и идентификатор аккаунта. Курсор для другой
 сортировки или с неподходящим типом значения даёт `ValidationFailed`.
+При `count=True` счётчик `total` точный, в том числе для выборок больше 1000 аккаунтов.
 
 Дополнительные условия передаются через `AccountSearchOptions`:
 
@@ -134,6 +135,33 @@ page = await space.identities.search("service:telegram standing:banned farm:eu-1
   полуинтервалом `[from, to)`. Аккаунты с выполненным входом исключаются.
 
 Неизвестные значения `proxy_status` и `verified` дают `ValidationFailed`.
+
+### Числа по блокам фильтров
+
+```python
+from identity_hub.read.search import AccountSearchOptions
+
+options = AccountSearchOptions(has_proxy=False, proxy_status=frozenset({"alive"}))
+facets = await space.admin.account_facets(
+    "auth:authenticated", options=options, blocks=["proxy", "auth", "leased"]
+)
+```
+
+В примере выбраны аккаунты без прокси или с прокси в состоянии `alive`. Варианты внутри блока
+объединяются по «или», условия разных блоков — по «и». Число варианта учитывает все условия
+поиска, кроме текущего выбора в его блоке. Например, числа блока `auth` учитывают выбранные
+прокси, а числа блока `proxy` — фильтр `auth:authenticated`. Поиск по адресу или ID прокси
+(`options.proxy`) применяется ко всем блокам.
+
+Допустимые блоки — `lifecycle`, `standing`, `auth`, `availability`, `proxy`, `leased`,
+`has_override`. У `proxy` есть `none` и состояния из `ProxyStatus`, у последних двух — значения
+`yes` и `no`. Возвращаются все значения запрошенных блоков, включая нули. Пустой список
+блоков даёт только точный `total` и пустой словарь `blocks`. Неизвестный блок даёт
+`ValidationFailed`.
+
+При тайм-ауте PostgreSQL (`timeout` в секундах, по умолчанию 2) результат содержит
+`blocks=None` и `timed_out=True`. Библиотека пробует отдельно получить точный `total`
+с тем же лимитом времени на запрос. Если и он истёк, `total` равен 0.
 
 ## Создать
 

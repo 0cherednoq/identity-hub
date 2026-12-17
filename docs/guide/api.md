@@ -61,7 +61,7 @@ Credentials, сессии и другие значения доступов хр
 | `space.links` | связи identity | `add`, `remove`, `of`, `impact` | [Аккаунты](03-accounts.md#связи-между-аккаунтами) |
 | `space.data` | данные приложения | `load`, `save` | [Аккаунты](03-accounts.md#свои-данные-домена) |
 | `space.webhooks`, `space.notifications` | доставки | `create`, `create_rule`, `send_test`… | [События](10-events.md) |
-| `space.admin` | read-модели UI | `overview`, `identity_page`, `lease_dashboard`, `event_page`, `human_queue`… | для админок |
+| `space.admin` | read-модели UI | `overview`, `account_page` (`identity_page`), `account_facets`, `lease_dashboard`, `event_page`, `human_queue`… | для админок |
 | `space.analytics` | отчёты | `series`, `funnel`, `cohorts`, `ban_rate`, `utilization`… | для админок |
 | `hub.read` | read-схема Core | `identities`, `identity_links`, `leases`, `lease_history`, `region_states`, `events`, `proxies`, `proxy_bindings`, `credentials`, `sessions` — для join и `among=` | [Интеграция](../integrations.md#read-схема-join-с-таблицами-приложения) |
 | `space.maintenance` | обслуживание | `expire_challenges`, `expire_verifications`, `reindex_search`, `cleanup_proxy_allocations` | обычно вызывает диспетчер |
@@ -234,6 +234,15 @@ JSON. Неизвестный ввод завершается `ValidationFailed`;
 
 `space.secrets.access(id)` возвращает `AccessDetail` со всеми `CredentialAccess` и `SessionAccess`,
 включая историю. `SessionAccess` содержит идентификатор записи, слот, состояние, срок и JSON-значение.
+
+### Список аккаунтов и числа по блокам
+
+`space.admin.account_page(query, options=...)` возвращает `AccountPage`. Структурированные
+условия задаются через `AccountSearchOptions` из `identity_hub.read.search`.
+`space.admin.account_facets(query, options=..., blocks=..., timeout=2.0)` принимает те же условия
+и возвращает `AccountFacets` с полями `total`, `blocks` и `timed_out`.
+Тип `AccountFacets` импортируется из `identity_hub`.
+Семантика выбора и тайм-аута описана в [руководстве по аккаунтам](03-accounts.md#числа-по-блокам-фильтров).
 
 ## Значения по умолчанию
 

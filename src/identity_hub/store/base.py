@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 from identity_hub.clock import Clock
@@ -24,6 +24,9 @@ from identity_hub.enums import LeaseEndReason
 from identity_hub.events import Event, EventDraft, event_data
 from identity_hub.rollups import BucketSize, RollupDelta, RollupRow
 from identity_hub.snapshots import StateSnapshotFrame
+
+if TYPE_CHECKING:
+    from identity_hub.store.facets import FacetFilters
 
 UNCLEAN_LEASE_ENDS = frozenset(
     {LeaseEndReason.EXPIRED, LeaseEndReason.LOST, LeaseEndReason.REVOKED, LeaseEndReason.MAX_HOLD}
@@ -1004,7 +1007,7 @@ VERIFIED_BUCKETS = frozenset({"day", "week", "older", "never"})
 
 @dataclass(frozen=True, slots=True)
 class SearchFilter:
-    """Разрешённый поисковый запрос (FR-11.1–11.4). Внутри списков — ИЛИ, между полями — И."""
+    """Разрешённый поисковый запрос (FR-11.1–11.4). Внутри блоков — ИЛИ, между блоками — И."""
 
     services: frozenset[str] = frozenset()
     regions: dict[str, frozenset[str]] = field(default_factory=dict)  # колонка → значения
@@ -2100,9 +2103,9 @@ class StoreTx(ABC):
         *,
         limit: int,
         after: tuple[Any, UUID] | None,
-        count_limit: int | None,
+        count_limit: int | Literal["exact"] | None,
     ) -> tuple[list[IdentityRow], int | None]:
-        """Страница (created_at DESC, id DESC) и ограниченный счётчик (до count_limit + 1)."""
+        """Страница поиска. Счётчик точный при `exact`, при числовом пределе — до count_limit + 1."""
 
     # --------------------------------------------------------- логи аренды (P7.2)
 
@@ -2489,6 +2492,16 @@ class Store(ABC):
         self, space: SpaceRef, *, session: Any | None = None, proxy_configuration: bool = False
     ) -> AbstractAsyncContextManager[StoreTx]:
         """Своя транзакция библиотеки, либо savepoint в сессии пользователя (ТЗ T-1, T-3)."""
+
+    @abstractmethod
+    async def account_facet_counts(
+        self,
+        space: SpaceRef,
+        facets: FacetFilters,
+        *,
+        timeout_ms: int,
+    ) -> tuple[int, dict[str, dict[str, int]] | None]:
+        """Точное число по исходному фильтру и счётчики блоков в своей транзакции чтения."""
 
     @abstractmethod
     async def schema_revisions(self) -> tuple[str, list[str]]:
