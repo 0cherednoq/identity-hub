@@ -19,7 +19,7 @@ from identity_hub.web._catalog import catalog_routes
 from identity_hub.web._errors import error_response, error_specs, schema_response
 from identity_hub.web._events import events_routes
 from identity_hub.web._fields import fields_routes
-from identity_hub.web._geo import geo_routes
+from identity_hub.web._geo import GeoFetcher, geo_routes
 from identity_hub.web._imports import imports_routes
 from identity_hub.web._leases import leases_routes
 from identity_hub.web._notifications import notifications_routes
@@ -62,13 +62,17 @@ def create_identity_api(
     exclude: Collection[str] | None = None,
     openapi: bool = True,
     max_upload_bytes: int = 100 * 1024 * 1024,
-    geo: GeoDatabase | str | os.PathLike[str] | None = None,
+    geo: GeoDatabase | str | os.PathLike[str] | bool | None = None,
+    geo_auto_fetch: bool = True,
     views: Mapping[str, ViewConfig | Mapping[str, Any]] | None = None,
 ) -> Litestar:
     """Создать HTTP API. За запуск и закрытие hub отвечает проект.
 
-    `geo` — каталог базы стран или готовая `GeoDatabase` (нужен `identity-hub[geo]`).
-    Без него раздел `geo` отвечает «не настроено», а страна прокси не определяется.
+    `geo` — база стран (нужен `identity-hub[geo]`): `True` — каталог по умолчанию
+    (`IDENTITY_HUB_GEO_DIR` или кеш пользователя), путь к каталогу или готовая `GeoDatabase`.
+    Без него раздел `geo` отвечает «не настроено», а страна прокси не определяется. Если файла
+    базы нет, он скачивается в фоне при запуске приложения или первом запросе; `geo_auto_fetch=False`
+    это отключает.
 
     `views` — вид списка аккаунтов, заданный в коде, по имени сервиса: `{"farm": {"columns": [...]}}`.
     Он идёт после личного и общего вида и перед автоматическим (раздел `views`). Форма проверяется
@@ -82,8 +86,15 @@ def create_identity_api(
     sections = specified if include is not None else _SECTIONS - specified
     if max_upload_bytes <= 0:
         raise ValueError("max_upload_bytes должен быть положительным")
-    if geo is not None and not isinstance(geo, GeoDatabase):
-        geo = GeoDatabase(geo)
+    database: GeoDatabase | None
+    if geo is None or geo is False:
+        database = None
+    elif geo is True:
+        database = GeoDatabase()
+    else:
+        database = geo if isinstance(geo, GeoDatabase) else GeoDatabase(geo)
+    auto_fetch = geo_auto_fetch and "geo" in sections
+    fetcher = GeoFetcher(database) if database is not None and auto_fetch else None
     code_views: dict[str, ViewConfig] = {}
     for service, view in (views or {}).items():
         try:
@@ -120,7 +131,7 @@ def create_identity_api(
     if "analytics" in sections:
         routes.append(analytics_routes(hub, auth))
     if "geo" in sections:
-        routes.append(geo_routes(hub, auth, geo, max_upload_bytes))
+        routes.append(geo_routes(hub, auth, database, max_upload_bytes))
     if "proxies" in sections:
         routes.append(proxies_routes(hub, auth))
     if "fields" in sections:
@@ -131,6 +142,9 @@ def create_identity_api(
         route_handlers=routes,
         exception_handlers={Exception: error_response},
         logging_config=None,
+        on_startup=[fetcher.start] if fetcher is not None else None,
+        on_shutdown=[fetcher.stop] if fetcher is not None else None,
+        before_request=fetcher.before_request if fetcher is not None else None,
         openapi_config=OpenAPIConfig(
             title="Identity Hub",
             version="1.0",

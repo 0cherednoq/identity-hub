@@ -614,7 +614,8 @@ await space.proxies.recheck_due(checker)
 Для `existing` заполнены `id` и `group`, для `duplicate` — `duplicate_of` (индекс первой
 строки), для `error` — сообщение в `error`. Поля `country` и `country_source` показывают страну
 строки в том виде, в каком её получит запись. Страну по базе IP добавляет модуль
-`identity_hub.geo` (`GeoDatabase`, `with_countries`, `assign_countries`), см.
+`identity_hub.geo` (`GeoDatabase`, `with_countries`, `assign_countries`; база скачивается
+сама, если файла нет: `await GeoDatabase().ensure()`), см.
 [раздел о прокси](09-proxies.md#страна-по-базе-ip).
 
 `proxies.create_many` с `on_existing="update"` обновляет переданные пароль, тип и страну

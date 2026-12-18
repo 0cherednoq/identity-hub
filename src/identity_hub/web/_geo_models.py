@@ -29,13 +29,27 @@ class GeoInfoResponse:
     updated_at: datetime | None
     size: int | None
     stale: bool
+    fetching: bool
+    last_error: str | None
+    last_attempt_at: datetime | None
     source: GeoSource = field(default_factory=GeoSource)
 
     @classmethod
     def from_info(cls, info: GeoInfo | None) -> GeoInfoResponse:
         if info is None:
-            return cls(False, False, None, None, None, None, False)
-        return cls(True, info.available, info.name, info.built_at, info.updated_at, info.size, info.stale)
+            return cls(False, False, None, None, None, None, False, False, None, None)
+        return cls(
+            True,
+            info.available,
+            info.name,
+            info.built_at,
+            info.updated_at,
+            info.size,
+            info.stale,
+            info.fetching,
+            info.last_error,
+            info.last_attempt_at,
+        )
 
 
 @dataclass(slots=True)

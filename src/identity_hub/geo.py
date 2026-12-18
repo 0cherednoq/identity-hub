@@ -1,8 +1,9 @@
 """Страна прокси по скачанной базе IP (`identity-hub[geo]`).
 
 Модуль живёт вне ядра: ядро не импортирует ни его, ни `maxminddb`. Страна определяется по
-файлу MMDB в каталоге проекта без запросов в сеть. В сеть ходит только `GeoDatabase.download`,
-и только за самой базой DB-IP Lite: адреса прокси никуда не отправляются.
+файлу MMDB без запросов в сеть. Файл один на машину: в кеше пользователя или в каталоге из
+`IDENTITY_HUB_GEO_DIR`. В сеть ходят только `GeoDatabase.download` и `GeoDatabase.ensure`
+(если файла нет), и только за самой базой DB-IP Lite: адреса прокси никуда не отправляются.
 
 Данные DB-IP Lite распространяются по лицензии CC BY 4.0, рядом со страной нужна ссылка на
 https://db-ip.com.
@@ -16,9 +17,12 @@ import io
 import ipaddress
 import logging
 import os
+import sys
+import threading
 import urllib.request
 import zlib
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -40,6 +44,7 @@ __all__ = [
     "DBIP_LICENSE_URL",
     "DBIP_PAGE",
     "DBIP_URL",
+    "GEO_DIR_ENV",
     "CountryAssignment",
     "CountryLookup",
     "Fetch",
@@ -47,6 +52,7 @@ __all__ = [
     "GeoDownloadFailed",
     "GeoInfo",
     "assign_countries",
+    "default_directory",
     "proxy_countries",
     "with_countries",
 ]
@@ -54,11 +60,15 @@ __all__ = [
 _logger = logging.getLogger(__name__)
 
 DATABASE_FILE = "country.mmdb"
+LOCK_FILE = ".country.mmdb.lock"
+GEO_DIR_ENV = "IDENTITY_HUB_GEO_DIR"
 DBIP_URL = "https://download.db-ip.com/free/dbip-country-lite-{month}.mmdb.gz"
 DBIP_PAGE = "https://db-ip.com/db/download/ip-to-country-lite"
 DBIP_LICENSE = "CC BY 4.0"
 DBIP_LICENSE_URL = "https://creativecommons.org/licenses/by/4.0/"
 STALE_AFTER = timedelta(days=60)
+RETRY_AFTER = timedelta(hours=1)  # неудачное автоскачивание повторяется не чаще
+LOCK_POLL = 0.05  # пауза между попытками взять занятую блокировку, секунды
 MAX_DATABASE_BYTES = 256 * 1024 * 1024
 # Адреса, которые есть в любой базе стран: по ним видно, что файл вообще про страны.
 KNOWN_ADDRESSES = ("8.8.8.8", "1.1.1.1", "9.9.9.9", "2001:4860:4860::8888")
@@ -78,7 +88,11 @@ class GeoDownloadFailed(Exception):
 
 @dataclass(frozen=True, slots=True)
 class GeoInfo:
-    """Сведения о файле базы. `available=False`: файла нет или он не читается."""
+    """Сведения о файле базы. `available=False`: файла нет или он не читается.
+
+    `fetching`, `last_error`, `last_attempt_at` — автоскачивание `ensure` в этом процессе:
+    идёт ли оно сейчас, текст последней неудачи (после удачи `None`) и время последней попытки.
+    """
 
     available: bool
     name: str | None = None
@@ -86,6 +100,9 @@ class GeoInfo:
     updated_at: datetime | None = None
     size: int | None = None
     stale: bool = False
+    fetching: bool = False
+    last_error: str | None = None
+    last_attempt_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,12 +121,88 @@ class _Loaded:
     info: GeoInfo
 
 
+INSTALL_HINT = 'Для базы стран установите identity-hub[geo]: pip install "identity-hub[geo]"'
+
+
 def _maxminddb() -> Any:
     try:
         import maxminddb
-    except ImportError:  # pragma: no cover - зависит от установленных extra
-        raise ImportError("Для базы стран установите identity-hub[geo]") from None
+    except ImportError:
+        raise ImportError(INSTALL_HINT) from None
     return maxminddb
+
+
+def default_directory() -> Path:
+    """Каталог базы по умолчанию: `IDENTITY_HUB_GEO_DIR` или кеш пользователя (`.../identity-hub/geo`)."""
+    if configured := os.environ.get(GEO_DIR_ENV):
+        return Path(configured)
+    try:
+        import platformdirs
+    except ImportError:
+        raise ImportError(INSTALL_HINT) from None
+    return Path(platformdirs.user_cache_dir("identity-hub", appauthor=False)) / "geo"
+
+
+async def _acquire(attempt: Callable[[], bool]) -> None:
+    """Повторять попытку взять блокировку. Событие asyncio не годится: её держит поток или процесс."""
+    while True:
+        if attempt():
+            return
+        await asyncio.sleep(LOCK_POLL)
+
+
+@asynccontextmanager
+async def _holding(lock: threading.Lock) -> AsyncIterator[None]:
+    """Блокировка между потоками и задачами: ожидание не держит цикл asyncio."""
+    await _acquire(lambda: lock.acquire(blocking=False))
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def _try_lock(fd: int) -> bool:
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock(fd: int) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@asynccontextmanager
+async def _file_lock(path: Path) -> AsyncIterator[None]:
+    """Блокировка между процессами на файле `path`; снимается и при падении процесса."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        await _acquire(lambda: _try_lock(fd))
+        try:
+            yield
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
 
 
 def _country_of(record: Any) -> str | None:
@@ -207,7 +300,7 @@ def _months(now: datetime) -> list[str]:
 
 
 class GeoDatabase:
-    """Файл базы стран в каталоге проекта.
+    """Файл базы стран в каталоге `directory` (без него — `default_directory()`).
 
     Файл читается в память один раз и не держится открытым. Перед каждым определением
     проверяется размер и время изменения файла: замена, в том числе ручная, подхватывается
@@ -216,18 +309,22 @@ class GeoDatabase:
 
     def __init__(
         self,
-        directory: str | os.PathLike[str],
+        directory: str | os.PathLike[str] | None = None,
         *,
         fetch: Fetch | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         _maxminddb()
-        self.directory = Path(directory)
+        self.directory = Path(directory) if directory is not None else default_directory()
         self.path = self.directory / DATABASE_FILE
         self._fetch = fetch or _urllib_fetch
         self._clock = clock or (lambda: datetime.now(UTC))
         self._loaded = _Loaded(None, None, GeoInfo(False))
         self._lock = asyncio.Lock()
+        self._ensure_lock = threading.Lock()
+        self._fetching = False
+        self._last_error: str | None = None
+        self._last_attempt_at: datetime | None = None
 
     def _stat_key(self) -> tuple[int, int, int] | None:
         try:
@@ -268,12 +365,17 @@ class GeoDatabase:
         return [_lookup(reader, address) for address in addresses]
 
     def info(self) -> GeoInfo:
-        """Название базы, дата сборки и замены, размер, признак «старше двух месяцев»."""
+        """Название базы, дата сборки и замены, размер, признак «старше двух месяцев», автоскачивание."""
         info = self._current().info
-        if not info.available:
-            return info
-        age_from = info.built_at or info.updated_at
-        return replace(info, stale=age_from is not None and self._clock() - age_from > STALE_AFTER)
+        if info.available:
+            age_from = info.built_at or info.updated_at
+            info = replace(info, stale=age_from is not None and self._clock() - age_from > STALE_AFTER)
+        return replace(
+            info,
+            fetching=self._fetching,
+            last_error=self._last_error,
+            last_attempt_at=self._last_attempt_at,
+        )
 
     async def install(self, data: bytes) -> GeoInfo:
         """Заменить базу файлом MMDB (можно `.gz`). Неверный файл — `ValidationFailed`, прежний цел."""
@@ -282,6 +384,7 @@ class GeoDatabase:
             key = await asyncio.to_thread(self._replace, content)
             updated_at = datetime.fromtimestamp(key[0] / 1e9, UTC)
             self._loaded = _Loaded(key, reader, _describe(reader, len(content), updated_at))
+            self._last_error = None
             return self.info()
 
     def _replace(self, content: bytes) -> tuple[int, int, int]:
@@ -319,6 +422,40 @@ class GeoDatabase:
             except (ValidationFailed, OSError) as exc:
                 raise GeoDownloadFailed(f"скачанная база не прошла проверку: {exc}") from exc
         raise GeoDownloadFailed("не удалось скачать базу DB-IP: " + "; ".join(problems))
+
+    def _needs_fetch(self) -> bool:
+        if self._stat_key() is not None:
+            return False
+        if self._last_error is None or self._last_attempt_at is None:
+            return True
+        return self._clock() - self._last_attempt_at >= RETRY_AFTER
+
+    async def ensure(self) -> GeoInfo:
+        """Скачать базу, если файла нет; файл есть — ничего не делает и в сеть не ходит.
+
+        Скачивание то же, что `download`. Одновременно идёт одно: параллельные вызовы из задач
+        и потоков ждут его, другие процессы — по блокировке файла `.country.mmdb.lock` в каталоге.
+        Ошибка не бросается: она в `info().last_error`, повтор не раньше чем через час.
+        """
+        if not self._needs_fetch():
+            return self.info()
+        async with _holding(self._ensure_lock):
+            if not self._needs_fetch():
+                return self.info()
+            self._fetching = True
+            self._last_attempt_at = self._clock()
+            try:
+                async with _file_lock(self.directory / LOCK_FILE):
+                    # Пока ждали блокировку, файл мог скачать другой процесс.
+                    if self._stat_key() is None:
+                        await self.download()
+                self._last_error = None
+            except Exception as exc:
+                self._last_error = str(exc) or type(exc).__name__
+                _logger.warning("База стран не скачана, повтор через час: %s", self._last_error)
+            finally:
+                self._fetching = False
+        return self.info()
 
 
 def _host(item: str | ProxyCreate) -> str | None:

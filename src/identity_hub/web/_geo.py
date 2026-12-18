@@ -1,5 +1,7 @@
 """HTTP-раздел базы стран: сведения, скачивание, загрузка, страна прокси."""
 
+import asyncio
+from contextlib import suppress
 from typing import Any
 
 from litestar import MediaType, Request, Response, Router, get, post
@@ -34,6 +36,34 @@ def _download_failed(_request: Request[Any, Any, Any], exc: GeoDownloadFailed) -
         status_code=502,
         media_type=MediaType.JSON,
     )
+
+
+class GeoFetcher:
+    """Фоновое скачивание базы стран, если файла нет: при запуске приложения и при запросе.
+
+    Внутри FastAPI жизненный цикл подключённого приложения не запускается, поэтому скачивание
+    начинает и первый запрос. Старт и запрос не ждут скачивания; повторы реже часа отсекает
+    `GeoDatabase.ensure`.
+    """
+
+    def __init__(self, geo: GeoDatabase) -> None:
+        self._geo = geo
+        self._task: asyncio.Task[object] | None = None
+
+    def start(self) -> None:
+        if (self._task is not None and not self._task.done()) or self._geo.path.exists():
+            return
+        self._task = asyncio.get_running_loop().create_task(self._geo.ensure())
+
+    async def before_request(self, _request: Request[Any, Any, Any]) -> None:
+        self.start()
+
+    async def stop(self) -> None:
+        task, self._task = self._task, None
+        if task is not None and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 def geo_routes(hub: IdentityHub, auth: Auth, geo: GeoDatabase | None, max_upload_bytes: int) -> Router:
