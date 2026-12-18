@@ -843,6 +843,12 @@ class ImportingMixin(SpaceBase):
                     if item.record.links:
                         to_link.append(item)
                 await self._import_links(tx, svc, to_link, inserted)
+                # первые значения полей с историей всей пачки — одним запросом
+                from identity_hub.identities import initial_field_changes
+
+                await tx.insert_field_changes_many(
+                    initial_field_changes([item.prepared for item in created_items], actor=actor)
+                )
                 if created_items:
                     # события всей пачки одним вызовом: счётчики поднимаются одним запросом
                     await self._emit(

@@ -11,8 +11,6 @@ from uuid import UUID
 
 from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
-from pydantic.fields import FieldInfo as ModelFieldInfo
-from pydantic_core import PydanticUndefined, to_jsonable_python
 
 from identity_hub._space import SpaceBase
 from identity_hub.domain.data import validate_json_payload, validate_model
@@ -20,8 +18,11 @@ from identity_hub.domain.field_changes import (
     NUMERIC_KINDS,
     FieldChange,
     decimal_add,
-    field_change,
+    default_value,
+    document_changes,
+    model_default,
     numeric_value,
+    value_at,
 )
 from identity_hub.domain.fields import DataNamespace, FieldInfo, check_namespace, field_annotation
 from identity_hub.domain.idempotency import DATA_FAMILY, fingerprint
@@ -35,7 +36,7 @@ from identity_hub.errors import (
     ValidationFailed,
 )
 from identity_hub.service import Service
-from identity_hub.store.base import DataRow, IdempotencyRequest, LeaseFence, StoreTx
+from identity_hub.store.base import DataRow, IdempotencyRequest, LeaseFence
 
 __all__ = ["DataRecord", "IdentityDataMixin"]
 
@@ -254,19 +255,18 @@ class IdentityDataMixin(SpaceBase):
             if replacing and expected_version != current_version:
                 raise ConcurrentModification("identity_data", f"{identity_id}/{namespace}", expected_version)
             for field in fields:
-                if field.key in baselines and numeric_value(_at_path(data, field.path)) is None:
+                if field.key in baselines and numeric_value(value_at(data, field.path)) is None:
                     raise ValidationFailed(f"increment: {field.key}: результат неизвестен")
             historical = tuple(field for field in fields if field.history)
             changes: list[FieldChange] = []
             if declared is not None and historical:
-                changes = await _calculate_changes(
-                    tx,
-                    identity_id,
+                changes = document_changes(
                     declared.model,
                     historical,
                     row.data if row is not None and row.schema_version == schema_version else {},
                     data,
                     value,
+                    existing=await tx.fields_with_history(identity_id, [field.key for field in historical]),
                     actor=actor,
                     correction=correction,
                     reason=reason,
@@ -365,57 +365,12 @@ def _merge_patch(
         if isinstance(annotation, type) and issubclass(annotation, BaseModel) and isinstance(value, Mapping):
             previous = current.get(name)
             if previous is None:
-                previous = _model_default(field, result)
+                previous = model_default(field, result)
                 if isinstance(previous, BaseModel):
                     previous = previous.model_dump(round_trip=True)
             value = _merge_patch(annotation, previous if isinstance(previous, Mapping) else {}, value)
         result[name] = value
     return result
-
-
-def _at_path(value: Any, path: tuple[str, ...]) -> Any:
-    for name in path:
-        if isinstance(value, BaseModel):
-            value = getattr(value, name, None)
-        elif isinstance(value, Mapping):
-            value = value.get(name)
-        else:
-            return None
-    return value
-
-
-def _explicit(value: Any, path: tuple[str, ...]) -> bool:
-    for name in path:
-        if isinstance(value, BaseModel) and name in value.model_fields_set:
-            value = getattr(value, name)
-        elif isinstance(value, Mapping) and name in value:
-            value = value[name]
-        else:
-            return False
-    return True
-
-
-def _default_value(model: type[BaseModel], path: tuple[str, ...], previous: Mapping[str, Any]) -> Any:
-    for index, name in enumerate(path):
-        field = model.model_fields[name]
-        default = _model_default(field, previous)
-        if default is not PydanticUndefined and default is not None:
-            return to_jsonable_python(_at_path(default, path[index + 1 :]))
-        annotation, _ = field_annotation(field.annotation)
-        if not isinstance(annotation, type) or not issubclass(annotation, BaseModel):
-            return None
-        model = annotation
-        nested = previous.get(name)
-        previous = nested if isinstance(nested, Mapping) else {}
-    return None
-
-
-def _model_default(field: ModelFieldInfo, previous: Mapping[str, Any]) -> Any:
-    if field.default_factory is None:
-        return field.default
-    if getattr(field, "default_factory_takes_validated_data", False):
-        return field.get_default(call_default_factory=True, validated_data=dict(previous))
-    return field.get_default(call_default_factory=True)
 
 
 def _decimal_key(value: Decimal) -> str:
@@ -442,9 +397,9 @@ def _increment_patch(
         field = by_name.get(name)
         if field is None:
             raise ValidationFailed(f"increment: {name}: требуется объявленное числовое поле")
-        before = _at_path(current, field.path)
+        before = value_at(current, field.path)
         if before is None:
-            before = _default_value(model, field.path, current)
+            before = default_value(model, field.path, current)
         baseline = numeric_value(before)
         if baseline is None:
             raise ValidationFailed(f"increment: {name}: начальное значение неизвестно")
@@ -460,61 +415,6 @@ def _increment_patch(
             node = node.setdefault(part, {})
         node[field.path[-1]] = value
     return patch, baselines
-
-
-async def _calculate_changes(
-    tx: StoreTx,
-    identity_id: UUID,
-    model: type[BaseModel],
-    fields: tuple[FieldInfo, ...],
-    old: Mapping[str, Any],
-    new: Mapping[str, Any],
-    explicit: BaseModel | Mapping[str, Any],
-    *,
-    actor: str,
-    correction: bool,
-    reason: str | None,
-    baselines: Mapping[str, Decimal],
-    lease_id: UUID | None,
-) -> list[FieldChange]:
-    existing = await tx.fields_with_history(identity_id, [field.key for field in fields])
-    changes = []
-    for field in fields:
-        before, after = _at_path(old, field.path), _at_path(new, field.path)
-        has_history = field.key in existing
-        if field.key in baselines:
-            baseline = baselines[field.key]
-            if not has_history or before is None:
-                changes.append(
-                    FieldChange(
-                        field=field.key,
-                        kind="initial",
-                        new_num=baseline,
-                        actor=actor,
-                        lease_id=lease_id,
-                    )
-                )
-            before = baseline
-            has_history = True
-        change = field_change(
-            field,
-            before,
-            after,
-            explicit=_explicit(explicit, field.path),
-            has_history=has_history,
-            default=(
-                _default_value(model, field.path, old)
-                if before is not None and after is not None and before != after and not has_history
-                else None
-            ),
-            actor=actor,
-            correction=correction,
-            reason=reason,
-            lease_id=lease_id,
-        )
-        if change is not None:
-            changes.append(change)
-    return changes
 
 
 def _data_record[M: BaseModel](

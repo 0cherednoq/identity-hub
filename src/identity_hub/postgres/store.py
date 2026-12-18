@@ -36,12 +36,14 @@ from sqlalchemy import (
     any_,
     case,
     delete,
+    exists,
     false,
     func,
     literal,
     or_,
     select,
     text,
+    true,
     tuple_,
     update,
 )
@@ -68,7 +70,6 @@ from identity_hub.domain.field_aggregate import (
     enum_group_choices,
     measure_result,
 )
-from identity_hub.domain.field_changes import FieldChange
 from identity_hub.domain.fields import FieldInfo, FieldKind
 from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEGACY_FINGERPRINT_VERSION
 from identity_hub.domain.profile_query import (
@@ -195,6 +196,7 @@ from identity_hub.store.base import (
     FieldChangeRow,
     IdempotencyClaim,
     IdempotencyRequest,
+    IdentityFieldChange,
     IdentityRow,
     ImportItemResult,
     ImportItemRow,
@@ -1512,37 +1514,77 @@ class PgTx(StoreTx):
         version: int | None = (await self.execute(stmt)).scalar_one_or_none()
         return version
 
-    async def insert_field_changes(
-        self, identity_id: UUID, service: str, changes: Sequence[FieldChange]
-    ) -> None:
-        if changes:
-            await self.execute(
-                insert(FIELD_CHANGES).values(
-                    [
-                        dict(asdict(change), space_id=self.space.id, identity_id=identity_id, service=service)
-                        for change in changes
-                    ]
-                )
+    async def load_data_many(self, identity_ids: Sequence[UUID], namespace: str) -> dict[UUID, DataRow]:
+        if not identity_ids:
+            return {}
+        rows = await self.execute(
+            select(
+                DATA.c.identity_id, DATA.c.data, DATA.c.schema_version, DATA.c.version, DATA.c.updated_at
+            ).where(
+                _any_of(DATA.c.identity_id, identity_ids),
+                DATA.c.namespace == namespace,
+                DATA.c.space_id == self.space.id,
             )
+        )
+        return {
+            row.identity_id: DataRow(row.data, row.schema_version, row.version, row.updated_at)
+            for row in rows
+        }
 
-    async def fields_with_history(self, identity_id: UUID, fields: Sequence[str]) -> set[str]:
+    async def insert_field_changes_many(self, changes: Sequence[IdentityFieldChange]) -> None:
+        values = [
+            dict(
+                asdict(item.change),
+                space_id=self.space.id,
+                identity_id=item.identity_id,
+                service=item.service,
+            )
+            for item in changes
+        ]
+        for chunk in _in_chunks(values):
+            await self.execute(insert(FIELD_CHANGES).values(chunk))
+
+    async def field_history_keys(
+        self, identity_ids: Sequence[UUID], fields: Sequence[str]
+    ) -> set[tuple[UUID, str]]:
+        if not identity_ids or not fields:
+            return set()
         change = FIELD_CHANGES.c
         rows = await self.execute(
-            select(change.field)
+            select(change.identity_id, change.field)
             .where(
-                change.space_id == self.space.id, change.identity_id == identity_id, change.field.in_(fields)
+                change.space_id == self.space.id,
+                _any_of(change.identity_id, identity_ids),
+                _any_of(change.field, fields),
             )
             .distinct()
         )
-        return set(rows.scalars())
+        return {(row.identity_id, row.field) for row in rows}
 
-    async def list_field_changes(self, identity_id: UUID, field: str) -> list[FieldChangeRow]:
+    async def read_field_changes(
+        self,
+        identity_id: UUID,
+        field: str,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        before: tuple[datetime, int] | None = None,
+        limit: int | None = None,
+    ) -> list[FieldChangeRow]:
         change = FIELD_CHANGES.c
-        rows = await self.execute(
-            select(FIELD_CHANGES)
-            .where(change.space_id == self.space.id, change.identity_id == identity_id, change.field == field)
-            .order_by(change.changed_at.desc(), change.id.desc())
+        stmt = select(FIELD_CHANGES).where(
+            change.space_id == self.space.id, change.identity_id == identity_id, change.field == field
         )
+        if start is not None:
+            stmt = stmt.where(change.changed_at >= start)
+        if end is not None:
+            stmt = stmt.where(change.changed_at < end)
+        if before is not None:
+            stmt = stmt.where(tuple_(change.changed_at, change.id) < tuple_(before[0], before[1]))
+        stmt = stmt.order_by(change.changed_at.desc(), change.id.desc())
+        if limit is not None:
+            stmt = stmt.limit(limit)
+        rows = await self.execute(stmt)
         return [FieldChangeRow(**row) for row in rows.mappings()]
 
     # --------------------------------------------------------- связи
@@ -8497,9 +8539,31 @@ class PgStore(Store):
             if name in names:
                 table, conditions = build()
                 counts[name] = await self._delete_batches(table, conditions, batch_size)
-        if names & {"lease_history", "events"}:
+        if names & {"lease_history", "events", "field_changes"}:
             # по пространствам: условие ложится на индексы (space_id, released_at) и (space_id, occurred_at)
             spaces = [space.id for space in await self.maintenance_spaces()]
+            if "field_changes" in names:
+                counts["field_changes"] = 0
+                change, newer = FIELD_CHANGES.c, FIELD_CHANGES.alias("newer").c
+                for space_id in spaces:
+                    # по каждому полю: условие ложится на индекс (space_id, service, field, changed_at)
+                    for service, field in await self._field_change_series(space_id):
+                        counts["field_changes"] += await self._delete_batches(
+                            FIELD_CHANGES,
+                            [
+                                change.space_id == space_id,
+                                change.service == service,
+                                change.field == field,
+                                older(change.changed_at, "field_changes"),
+                                # последняя строка поля аккаунта остаётся: без неё неизвестен остаток
+                                exists().where(
+                                    newer.identity_id == change.identity_id,
+                                    newer.field == change.field,
+                                    tuple_(newer.changed_at, newer.id) > tuple_(change.changed_at, change.id),
+                                ),
+                            ],
+                            batch_size,
+                        )
             if "lease_history" in names:
                 counts["lease_history"] = 0
                 for space_id in spaces:
@@ -8654,6 +8718,33 @@ class PgStore(Store):
             ids = sa_cast(select(func.array_agg(batch.c.id)).scalar_subquery(), ARRAY(PGUUID()))
             return delete(table).where(key == any_(ids))
         return delete(table).where(key.in_(select(*keys).where(*conditions).limit(batch_size)))
+
+    async def _field_change_series(self, space_id: UUID) -> list[tuple[str, str]]:
+        """Пары (сервис, поле) журнала пространства: обход индекса скачками, без чтения всех строк."""
+        change = FIELD_CHANGES.c
+        order = (change.service, change.field)
+        pairs = (
+            select(*order)
+            .where(change.space_id == space_id)
+            .order_by(*order)
+            .limit(1)
+            .cte("pairs", recursive=True)
+        )
+        following = (
+            select(*order)
+            .where(change.space_id == space_id, tuple_(*order) > tuple_(pairs.c.service, pairs.c.field))
+            .order_by(*order)
+            .limit(1)
+            .lateral("following")
+        )
+        pairs = pairs.union_all(
+            select(following.c.service, following.c.field).select_from(pairs.join(following, true()))
+        )
+        async with self.sessionmaker() as session:
+            rows = await _execute(
+                session, select(pairs.c.service, pairs.c.field), execution_options=self.options
+            )
+            return [(row.service, row.field) for row in rows]
 
     async def _delete_batches(self, table: Table, conditions: Sequence[Any], batch_size: int) -> int:
         """Удалять пачками, каждая в своей транзакции, пока подходящие строки не кончатся."""
