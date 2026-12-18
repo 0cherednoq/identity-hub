@@ -349,6 +349,14 @@ def test_account_card_and_bulk_library_api_is_public_and_documented() -> None:
     assert all(f"`{name}`" in guide for name in ("load_declared", "apply_many", "require_complete"))
 
 
+def test_data_patch_is_public_and_documented() -> None:
+    from identity_hub.api.data import IdentityData
+
+    assert callable(IdentityData.patch)
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert "`space.data.patch`" in guide
+
+
 def test_import_problem_is_public_and_documented() -> None:
     from identity_hub.importing import ImportProblem
 

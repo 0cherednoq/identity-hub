@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -41,6 +43,7 @@ class IdentityData(Namespace):
         *,
         expected_version: int | None,
         schema_version: int | None = None,
+        actor: str = "system",
     ) -> int:
         """Записать неймспейс и вернуть новую версию.
 
@@ -48,5 +51,32 @@ class IdentityData(Namespace):
         `ConcurrentModification`.
         """
         return await self._space._save_data(
-            identity_id, namespace, value, expected_version=expected_version, schema_version=schema_version
+            identity_id,
+            namespace,
+            value,
+            expected_version=expected_version,
+            schema_version=schema_version,
+            actor=actor,
+        )
+
+    async def patch(
+        self,
+        identity_id: UUID,
+        namespace: str,
+        changes: Mapping[str, Any],
+        *,
+        actor: str,
+        expected_version: int | None = None,
+        correction: bool = False,
+        reason: str | None = None,
+    ) -> int:
+        """Изменить переданные поля объявленного документа и вернуть новую версию."""
+        return await self._space._patch_data(
+            identity_id,
+            namespace,
+            changes,
+            actor=actor,
+            expected_version=expected_version,
+            correction=correction,
+            reason=reason,
         )
