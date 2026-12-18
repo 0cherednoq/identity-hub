@@ -8,6 +8,14 @@
 
 ### Added
 
+- BN6.1: сохранённый вид списка аккаунтов сервиса. Ревизия `0056` добавляет `ih_service_views`:
+  общий вид (`owner` NULL) и личные виды, части `columns`, `filters`, `sort`, `card`, `widgets`.
+  `hub.views.get`, `save` (по ревизии, неизвестное поле, блок или агрегат — `ValidationFailed`),
+  `reset` части и `resolve`: каждая часть от первого источника — личный, общий, в коде,
+  автоматический, с источником частей и предупреждениями (поле исчезло, агрегат запрещён, новое
+  поле). HTTP-раздел `views`: `GET, PUT, DELETE /v1/services/{service}/view` (`scope=personal`
+  с правом `read`, `scope=shared` с `write` и доступом ко всем пространствам); вид в коде —
+  `create_identity_api(views=...)`.
 - BN6.4: чего не хватало экранам админки. `hub.spaces.update(slug, title=..., timezone=...,
   actor=...)` переименовывает пространство и меняет часовой пояс IANA; slug не меняется,
   изменение пишет новое событие `space.updated` (группа `space`). `space.admin.lease_logs`
