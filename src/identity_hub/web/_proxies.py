@@ -1,11 +1,13 @@
 """HTTP-раздел прокси: список, карточка, правка, группы, импорт, правила сервиса и замена."""
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
 from litestar import Request, Router, delete, get, patch, post
 from litestar.exceptions import PermissionDeniedException, ValidationException
+from litestar.handlers import HTTPRouteHandler
 from litestar.params import FromPath, FromQuery, JSONBody
 
 from identity_hub import IdentityHub, SpaceHandle
@@ -65,7 +67,7 @@ async def _detail(
     )
 
 
-def proxies_routes(hub: IdentityHub, auth: Auth) -> Router:
+def proxies_routes(hub: IdentityHub, auth: Auth, extra: Sequence[HTTPRouteHandler] = ()) -> Router:
     read_errors = error_specs(401, 403, 404, 422, 500)
     write_errors = error_specs(401, 403, 404, 409, 422, 500)
 
@@ -299,6 +301,7 @@ def proxies_routes(hub: IdentityHub, auth: Auth) -> Router:
             proxy_rules,
             save_proxy_rules,
             replace_down_proxies,
+            *extra,
         ],
         tags=["proxies"],
         exception_handlers={ValidationException: validation_response},

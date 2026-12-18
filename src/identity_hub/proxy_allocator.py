@@ -211,6 +211,10 @@ async def _transition_events(
     )
 
 
+class LeasesNotDrained(ValidationFailed):
+    """Переключение учёта мест ждёт окончания живых аренд пространства."""
+
+
 def validate_group_configuration(name: str, accounting: str) -> None:
     if (
         not isinstance(name, str)
@@ -228,7 +232,7 @@ async def configure_group(tx: StoreTx, name: str, accounting: str) -> tuple[Prox
     if current is not None and current.capacity_accounting == accounting:
         return current, False
     if await tx.proxy_has_live_leases():
-        raise ValidationFailed("proxy group configuration requires drain of space leases")
+        raise LeasesNotDrained("proxy group configuration requires drain of space leases")
     proxies = await tx.proxy_group_proxies(name)
     bindings = await tx.proxy_bindings(group=name)
     await tx.lock_identities(sorted({row.identity_id for row in bindings}))

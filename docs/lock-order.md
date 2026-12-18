@@ -86,6 +86,9 @@
 | `verifications.requirements.add/resolve`, шаг верификации | `ih_identities`, до чтения строки | `lock_identities`, одна строка |
 | Удаление identity | identity → proxy/allocation → lease/history | п. 1 → п. 4 → п. 5 |
 | Перепривязка прокси | identity, затем прокси | п. 1 → п. 4 |
+| `proxies.assign`, `assign_many` | все identity пачки → их прокси и все прокси групп правил их сервисов → allocation/binding → outbox | как `replace_down`, одна TX, savepoint на identity |
+| `proxies.unbind_many` | все identity пачки → их прокси → allocation/binding → outbox | `lock_identity_proxy_rows` до первой отвязки |
+| `proxies.move_many`, `update_many`, `set_enabled_many` | прокси пачки по возрастанию id; с `unbind=True` — сначала их identity (`lock_proxy_batch`) | п. 4; п. 1 → п. 4 |
 | `proxies.replace_down` | все identity с неработающей парой → все прокси целевых групп и прежние прокси пачки → allocation/binding → outbox | одна TX; `dry_run` выполняет то же и откатывает |
 | Диспетчер, вебхуки, уведомления | строки очередей, `SKIP LOCKED` | без аккаунтов |
 | Истечение аренд | identity пачки (`SKIP LOCKED`) → все отсортированные proxy пачки → allocation → lease/history → outbox | только открытая история; cleanup до первой lease-lock |

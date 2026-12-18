@@ -535,6 +535,24 @@ def test_account_status_is_public_and_documented() -> None:
     assert "`AccountStatus`" in guide and "`IdentityCard.account_status`" in guide
 
 
+def test_proxy_bulk_actions_are_public_and_documented() -> None:
+    import inspect
+
+    from identity_hub.api.admin import Admin
+    from identity_hub.api.proxies import Proxies
+
+    names = ("move_many", "update_many", "recheck_many", "unbind_many", "assign_many")
+    assert all(callable(getattr(Proxies, name)) for name in (*names, "assign")) and callable(
+        Admin.proxy_selection
+    )
+    assert "include_alive" in inspect.signature(Proxies.recheck_group).parameters
+    assert "wait" in inspect.signature(Proxies.configure_group).parameters
+    assert "unbind" in inspect.signature(Proxies.set_enabled_many).parameters
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert all(f"`proxies.{name}" in guide for name in (*names, "assign"))
+    assert "`admin.proxy_selection(" in guide
+
+
 def test_proxy_replacement_api_is_public_and_documented() -> None:
     from identity_hub.api.proxies import Proxies
 

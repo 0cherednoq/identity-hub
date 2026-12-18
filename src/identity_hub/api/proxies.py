@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -63,6 +64,7 @@ __all__ = [
 ]
 
 MAX_PROXY_PAGE = 200
+_DRAIN_POLL_SECONDS = 0.2
 
 
 async def _require_allocations(tx: StoreTx, groups: Iterable[str]) -> None:
@@ -576,13 +578,42 @@ class Proxies(Namespace):
                 raise ValidationFailed("группа прокси не пуста")
 
     async def configure_group(
-        self, name: str, *, capacity_accounting: str, actor: str, reason: str
+        self,
+        name: str,
+        *,
+        capacity_accounting: str,
+        actor: str,
+        reason: str,
+        wait: timedelta | None = None,
     ) -> ProxyGroup:
-        """Переключить глобальный учёт только после drain, вне транзакции приложения."""
-        from identity_hub.proxy_allocator import configure_group, validate_group_configuration
+        """Переключить глобальный учёт только после drain, вне транзакции приложения.
+
+        Пока в пространстве есть живые аренды, переключение отклоняется (`ValidationFailed`).
+        `wait` — сколько ждать их окончания: повторы идут каждые 0,2 с, новые аренды выдаются
+        как обычно, поэтому выдачу на это время стоит остановить. Без `wait` ответ сразу.
+        """
+        from identity_hub.proxy_allocator import LeasesNotDrained, validate_group_configuration
 
         actor, reason = require_actor_and_reason(actor, reason, "proxy group configuration")
         validate_group_configuration(name, capacity_accounting)
+        if wait is not None and (not isinstance(wait, timedelta) or wait < timedelta(0)):
+            raise ValidationFailed("wait: неотрицательный timedelta")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + (wait.total_seconds() if wait is not None else 0.0)
+        while True:
+            try:
+                return await self._configure_group(name, capacity_accounting, actor=actor, reason=reason)
+            except LeasesNotDrained:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise
+                await asyncio.sleep(min(_DRAIN_POLL_SECONDS, remaining))
+
+    async def _configure_group(
+        self, name: str, capacity_accounting: str, *, actor: str, reason: str
+    ) -> ProxyGroup:
+        from identity_hub.proxy_allocator import configure_group
+
         async with self._group_transaction() as tx:
             previous = await tx.proxy_group(name)
             row, changed = await configure_group(tx, name, capacity_accounting)
@@ -870,6 +901,59 @@ class Proxies(Namespace):
         """Перенести прокси в другую группу; привязки сохраняются. Событие `proxy.updated`."""
         return Proxy.from_row(await self._space._move_proxy(proxy_id, group=group, actor=actor))
 
+    async def move_many(
+        self, ids: Iterable[UUID], *, group: str, actor: str, atomic: bool = False
+    ) -> BatchResult[UUID]:
+        """Перенести прокси в группу пачкой, до 1000; события — как у `move`, на каждый прокси.
+
+        Отказ прокси (нет его, перенос между группами с разным учётом мест, занятые места
+        строгой группы) не отменяет остальные; `atomic=True` отменяет всё.
+        """
+        if not isinstance(group, str) or not 1 <= len(group) <= 128:
+            raise ValidationFailed("группа прокси: от 1 до 128 символов")
+
+        async def move(handle: SpaceHandle, proxy_id: UUID) -> None:
+            await handle._move_proxy(proxy_id, group=group, actor=actor)
+
+        return await self._space._run_batch(ids, move, atomic=atomic)
+
+    async def update_many(
+        self,
+        ids: Iterable[UUID],
+        *,
+        kind: str | _Unset | None = UNSET,
+        country: str | _Unset | None = UNSET,
+        actor: str,
+        atomic: bool = False,
+    ) -> BatchResult[UUID]:
+        """Задать тип или страну прокси пачкой, до 1000; `None` очищает значение.
+
+        Страна получает источник `manual`, как в `update`. Событие `proxy.updated` — на каждый
+        изменённый прокси; прокси, у которого значение уже такое, тоже попадает в `applied`.
+        """
+        if isinstance(kind, _Unset) and isinstance(country, _Unset):
+            raise ValidationFailed("прокси: укажите, что изменить")
+        validate_kind(None if isinstance(kind, _Unset) else kind)
+        if not isinstance(country, _Unset):
+            normalize_country(country)
+
+        async def update(handle: SpaceHandle, proxy_id: UUID) -> None:
+            await handle._update_proxy(
+                proxy_id,
+                scheme=None,
+                host=None,
+                port=None,
+                username=UNSET,
+                password=UNSET,
+                kind=kind,
+                country=country,
+                country_source=UNSET,
+                max_identities=UNSET,
+                actor=actor,
+            )
+
+        return await self._space._run_batch(ids, update, atomic=atomic)
+
     async def delete(self, proxy_id: UUID, *, actor: str, unbind: bool = False) -> int:
         """Удалить прокси. С привязанными identity — `ValidationFailed`; `unbind=True` отвязывает их.
 
@@ -975,10 +1059,36 @@ class Proxies(Namespace):
         return RecheckReport({proxy_id: ProxyStatus(status) for proxy_id, status in results.items()})
 
     async def recheck_group(
-        self, group: str, checker: ProxyChecker, *, actor: str, limit: int = 500
+        self,
+        group: str,
+        checker: ProxyChecker,
+        *,
+        actor: str,
+        limit: int = 500,
+        include_alive: bool = False,
     ) -> RecheckReport:
-        """Перепроверить сейчас все недоступные прокси группы — например, когда провайдер вернулся."""
-        results = await self._space._recheck_group(group, checker, actor=actor, limit=limit)
+        """Перепроверить сейчас все недоступные прокси группы — например, когда провайдер вернулся.
+
+        `include_alive=True` проверяет и рабочие прокси, как `recheck_many` («проверить группу»).
+        """
+        results = await self._space._recheck_group(
+            group, checker, actor=actor, limit=limit, include_alive=include_alive
+        )
+        return RecheckReport({proxy_id: ProxyStatus(status) for proxy_id, status in results.items()})
+
+    async def recheck_many(self, ids: Iterable[UUID], checker: ProxyChecker, *, actor: str) -> RecheckReport:
+        """Проверить выбранные прокси сейчас, до 1000, включая рабочие и выключенные.
+
+        Проверки идут параллельно (`ProxyHealthPolicy.check_concurrency`), вне транзакций.
+        Недоступный прокси выходит в `alive` после двух успешных проверок подряд, как в `recheck`.
+        У рабочего прокси успех ставит дату проверки `checked_at`, отказ переводит его в
+        `quarantined`. Сбой чекера и отказ всех прокси группы разом прокси не меняют, пишется
+        `proxy.checker.failed`. Неизвестный прокси пропускается и в отчёт не попадает.
+        """
+        targets = sorted(set(ids))
+        if len(targets) > MAX_BATCH:
+            raise ValidationFailed(f"пачка: не больше {MAX_BATCH} элементов")
+        results = await self._space._recheck_selected(targets, checker, actor=actor, include_alive=True)
         return RecheckReport({proxy_id: ProxyStatus(status) for proxy_id, status in results.items()})
 
     async def override(
@@ -1020,16 +1130,29 @@ class Proxies(Namespace):
         *,
         actor: str,
         reason: str | None = None,
+        unbind: bool = False,
         atomic: bool = False,
     ) -> BatchResult[UUID]:
-        """Выключить или включить прокси пачкой, до 1000; для выключения причина обязательна."""
+        """Выключить или включить прокси пачкой, до 1000; для выключения причина обязательна.
+
+        `unbind=True` при выключении отвязывает аккаунты, как `disable(..., unbind=True)`.
+        """
         if not enabled:
             actor, reason = require_actor_and_reason(actor, reason, "выключение прокси")
+        targets = tuple(ids)
+        unbinding = unbind and not enabled
+
+        async def prepare(tx: StoreTx) -> None:
+            from identity_hub.proxy_allocator import lock_proxy_batch
+
+            await lock_proxy_batch(tx, targets)
 
         async def switch(handle: SpaceHandle, proxy_id: UUID) -> None:
-            await handle._set_proxy_enabled(proxy_id, enabled, actor=actor, reason=reason)
+            await handle._set_proxy_enabled(proxy_id, enabled, actor=actor, reason=reason, unbind=unbinding)
 
-        return await self._space._run_batch(ids, switch, atomic=atomic)
+        return await self._space._run_batch(
+            targets, switch, atomic=atomic, prepare=prepare if unbinding else None
+        )
 
     async def override_many(
         self,
@@ -1105,6 +1228,105 @@ class Proxies(Namespace):
         return await self._space._unbind_identity(
             identity_id, reason=reason, actor=actor, expected_binding_id=expected_binding_id
         )
+
+    async def unbind_many(
+        self, ids: Iterable[UUID], *, reason: str, actor: str, atomic: bool = False
+    ) -> BatchResult[UUID]:
+        """Снять привязку аккаунтов пачкой, до 1000; аккаунт без привязки тоже в `applied`.
+
+        Отказ по аккаунту (`not_found`) не отменяет остальные; `atomic=True` отменяет всё.
+        Событие `proxy.binding.changed` с `to_proxy_id=None` — на каждую снятую пару.
+        """
+        actor, reason = require_actor_and_reason(actor, reason, "отвязка прокси")
+        targets = tuple(ids)
+
+        async def prepare(tx: StoreTx) -> None:
+            from identity_hub.proxy_allocator import lock_identity_proxy_rows
+
+            await lock_identity_proxy_rows(tx, targets)
+
+        async def unbind(handle: SpaceHandle, identity_id: UUID) -> None:
+            await handle._unbind_identity(identity_id, reason=reason, actor=actor)
+
+        return await self._space._run_batch(targets, unbind, atomic=atomic, prepare=prepare)
+
+    async def assign(self, identity_id: UUID, *, reason: str, actor: str) -> UUID:
+        """Назначить аккаунту прокси по правилам его сервиса сейчас; вернуть id прокси.
+
+        Выбор тот же, что при выдаче: группы и доступ, фильтры, пределы, отдых, наименее
+        занятый включённый `alive`. Текущая пара считается занятой: при пределе аккаунтов сервиса
+        на прокси аккаунт уходит на другой свободный, без предела может остаться на текущем,
+        если тот наименее занят (тогда пара не меняется и события нет). Нет места —
+        `LeaseUnavailable`; сервис без закреплённых прокси или без групп — `ValidationFailed`.
+        Аккаунт в аренде получает новую пару сразу, аренда дорабатывает на прежнем прокси.
+        Событие `proxy.binding.changed`.
+        """
+        assigned: dict[UUID, UUID] = {}
+        await self._assign([identity_id], reason=reason, actor=actor, atomic=True, assigned=assigned)
+        return assigned[identity_id]
+
+    async def assign_many(
+        self, ids: Iterable[UUID], *, reason: str, actor: str, atomic: bool = False
+    ) -> BatchResult[UUID]:
+        """`assign` пачкой, до 1000, одной транзакцией; аккаунты могут быть разных сервисов.
+
+        Отказ по аккаунту — нет места (`no_resource_available`), правила не дают прокси
+        (`validation_error`), нет аккаунта (`not_found`) — не отменяет остальные.
+        """
+        return await self._assign(ids, reason=reason, actor=actor, atomic=atomic, assigned={})
+
+    async def _assign(
+        self,
+        ids: Iterable[UUID],
+        *,
+        reason: str,
+        actor: str,
+        atomic: bool,
+        assigned: dict[UUID, UUID],
+    ) -> BatchResult[UUID]:
+        from identity_hub.proxy_allocator import lock_identity_proxy_rows
+        from identity_hub.proxy_replacement import assign_by_rules, target_groups
+
+        actor, reason = require_actor_and_reason(actor, reason, "назначение прокси")
+        targets = tuple(ids)
+        async with self._space._tx(own=True) as tx:
+            services = {
+                row.id: row.service for row in [await tx.get_identity(key) for key in set(targets)] if row
+            }
+            saved = {
+                name: SavedProxyRules.from_row(await tx.get_service_proxy_policy(name))
+                for name in set(services.values())
+            }
+        pools: dict[str, Pool] = {}
+        for name, rules in saved.items():
+            declared, _ = await self._rules_context(name, None)
+            pools[name] = await self._rules_pool(name, None, self._effective_rules(declared, None, rules))
+        groups: dict[str, list[str]] = {}
+
+        async def prepare(tx: StoreTx) -> None:
+            proxies: list[UUID] = []
+            for name, pool in pools.items():
+                groups[name] = await target_groups(tx, pool)
+                for group in groups[name]:
+                    proxies.extend(row.id for row in await tx.proxy_group_proxies(group))
+            await lock_identity_proxy_rows(tx, targets, additional_proxy_ids=proxies)
+
+        async def assign(handle: SpaceHandle, identity_id: UUID) -> None:
+            service = services.get(identity_id)
+            if service is None:
+                raise NotFound("identity", identity_id)
+            async with handle._tx() as tx:
+                assigned[identity_id] = await assign_by_rules(
+                    handle,
+                    tx,
+                    pools[service],
+                    identity_id,
+                    groups=groups[service],
+                    actor=actor,
+                    reason=reason,
+                )
+
+        return await self._space._run_batch(targets, assign, atomic=atomic, prepare=prepare)
 
     async def reconcile_bindings(
         self,

@@ -8,6 +8,22 @@
 
 ### Added
 
+- BN8.2: действия над прокси в библиотеке и HTTP. Новые пакетные команды `proxies.move_many`,
+  `update_many` (тип и страна с источником `manual`), `unbind_many`, `assign_many` и одиночная
+  `assign` — прокси по правилам сервиса сейчас, как при выдаче; `set_enabled_many(..., unbind=True)`.
+  `proxies.recheck_many(ids, checker, actor=...)` проверяет выбранные прокси, включая рабочие:
+  успех ставит `checked_at`, отказ рабочего переводит его в `quarantined`;
+  `recheck_group(..., include_alive=True)` — то же для группы. `configure_group(..., wait=...)` ждёт
+  окончания живых аренд. `admin.proxy_selection(filters=...)` отбирает id прокси по условиям списка.
+  HTTP: `POST /v1/spaces/{space}/proxies/bulk` (`enable`, `disable`, `move`, `delete`, `set_kind`,
+  `set_country`, `set_status`, `check` по `ids` или условиям списка, итог по каждому прокси),
+  `DELETE /proxies/{id}`, `POST /proxies/{id}/move`, `GET /proxies/{id}/accounts`,
+  `POST /proxies/groups/{name}/check` (фоновая проверка группы, одна за раз),
+  `POST /proxies/groups/{name}/places` (учёт мест группы). Проверку выполняет функция проекта
+  `create_identity_api(proxy_checker=...)`; без неё ответ 409 `proxy_checker_not_configured`.
+  Команды аккаунтов `assign_proxy` (по правилам сервиса или на `proxy_id`) и `unbind_proxy` в
+  `accounts/{id}/commands` и `accounts/bulk`. HTTP-ответ на `ProxyAssignmentConflict` и
+  `LeaseUnavailable` — 409 вместо 500.
 - BN6.2: база стран скачивается сама при первом запуске. `create_identity_api(geo=True)` берёт
   каталог `IDENTITY_HUB_GEO_DIR` или кеш пользователя и, если файла нет, скачивает DB-IP Lite в
   фоне при старте и при первом запросе, не задерживая их; `geo_auto_fetch=False` отключает.

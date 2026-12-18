@@ -41,6 +41,8 @@ type Action = Literal[
     "replace_session",
     "delete",
     "patch_data",
+    "assign_proxy",
+    "unbind_proxy",
 ]
 
 
@@ -152,6 +154,16 @@ class _DataPatch(_Params):
         )
 
 
+class _AssignProxy(_Reason):
+    """Без `proxy_id` прокси выбирается по правилам сервиса, как при выдаче (`proxies.assign`)."""
+
+    proxy_id: UUID | None = None
+
+
+class _UnbindProxy(_Reason):
+    pass
+
+
 _ACTION_PARAMS: dict[Action, type[_Params]] = {
     "add_tags": _Tags,
     "remove_tags": _Tags,
@@ -175,6 +187,8 @@ _ACTION_PARAMS: dict[Action, type[_Params]] = {
     "replace_session": _Session,
     "delete": _Delete,
     "patch_data": _DataPatch,
+    "assign_proxy": _AssignProxy,
+    "unbind_proxy": _UnbindProxy,
 }
 
 
@@ -188,6 +202,8 @@ class AccountCommandRequest(BaseModel):
     def to_command(self) -> AccountCommand:
         if self.action == "patch_data" and self.revision is not None:
             raise ValidationFailed("patch_data: вместо revision передайте params.expected_version")
+        if self.action in ("assign_proxy", "unbind_proxy") and self.revision is not None:
+            raise ValidationFailed(f"{self.action}: revision аккаунта не принимается")
         return AccountCommand(self.action, _parse_params(self.action, self.params))
 
 
@@ -256,6 +272,17 @@ class AccountCommand:
         if isinstance(self.params, _DataPatch):
             await self.params.apply(handle, identity_id, actor=actor)
             return
+        if isinstance(self.params, _AssignProxy):
+            if self.params.proxy_id is None:
+                await handle.proxies.assign(identity_id, reason=self.params.reason, actor=actor)
+            else:
+                await handle.proxies.rebind(
+                    identity_id, self.params.proxy_id, reason=self.params.reason, actor=actor
+                )
+            return
+        if isinstance(self.params, _UnbindProxy):
+            await handle.proxies.unbind(identity_id, reason=self.params.reason, actor=actor)
+            return
         method = methods.get(self.action) or getattr(identities, self.action)
         await method(identity_id, **dict(self.params), actor=actor, expected_revision=revision)
 
@@ -269,6 +296,14 @@ class AccountCommand:
         }
         if isinstance(self.params, _Override):
             return await identities.override_many(ids, self.params.to_override(actor))
+        if isinstance(self.params, _AssignProxy):
+            if self.params.proxy_id is None:
+                return await handle.proxies.assign_many(ids, reason=self.params.reason, actor=actor)
+            return await handle.proxies.rebind_many(
+                dict.fromkeys(ids, self.params.proxy_id), reason=self.params.reason, actor=actor
+            )
+        if isinstance(self.params, _UnbindProxy):
+            return await handle.proxies.unbind_many(ids, reason=self.params.reason, actor=actor)
         if self.action in methods:
             return await methods[self.action](ids, **dict(self.params), actor=actor)
 

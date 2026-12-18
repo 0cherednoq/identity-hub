@@ -594,6 +594,11 @@ moved = await space.proxies.rebind_many(
   всю пачку. Ёмкость прокси не превышается и при параллельных пачках.
 - Все три команды пишут `proxy.binding.changed` на каждый аккаунт; у отвязки `to_proxy_id` —
   `null`.
+- `assign(identity_id, reason=..., actor=...)` назначает прокси по правилам сервиса сейчас, тем же
+  выбором, что выдача, и возвращает id прокси; `assign_many` и `unbind_many` — пачкой до 1000.
+  Текущая пара считается занятой: при пределе аккаунтов сервиса на прокси аккаунт уходит на
+  другой свободный. Мест нет — `LeaseUnavailable`, у сервиса нет правил или групп —
+  `ValidationFailed`.
 
 ## Здоровье прокси
 
@@ -680,8 +685,26 @@ await space.proxies.override(proxy_id, "alive", reason="заменили", actor
 Обзор: `await space.admin.proxy_overview()` — статусы, загрузка, ёмкость пулов; `ProxyFilters`
 отбирает по группе, статусу, типу, стране, протоколу (`scheme`), занятости и включению.
 `await space.admin.proxy_detail(proxy_id)` — привязанные аккаунты и история.
-Те же список, карточка, правка, группы, импорт, правила и «Заменить сейчас» доступны по HTTP:
-раздел `proxies` в [HTTP API](web-api.md#прокси).
+Те же список, карточка, правка, группы, импорт, правила, «Заменить сейчас», действия над
+выбранными прокси, «проверить группу» и учёт мест доступны по HTTP: раздел `proxies` в
+[HTTP API](web-api.md#прокси). Функцию проверки для HTTP передают в
+`create_identity_api(proxy_checker=...)`, пример с пределом времени — в
+[разделе «Проверка прокси»](web-api.md#проверка-прокси).
+
+Действия над выбранными в коде — пакетные команды, до 1000 прокси одной транзакцией:
+
+```python
+ids = await space.admin.proxy_selection(filters=ProxyFilters(pool="residential", status="dead"))
+await space.proxies.move_many(ids, group="archive", actor="ops:ivan")
+await space.proxies.update_many(ids, kind="residential", country="DE", actor="ops:ivan")
+await space.proxies.set_enabled_many(ids, False, reason="смена тарифа", unbind=True, actor="ops:ivan")
+report = await space.proxies.recheck_many(ids, check, actor="ops:ivan")   # и рабочие тоже
+await space.proxies.recheck_group("residential", check, actor="ops:ivan", include_alive=True)
+```
+
+`recheck_many` и `recheck_group(..., include_alive=True)` проверяют и рабочие прокси: успех ставит
+`checked_at`, отказ сразу переводит рабочий прокси в `quarantined` — человек сам попросил
+проверку, порог ошибок операций здесь не нужен.
 
 Для своих списков — read-схема: `hub.read.proxies` (с `bound_count`) и `hub.read.proxy_bindings`
 для join аккаунтов с прокси одним запросом, см. [интеграции](../integrations.md#read-схема-join-с-таблицами-приложения).

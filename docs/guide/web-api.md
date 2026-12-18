@@ -194,6 +194,12 @@ def create_app(hub: IdentityHub) -> FastAPI:
 | `POST /v1/spaces/{space}/proxies/check` | Проверка списка прокси без записи | `proxies` |
 | `POST /v1/spaces/{space}/proxies/import` | Запись списка прокси | `proxies` |
 | `POST /v1/spaces/{space}/proxies/delete-down` | Удаление неработающих прокси без аккаунтов | `proxies` |
+| `POST /v1/spaces/{space}/proxies/bulk` | Действие над выбранными прокси, итог по каждому | `proxies` |
+| `DELETE /v1/spaces/{space}/proxies/{id}` | Удаление прокси | `proxies` |
+| `POST /v1/spaces/{space}/proxies/{id}/move` | Перенос прокси в другую группу | `proxies` |
+| `GET /v1/spaces/{space}/proxies/{id}/accounts` | Страница аккаунтов, привязанных к прокси | `proxies` |
+| `POST /v1/spaces/{space}/proxies/groups/{name}/check` | «Проверить группу» в фоне | `proxies` |
+| `POST /v1/spaces/{space}/proxies/groups/{name}/places` | Учёт мест группы | `proxies` |
 | `GET, POST /v1/spaces/{space}/services/{service}/proxy-rules` | Правила прокси сервиса: чтение, расчёт, сохранение | `proxies` |
 | `POST /v1/spaces/{space}/services/{service}/proxies/replace-down` | «Заменить сейчас»: расчёт и выполнение | `proxies` |
 | `POST /v1/spaces/{space}/services/{service}/accounts/aggregate` | Итоги полей по отобранным аккаунтам | `fields` |
@@ -327,6 +333,8 @@ def create_app(hub: IdentityHub) -> FastAPI:
 | `replace_session` | `session`, необязательные `slot`, `expires_at`, `mode`, `expected_session_revision` |
 | `delete` | Необязательный `revoke` для отзыва живой аренды |
 | `patch_data` | `namespace`, `changes`, `reason`, необязательная `expected_version` |
+| `assign_proxy` | `reason`, необязательный `proxy_id`: без него прокси выбирается по правилам сервиса |
+| `unbind_proxy` | `reason` |
 
 Длительности `for_` и `pin_for` принимают секунды или строки ISO 8601.
 Для `until` и `expires_at` указывайте часовой пояс. Параметры `update_labels`
@@ -338,6 +346,14 @@ def create_app(hub: IdentityHub) -> FastAPI:
 с историей `reason` обязательна, иначе 422. Версию документа из `data.<неймспейс>.version`
 карточки передавайте в `params.expected_version`: при устаревшей версии ответ 409
 `concurrent_modification`. Поле `revision` для этой команды не принимается.
+
+`assign_proxy` без `proxy_id` назначает прокси сейчас по правилам сервиса, как выдача
+(`proxies.assign`): группы, доступ, фильтры, пределы. Текущая пара считается занятой, поэтому
+при пределе «аккаунтов на прокси» аккаунт уходит на другой свободный. С `proxy_id` это
+доверенное назначение администратора (`proxies.rebind`): проверяются только включение,
+состояние `alive` и общий предел прокси. `unbind_proxy` снимает пару (`proxies.unbind`), следующая
+аренда выберет прокси заново. Нет места — 409 `no_resource_available`, пара изменилась
+параллельно — 409 `proxy_assignment_conflict`. `revision` для этих команд не принимается.
 
 ## Действия с выбранными
 
@@ -352,7 +368,7 @@ def create_app(hub: IdentityHub) -> FastAPI:
 `details`; другие аккаунты могут быть успешно изменены. Повторяющиеся UUID
 обрабатываются один раз.
 
-`activate`, `retire`, `restore_standing`, `override` и `delete`
+`activate`, `retire`, `restore_standing`, `override`, `delete`, `assign_proxy` и `unbind_proxy`
 используют пакетные команды библиотеки с изоляцией отказов отдельных аккаунтов.
 Остальные команды работают в отдельных транзакциях для каждого аккаунта.
 При сбое хранилища запрос прерывается. В случае отдельных транзакций
@@ -580,6 +596,79 @@ UUID перед выполнением. Проверка ожидаемой ре
   определяется, для этого есть те же ручки в разделе `geo`.
 - `POST /proxies/delete-down` удаляет неработающие прокси без аккаунтов, необязательно только
   в группе `group`. Ответ содержит `deleted` и `rejected`.
+- `DELETE /proxies/{id}` удаляет прокси. С привязанными аккаунтами нужен `?unbind=true`, иначе 422.
+  Ответ — `id` и `unbound`, число отвязанных аккаунтов. `POST /proxies/{id}/move` с `group`
+  переносит прокси, привязки сохраняются; ответ — карточка. Перенос между группами с разным
+  учётом мест и прокси строгой группы с занятыми местами получают 422.
+- `GET /proxies/{id}/accounts` — аккаунты, привязанные к прокси, страницами, в том же виде, что
+  `accounts/query`: `rows`, `next_cursor`, `total`. Параметры `columns`, `limit` (1–500), `cursor`,
+  `count`.
+
+### Действия с выбранными прокси
+
+`POST /proxies/bulk` требует `write`. Тело: `action`, `params` и выборка — либо `ids` (до 1000),
+либо `filters` с теми же условиями, что у `GET /proxies` (`group`, `status`, `kind`, `country`,
+`scheme`, `capacity`, `enabled`). Условия, которые отбирают больше 1000 прокси, получают 422 до
+выполнения. Ответ: `results` с `id`, `ok` и `error` в общем виде по каждому прокси; отказ одного
+не отменяет остальные.
+
+| `action` | Поля `params` | Команда библиотеки |
+|---|---|---|
+| `enable` | — | `set_enabled_many(..., True)` |
+| `disable` | `reason`, необязательный `unbind` | `set_enabled_many(..., False)` |
+| `move` | `group` | `move_many` |
+| `delete` | необязательный `unbind` | `delete_many` |
+| `set_kind` | `kind` (`null` очищает) | `update_many` |
+| `set_country` | `country` (`null` очищает), источник `manual` | `update_many` |
+| `set_status` | `status`, `reason`, необязательный `pin_for` | `override_many` |
+| `check` | — | `recheck_many` в фоне |
+
+### Проверка прокси
+
+Библиотека в сеть не ходит: прокси проверяет функция проекта, которую передают в
+`create_identity_api(proxy_checker=...)`. Она получает URL прокси с логином и паролем и
+возвращает `True`, если прокси работает. Исключение функции считается сбоем самой проверки, а
+не прокси. Один вызов ограничен `ProxyHealthPolicy.check_timeout` (15 с), проверки идут
+параллельно по `check_concurrency` (8).
+
+```python
+import httpx
+
+async def check_proxy(url: str) -> bool:
+    try:
+        async with httpx.AsyncClient(proxy=url, timeout=httpx.Timeout(10.0)) as client:
+            response = await client.get("https://api.ipify.org")
+    except httpx.HTTPError:
+        return False  # прокси не ответил или оборвал соединение
+    return response.status_code == 200
+
+app = create_identity_api(hub=hub, auth=auth, proxy_checker=check_proxy)
+```
+
+Свой предел времени держите меньше `check_timeout`: тогда отказ прокси приходит от функции, а не
+от общего предела. Контрольный адрес выбирайте надёжный: если в группе разом отказали все
+проверенные прокси (два и больше), библиотека считает это сбоем адреса, прокси не меняет и пишет
+событие `proxy.checker.failed`. Не логируйте `url`, в нём пароль.
+
+`action: "check"` в `/proxies/bulk` и `POST /proxies/groups/{name}/check` («проверить группу»)
+ставят проверку в фон и отвечают сразу: `queued` — сколько прокси поставлено (у группы — не
+больше 1000), `results` у `bulk` пустой. Результат виден в списке и карточке: `checked_at` и
+`status`. Проверяются и рабочие прокси: успех ставит дату проверки, отказ переводит прокси в
+`quarantined`; недоступный прокси возвращается в `alive` после двух успешных проверок подряд.
+Выключенные прокси тоже проверяются, включение не меняется. Одна группа проверяется не больше
+чем одной задачей: повтор, пока проверка идёт, получает 409 `proxy_check_running`. Без
+`proxy_checker` обе ручки отвечают 409 `proxy_checker_not_configured`. Задачи живут в процессе
+приложения и отменяются при его остановке.
+
+### Учёт мест группы
+
+`POST /proxies/groups/{name}/places` переключает учёт мест группы через
+`proxies.configure_group`: `capacity_accounting` (`allocations` — строгий учёт, по умолчанию, или
+`bindings`), `reason` и `wait` — сколько секунд ждать окончания живых аренд пространства (0–60,
+по умолчанию 0). При `wait: 0` ответ приходит сразу: если аренды есть, 422 с сообщением о drain.
+С `wait` запрос держится, пока аренды не закончатся или не выйдет срок, затем отвечает группой
+или той же 422. Новые аренды на это время выдаются как обычно, поэтому выдачу лучше остановить.
+Ответ — группа с `capacity_accounting` и новой `revision`.
 
 Правила сервиса: `GET /services/{service}/proxy-rules` возвращает `rules`, источник каждого
 блока в `sources`, `revision`, `updated_by` и `updated_at`. Источники `service` и `pool` значат,

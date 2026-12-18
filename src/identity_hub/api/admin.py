@@ -269,6 +269,24 @@ class Admin(Namespace):
         """Страница прокси со статусами, загрузкой и ёмкостью групп."""
         return await self._space._proxy_overview(filters=filters, limit=limit, before=before)
 
+    async def proxy_selection(self, *, filters: ProxyFilters | None = None, limit: int = 1000) -> list[UUID]:
+        """id прокси по условиям списка, от новых к старым, для действий над выбранными.
+
+        Если условия отбирают больше `limit` (от 1 до 1000) прокси — `ValidationFailed`.
+        """
+        if not 1 <= limit <= 1000:
+            raise ValidationFailed("limit: от 1 до 1000")
+        ids: list[UUID] = []
+        before: tuple[datetime, UUID] | None = None
+        while True:
+            page = await self._space._proxy_overview(filters=filters, limit=200, before=before)
+            ids.extend(item.id for item in page.items)
+            if len(ids) > limit:
+                raise ValidationFailed(f"условия отбирают больше {limit} прокси")
+            if page.next_before is None:
+                return ids
+            before = page.next_before
+
     async def record_bulk(
         self,
         operation: str,
