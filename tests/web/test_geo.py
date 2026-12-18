@@ -51,6 +51,9 @@ async def test_without_database_everything_works(api_client) -> None:
                 "updated_at": None,
                 "size": None,
                 "stale": False,
+                "fetching": False,
+                "last_error": None,
+                "last_attempt_at": None,
                 "source": None,
             }
             assert info.json()["source"]["url"].startswith("https://db-ip.com/")
@@ -76,7 +79,10 @@ async def test_without_database_everything_works(api_client) -> None:
 async def test_upload_download_and_access(api_client, tmp_path: Path) -> None:
     archive = build_mmdb(compress=True)
     async with IdentityHub(store=MemoryStore()) as hub:
-        app = create_identity_api(hub=hub, auth=auth, geo=geo_database(tmp_path, archive))
+        # Автоскачивание выключено: здесь проверяется, что базы нет, пока её не загрузили.
+        app = create_identity_api(
+            hub=hub, auth=auth, geo=geo_database(tmp_path, archive), geo_auto_fetch=False
+        )
         async with api_client(app) as client:
             info = await client.get("v1/geo", headers=READ)
             assert info.json()["configured"] and not info.json()["available"]

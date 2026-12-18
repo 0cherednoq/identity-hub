@@ -8,6 +8,14 @@
 
 ### Added
 
+- BN6.2: база стран скачивается сама при первом запуске. `create_identity_api(geo=True)` берёт
+  каталог `IDENTITY_HUB_GEO_DIR` или кеш пользователя и, если файла нет, скачивает DB-IP Lite в
+  фоне при старте и при первом запросе, не задерживая их; `geo_auto_fetch=False` отключает.
+  `GeoDatabase()` без аргумента, `GeoDatabase.ensure()` (одно скачивание на процесс и между
+  процессами, неудача повторяется не чаще раза в час), `default_directory()`, `GEO_DIR_ENV`;
+  в `GeoInfo` и `GET /v1/geo` новые поля `fetching`, `last_error`, `last_attempt_at`. Команды
+  `identity-hub geo fetch [--force]`, `geo info`, `geo path`, `geo remove`. В дополнение `geo`
+  добавлен `platformdirs`.
 - BN5.6: HTTP-раздел `fields`. `POST /v1/spaces/{space}/services/{service}/accounts/aggregate`
   считает меры по аккаунтам, отобранным теми же `q` и `filters`, что у `accounts/query`.
   `GET /v1/spaces/{space}/accounts/{id}/fields/{key}/history` отдаёт страницу истории поля с

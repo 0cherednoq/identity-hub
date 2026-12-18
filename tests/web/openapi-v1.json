@@ -1894,6 +1894,30 @@
           "configured": {
             "type": "boolean"
           },
+          "fetching": {
+            "type": "boolean"
+          },
+          "last_attempt_at": {
+            "oneOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_error": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "name": {
             "oneOf": [
               {
@@ -1936,6 +1960,9 @@
           "available",
           "built_at",
           "configured",
+          "fetching",
+          "last_attempt_at",
+          "last_error",
           "name",
           "size",
           "stale",

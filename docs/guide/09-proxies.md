@@ -176,8 +176,8 @@ page = await space.proxies.list(group="mobile-de", kind="mobile", country="DE", 
 ```python
 from identity_hub.geo import GeoDatabase, assign_countries, with_countries
 
-geo = GeoDatabase("/var/lib/project/geo")    # файл country.mmdb в этом каталоге
-await geo.download()                         # только явной командой: DB-IP Lite, страны
+geo = GeoDatabase()                          # каталог по умолчанию, файл country.mmdb в нём
+await geo.ensure()                           # скачать DB-IP Lite, если файла нет
 geo.country("8.8.8.8")                       # "US"; домен, частный адрес, нет базы -> None
 geo.info()                                   # название, дата сборки, размер, stale
 
@@ -187,6 +187,14 @@ await space.proxies.create_many(items, group="residential-de", on_existing="upda
 await assign_countries(space, geo, actor="operator")
 ```
 
+- `GeoDatabase(directory)` — база в своём каталоге. Без аргумента каталог даёт
+  `default_directory()`: переменная окружения `IDENTITY_HUB_GEO_DIR` (константа `GEO_DIR_ENV`),
+  иначе кеш пользователя (`~/.cache/identity-hub/geo` в Linux). Файл один на машину,
+  каталог создаётся при скачивании.
+- `await geo.ensure()` скачивает базу, если файла нет; если файл есть, ничего не делает и в
+  сеть не ходит. Одновременно идёт одно скачивание, в том числе из разных потоков и процессов.
+  Ошибка не бросается: её текст в `info().last_error`, время попытки в `info().last_attempt_at`,
+  повтор не раньше чем через час. Пока идёт скачивание, `info().fetching` истинно.
 - `GeoDatabase.country(address)` — единственный интерфейс «адрес → код страны или `None`».
   Его же описывает протокол `CountryLookup`, вместо базы можно передать свою реализацию.
   Домены, частные и служебные адреса дают `None`, адреса IPv6 поддерживаются.
@@ -198,7 +206,9 @@ await assign_countries(space, geo, actor="operator")
   `ValidationFailed`, ошибка скачивания — `GeoDownloadFailed`, прежний файл не тронут.
   Загрузчик принимает функцию получения байтов `fetch`, в тестах её подменяют.
 - `info().stale` — базе больше двух месяцев. Без файла `info().available` ложно, а страна
-  «не определено»: проверка и запись прокси работают как обычно.
+  «не определено»: проверка и запись прокси работают как обычно. Обновление базы само не
+  запускается: свежий файл ставится `download()`, `install()` или командой
+  `identity-hub geo fetch --force`.
 - `with_countries(items, lookup)` дополняет строки страной по адресу с источником `proxy_ip`.
   Заданная в записи страна остаётся. Одна и та же функция готовит строки для
   `proxies.check` и `proxies.create_many`, поэтому записывается то, что показала проверка.
@@ -214,6 +224,52 @@ await assign_countries(space, geo, actor="operator")
 - `info()` возвращает `GeoInfo`, `assign_countries` — `CountryAssignment`. Функция
   `proxy_countries(items, lookup)` возвращает пары «страна, источник» без изменения строк.
   `Fetch` — тип функции загрузки: URL на входе, байты файла на выходе.
+
+#### Установка и деплой
+
+База стран не входит в пакет: это файл около 8 МБ, его выпускает DB-IP раз в месяц. Пакет
+ставится с дополнением `geo`, а файл скачивается сам при первом запуске.
+
+```bash
+pip install "identity-hub[geo]"            # или "identity-hub[litestar,geo]" для HTTP API
+```
+
+```python
+identity_api = create_identity_api(hub=hub, auth=auth, geo=True)
+```
+
+1. `geo=True` берёт каталог по умолчанию: `IDENTITY_HUB_GEO_DIR`, если переменная задана, иначе
+   кеш пользователя. Можно передать и свой путь: `geo="/var/lib/project/geo"`.
+2. Если файла нет, приложение скачивает его в фоне при запуске или при первом запросе к API.
+   Запуск не ждёт скачивания: пока файла нет, страна «не определено», всё остальное работает.
+   Без сети страна так и остаётся «не определено», а попытка повторяется не чаще раза в час.
+   `create_identity_api(..., geo_auto_fetch=False)` автоскачивание отключает.
+3. Без HTTP API базу скачивает одна строка в коде: `await GeoDatabase().ensure()`.
+
+Скачать заранее, например при сборке образа или в скрипте деплоя, можно командой:
+
+```bash
+identity-hub geo fetch                 # скачать, если файла нет; --force — заново
+identity-hub geo info                  # что лежит: название, дата, размер (без файла код 1)
+identity-hub geo path                  # куда кладётся файл
+identity-hub geo remove                # удалить файл
+```
+
+Все команды, кроме `path`, принимают `--dir PATH`. Без `identity-hub[geo]` команда пишет,
+как его поставить, и выходит с кодом 1. Строка для Dockerfile:
+
+```dockerfile
+ENV IDENTITY_HUB_GEO_DIR=/var/lib/identity-hub/geo
+RUN identity-hub geo fetch
+```
+
+В Docker каталог базы лучше держать на постоянном томе (`-v geo:/var/lib/identity-hub/geo`):
+тогда файл не скачивается заново при каждом пересоздании контейнера. Если том подключён
+поверх каталога, куда файл скачан при сборке, том его закроет, и база скачается при первом
+запуске. Без доступа в интернет файл `country.mmdb` кладут в каталог вручную или загружают
+через `POST /v1/geo/upload`.
+
+### Пачка, проверка и изменение
 
 Пачка из своей таблицы — структурными записями, со своим `id` и сопоставлением результата:
 

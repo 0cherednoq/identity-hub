@@ -109,7 +109,22 @@ def _parser() -> argparse.ArgumentParser:
     init_history.add_argument("--space", help="slug пространства; без него — все пространства")
     init_history.add_argument("--service", help="имя сервиса; без него — все сервисы с историей полей")
     init_history.add_argument("--batch-size", type=int, default=500)
+
+    geo = sub.add_parser("geo", help="база стран по IP (нужен identity-hub[geo])")
+    geo_sub = geo.add_subparsers(dest="geo_command")
+    fetch = geo_sub.add_parser("fetch", help="скачать базу DB-IP Lite, если её нет")
+    _geo_dir_argument(fetch)
+    fetch.add_argument("--force", action="store_true", help="скачать заново, даже если файл есть")
+    geo_info = geo_sub.add_parser("info", help="что лежит: название, дата, размер")
+    _geo_dir_argument(geo_info)
+    geo_sub.add_parser("path", help="куда кладётся файл базы по умолчанию")
+    remove = geo_sub.add_parser("remove", help="удалить файл базы")
+    _geo_dir_argument(remove)
     return parser
+
+
+def _geo_dir_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--dir", help="каталог базы; по умолчанию IDENTITY_HUB_GEO_DIR или кеш пользователя")
 
 
 def _factory_argument(parser: argparse.ArgumentParser, *, inherited: bool = False) -> None:
@@ -136,6 +151,8 @@ def _check_arguments(args: argparse.Namespace) -> None:
         return
     if command == "doctor" and args.doctor_command == "renormalize" and args.batch_size < 1:
         raise _UsageError("--batch-size должен быть положительным")
+    if command == "geo" and args.geo_command is None:
+        raise _UsageError("укажите команду geo: fetch, info, path или remove")
     if command == "fields":
         if args.fields_command is None:
             raise _UsageError("укажите команду fields: init-history")
@@ -262,6 +279,8 @@ def _has_password(url: str) -> bool:
 async def async_main(args: argparse.Namespace) -> int:
     if args.command == "migrate":
         return await _migrate(args)
+    if args.command == "geo":
+        return await _geo(args)
     hub = await _hub(args.factory)
     try:
         return await _run(hub, args)
@@ -311,6 +330,54 @@ async def _run(hub: IdentityHub, args: argparse.Namespace) -> int:
     if args.command == "fields":
         return await _init_history(hub, args)
     raise _UsageError("укажите команду")
+
+
+async def _geo(args: argparse.Namespace) -> int:
+    """Команды базы стран. Хаб и база данных не нужны."""
+    # Отложенный импорт: ядро не тянет identity_hub.geo, исключение записано в import-linter.
+    from identity_hub import geo
+
+    try:
+        geo._maxminddb()
+        if args.geo_command == "path":
+            print(geo.default_directory() / geo.DATABASE_FILE)
+            return 0
+        database = geo.GeoDatabase(args.dir)
+    except ImportError as exc:
+        print(f"error[geo_not_installed]: {exc}", file=sys.stderr)
+        return 1
+    if args.geo_command == "remove":
+        if not database.path.exists():
+            print(f"файла нет: {database.path}")
+            return 0
+        database.path.unlink()
+        print(f"удалён: {database.path}")
+        return 0
+    if args.geo_command == "fetch":
+        if args.force:
+            try:
+                await database.download()
+            except geo.GeoDownloadFailed as exc:
+                print(f"error[geo_download_failed]: {exc}", file=sys.stderr)
+                return 1
+        elif database.path.exists():
+            print(f"уже есть: {database.path}")
+        elif (await database.ensure()).last_error is not None:
+            print(f"error[geo_download_failed]: {database.info().last_error}", file=sys.stderr)
+            return 1
+    info = database.info()
+    print(f"файл: {database.path}")
+    if not info.available:
+        print("базы нет" if not database.path.exists() else "файл не читается")
+        return 1
+    print(f"база: {info.name}")
+    print(f"собрана: {info.built_at.isoformat() if info.built_at else '-'}")
+    print(f"скачана: {info.updated_at.isoformat() if info.updated_at else '-'}")
+    print(f"размер: {info.size} байт")
+    if info.stale:
+        print("база старше двух месяцев")
+    print(f"данные DB-IP Lite ({geo.DBIP_PAGE}), лицензия {geo.DBIP_LICENSE}")
+    return 0
 
 
 async def _init_history(hub: IdentityHub, args: argparse.Namespace) -> int:
