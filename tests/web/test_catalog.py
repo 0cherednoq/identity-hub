@@ -101,6 +101,12 @@ ADDED_PATHS = {
         "/v1/spaces/{space}/services/{service}/proxy-rules",
         "/v1/spaces/{space}/services/{service}/proxies/replace-down",
     },
+    "fields": {
+        "/v1/spaces/{space}/services/{service}/accounts/aggregate",
+        "/v1/spaces/{space}/accounts/{id}/fields/{key}/history",
+        "/v1/spaces/{space}/services/{service}/fields/{key}/series",
+        "/v1/spaces/{space}/fields/rebuild-hours",
+    },
 }
 
 
