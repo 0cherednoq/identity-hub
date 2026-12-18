@@ -59,6 +59,7 @@ from sqlalchemy.sql.base import ColumnCollection
 from sqlalchemy.sql.selectable import FromClause
 
 from identity_hub._ids import new_id
+from identity_hub.domain.account_status import BLOCKED_STANDING
 from identity_hub.domain.field_aggregate import (
     GROUP_LIMIT,
     SYSTEM_GROUP_COLUMNS,
@@ -89,6 +90,7 @@ from identity_hub.domain.provider_operations import resolve_outcome, resolve_rec
 from identity_hub.domain.region_specs import AVAILABILITY, STANDING
 from identity_hub.domain.regions import RegionState
 from identity_hub.enums import (
+    AccountStatus,
     AuthState,
     Availability,
     ChangeSource,
@@ -390,6 +392,20 @@ def _profile_datetime(value: Any, json_type: Any) -> ColumnElement[Any]:
     first = sa_cast(literal("0001-01-01T00:00:00+00:00"), DateTime(timezone=True))
     last = sa_cast(literal("9999-12-31T23:59:59.999999+00:00"), DateTime(timezone=True))
     return case((parsed.between(first, last), parsed))
+
+
+def _account_status(columns: Any) -> ColumnElement[str]:
+    """SQL-вариант `domain.account_status.account_status` над колонками регионов."""
+    return case(
+        (columns.lifecycle == Lifecycle.RETIRED, AccountStatus.RETIRED.value),
+        (columns.standing.in_(sorted(BLOCKED_STANDING)), AccountStatus.BANNED.value),
+        (columns.auth_state != AuthState.AUTHENTICATED, AccountStatus.NEEDS_LOGIN.value),
+        (
+            or_(columns.lifecycle != Lifecycle.READY, columns.availability != Availability.AVAILABLE),
+            AccountStatus.PAUSED.value,
+        ),
+        else_=AccountStatus.WORKING.value,
+    )
 
 
 def _profile_condition(profile: Any, condition: ProfileCondition) -> ColumnElement[bool]:
@@ -4585,6 +4601,8 @@ class PgTx(StoreTx):
             conditions.append(i.service.in_(sorted(flt.services)))
         for column, values in flt.regions.items():
             conditions.append(i[column].in_(sorted(values)))
+        if flt.account_status:
+            conditions.append(_account_status(i).in_(sorted(flt.account_status)))
         if flt.any_region:
             wanted = sorted(flt.any_region)
             conditions.append(

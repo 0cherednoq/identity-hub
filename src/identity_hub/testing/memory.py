@@ -22,6 +22,7 @@ from uuid import UUID, uuid4
 
 from identity_hub._ids import new_id
 from identity_hub.clock import Clock, SystemClock
+from identity_hub.domain.account_status import account_status
 from identity_hub.domain.credentials import access_state, is_login_candidate
 from identity_hub.domain.field_aggregate import (
     GROUP_LIMIT,
@@ -2808,6 +2809,11 @@ class MemoryTx(StoreTx):
         for column, values in flt.regions.items():
             if getattr(row, column) not in values:
                 return False
+        if flt.account_status and (
+            account_status(row.lifecycle, row.standing, row.auth_state, row.availability)
+            not in flt.account_status
+        ):
+            return False
         if flt.any_region and not (
             {row.lifecycle, row.standing, row.auth_state, row.availability} & flt.any_region
         ):

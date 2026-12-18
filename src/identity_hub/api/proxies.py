@@ -65,6 +65,19 @@ __all__ = [
 MAX_PROXY_PAGE = 200
 
 
+async def _require_allocations(tx: StoreTx, groups: Iterable[str]) -> None:
+    """Снятие и подтверждение пары по статусу работают только при строгом учёте мест."""
+    for name in groups:
+        group = await tx.proxy_group(name)
+        if group is not None and group.capacity_accounting != "allocations":
+            raise ValidationFailed(
+                f"действия по статусу аккаунта требуют строгого учёта мест в группе {name}: "
+                "дождитесь окончания аренд в пространстве и выполните "
+                f"space.proxies.configure_group({name!r}, capacity_accounting='allocations', "
+                "actor=..., reason=...)"
+            )
+
+
 class _RolledBack(Exception):
     """Откат транзакции расчёта с готовым результатом."""
 
@@ -372,6 +385,8 @@ class Proxies(Namespace):
                     and (result.rules.assignment.mode == "unbound")
                 ):
                     raise ValidationFailed("режим без привязки несовместим с ProxyBindingPolicy")
+                if result.binding is not None and patch.keys() & {"account_status", "groups"}:
+                    await _require_allocations(tx, result.rules.groups or ())
                 if dry_run:
                     raise _RolledBack(result)
         except _RolledBack as rolled_back:

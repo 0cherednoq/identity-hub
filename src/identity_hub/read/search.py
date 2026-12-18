@@ -19,6 +19,7 @@ from typing import Any
 from uuid import UUID
 
 from identity_hub._space import SpaceBase
+from identity_hub.domain.account_status import account_status
 from identity_hub.domain.fields import FieldInfo
 from identity_hub.domain.payloads import restore_binary
 from identity_hub.domain.profile_query import (
@@ -31,7 +32,7 @@ from identity_hub.domain.profile_query import (
     profile_filter_value,
 )
 from identity_hub.domain.query import SearchQuery, parse_query
-from identity_hub.enums import ProxyStatus
+from identity_hub.enums import AccountStatus, ProxyStatus
 from identity_hub.errors import NotFound, ValidationFailed
 from identity_hub.service import Service
 from identity_hub.store.base import VERIFIED_BUCKETS, IdentityRow, SearchFilter
@@ -123,6 +124,7 @@ class AccountSearchOptions:
     auth_lost_from: datetime | None = None
     auth_lost_to: datetime | None = None
     proxy_country: frozenset[str] = frozenset()
+    account_status: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +175,7 @@ class AccountListItem:
     standing: str
     auth: str
     availability: str
+    account_status: AccountStatus
     eligible: bool
     blockers: tuple[str, ...]
     lease: AccountLeaseInfo | None
@@ -480,6 +483,9 @@ class SearchMixin(SpaceBase):
                     standing=row.standing,
                     auth=row.auth_state,
                     availability=row.availability,
+                    account_status=account_status(
+                        row.lifecycle, row.standing, row.auth_state, row.availability
+                    ),
                     eligible=not blockers,
                     blockers=blockers,
                     lease=(
@@ -625,6 +631,7 @@ class SearchMixin(SpaceBase):
             has_proxy=options.has_proxy,
             proxy_status=options.proxy_status,
             proxy_country=options.proxy_country,
+            account_status=options.account_status,
             credentials_rejected=options.credentials_rejected,
             verified=options.verified,
             auth_lost_from=options.auth_lost_from,

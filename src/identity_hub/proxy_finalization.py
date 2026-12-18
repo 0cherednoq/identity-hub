@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -27,11 +28,14 @@ from identity_hub.proxy_assignment import (
 )
 from identity_hub.proxy_confirmation import confirm_assignment, predicate_facts
 from identity_hub.proxy_issuance import validate_replay, validate_subject
+from identity_hub.proxy_rules import ProxyAfterUnbindRule, service_rules
 
 if TYPE_CHECKING:
     from identity_hub._space import SpaceBase
     from identity_hub.lease import Lease
-    from identity_hub.store.base import ProxyAllocationRow, StoreTx
+    from identity_hub.store.base import ProxyAllocationRow, ProxyRow, StoreTx
+
+_AFTER_UNBIND = "после отвязки по правилам сервиса"
 
 
 def accepted(decision: RegionDecision | None) -> bool:
@@ -99,6 +103,45 @@ def _binding(row: ProxyAllocationRow, fallback: ProxyBindingPolicy | None) -> Pr
         raise ProxyAssignmentConflict("policy_changed", row.id) from None
 
 
+async def after_detach(
+    space: SpaceBase,
+    tx: StoreTx,
+    proxy: ProxyRow,
+    rule: ProxyAfterUnbindRule | None,
+    *,
+    actor: str,
+) -> None:
+    """Блок «После отвязки»: вернуть прокси в группу, дать отдохнуть или выключить.
+
+    Отдых (`resting_until`) не трогает аккаунты, которые уже на прокси: он только закрывает
+    прокси для новых пар. Выключение действует как `proxies.disable` без отвязки остальных.
+    """
+    if rule is None or rule.action == "return":
+        return
+    now = await tx.now()
+    data: dict[str, Any] = {"pool": proxy.pool, "host": proxy.host, "port": proxy.port}
+    if rule.action == "rest":
+        assert rule.rest_hours is not None
+        until = now + timedelta(hours=rule.rest_hours)
+        if proxy.resting_until is not None and proxy.resting_until >= until:
+            return
+        await tx.update_proxy(proxy.id, {"resting_until": until})
+        draft = EventDraft(
+            "proxy.updated", actor=actor, proxy_id=proxy.id, data={**data, "fields": ["resting_until"]}
+        )
+    else:
+        if not proxy.enabled:
+            return
+        await tx.update_proxy(
+            proxy.id,
+            {"enabled": False, "disabled_reason": _AFTER_UNBIND, "disabled_by": actor, "disabled_at": now},
+        )
+        draft = EventDraft(
+            "proxy.disabled", actor=actor, proxy_id=proxy.id, data={**data, "reason": _AFTER_UNBIND}
+        )
+    await space._emit(tx, draft)
+
+
 async def finalize(
     space: SpaceBase,
     tx: StoreTx,
@@ -134,7 +177,11 @@ async def finalize(
         service = await space.hub.resolve_service(identity.service)
     except (NotFound, OperationNotAllowed, ValidationFailed):
         return ProxyFinalization("policy_changed", rows[0].id)
-    fallback = service.proxy_policy.binding if service.proxy_policy else None
+    rules_snapshot = await service_rules(space, service, tx=tx)
+    after_unbind = rules_snapshot.rules.after_unbind
+    fallback = rules_snapshot.binding
+    # Действия по статусу из админки действуют и на пары, выданные до их сохранения.
+    saved_rule = fallback if rules_snapshot.sources["account_status"] == "saved" else None
     bindings = await tx.proxy_bindings(identity_id=identity_id)
     binding = bindings[0] if bindings else None
     allocation_id = lease.proxy_allocation_id if lease else (binding.allocation_id if binding else None)
@@ -167,9 +214,10 @@ async def finalize(
                 if not validate_subject(current.proxy_request, row):
                     raise ProxyAssignmentConflict("policy_changed", allocation_id)
                 use_rule = policy.binding
+                after_unbind = fresh._proxy_rules.rules.after_unbind
             except (IdempotencyConflict, NotFound, OperationNotAllowed, ValidationFailed):
                 raise ProxyAssignmentConflict("policy_changed", allocation_id) from None
-        rules = [use_rule] if use_rule is not None else []
+        rules = [rule for rule in (use_rule, saved_rule) if rule is not None]
         for row in rows:
             if row.state == "draining":
                 continue  # Политика уже снятого поколения не управляет новой парой.
@@ -206,6 +254,7 @@ async def finalize(
                         },
                     ),
                 )
+                await after_detach(space, tx, proxy, after_unbind, actor=actor)
             return ProxyFinalization("unbound", allocation_id)
         if (
             lease is not None

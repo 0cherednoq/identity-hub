@@ -465,6 +465,25 @@ def test_service_proxy_rules_api_is_public_and_documented() -> None:
     assert all(f"`{name}`" in guide for name in (*names, "proxies.get_rules", "proxies.save_rules"))
 
 
+def test_account_status_is_public_and_documented() -> None:
+    from identity_hub.read.cards import IdentityCard
+    from identity_hub.read.search import AccountListItem, AccountSearchOptions
+
+    assert "AccountStatus" in identity_hub.__all__
+    assert {item.value for item in identity_hub.AccountStatus} == {
+        "working",
+        "needs_login",
+        "paused",
+        "banned",
+        "retired",
+    }
+    assert "account_status" in AccountListItem.__dataclass_fields__
+    assert "account_status" in AccountSearchOptions.__dataclass_fields__
+    assert isinstance(IdentityCard.account_status, property)
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert "`AccountStatus`" in guide and "`IdentityCard.account_status`" in guide
+
+
 def test_proxy_replacement_api_is_public_and_documented() -> None:
     from identity_hub.api.proxies import Proxies
 

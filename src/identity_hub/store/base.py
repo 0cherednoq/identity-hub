@@ -23,7 +23,7 @@ from identity_hub.domain.field_aggregate import AggregateSpec, FieldAggregate
 from identity_hub.domain.field_changes import FieldChange
 from identity_hub.domain.profile_query import ProfileCondition, ProfileEquality, ProfileSort
 from identity_hub.domain.regions import RegionState
-from identity_hub.enums import LeaseEndReason
+from identity_hub.enums import AccountStatus, LeaseEndReason
 from identity_hub.errors import ValidationFailed
 from identity_hub.events import Event, EventDraft, event_data
 from identity_hub.rollups import BucketSize, RollupDelta, RollupRow
@@ -1123,6 +1123,7 @@ class SearchFilter:
     verified: frozenset[str] = frozenset()
     auth_lost_from: datetime | None = None
     auth_lost_to: datetime | None = None
+    account_status: frozenset[str] = frozenset()
     sort_by: str = "created_at"
     sort_desc: bool = True
     profile_sort: ProfileSort | None = None
@@ -1134,6 +1135,8 @@ class SearchFilter:
             for value in self.proxy_country
         ):
             raise ValidationFailed("proxy_country: укажите две заглавные латинские буквы или none")
+        if not self.account_status <= set(AccountStatus):
+            raise ValidationFailed("account_status: неизвестный статус аккаунта")
 
 
 @dataclass(frozen=True, slots=True)

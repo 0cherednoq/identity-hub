@@ -8,14 +8,16 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from identity_hub.domain.account_status import BLOCKED_STANDING, STATUS_ORDER
+from identity_hub.enums import AuthState, Availability, Lifecycle, Standing
 from identity_hub.errors import ValidationFailed
+from identity_hub.proxy_assignment import AllOf, AnyOf, ProxyBindingPolicy, RegionIn, StatePredicate
 from identity_hub.proxy_metadata import SCHEMES, normalize_country
 
 if TYPE_CHECKING:
     from identity_hub._space import SpaceBase
-    from identity_hub.proxy_assignment import ProxyBindingPolicy
     from identity_hub.proxy_replacement import ProxyRulesImpact
-    from identity_hub.service import ProxyDownPolicy, ProxyPolicy
+    from identity_hub.service import ProxyDownPolicy, ProxyPolicy, Service
     from identity_hub.store.base import ServiceProxyPolicyRow, StoreTx
 
 type ProxyRuleBlock = Literal[
@@ -80,7 +82,11 @@ class ProxyFilters(_Rule):
 
 
 class ProxyAccountStatusRules(_Rule):
-    """Действие для каждого состояния аккаунта."""
+    """Действие для каждого статуса аккаунта (`AccountStatus`).
+
+    `bind` подтверждает новую пару после проверки, в которой аккаунт оказался в этом статусе;
+    `hold` ничего не меняет; `unbind` снимает пару, когда аккаунт перешёл в этот статус.
+    """
 
     working: _StatusAction = "hold"
     needs_login: _StatusAction = "hold"
@@ -216,6 +222,7 @@ def resolve_rules(
             values[block], sources[block] = service_blocks[block], "service_initial"
         else:
             values[block], sources[block] = getattr(_DEFAULTS, block), "default"
+    code_binding = binding if sources["account_status"] != "saved" else None
     origins = {"pool": pool, "pool_initial": pool, "service": service, "service_initial": service}
     assignment = origins.get(sources["assignment"])
     replacement = origins.get(sources["replacement"])
@@ -227,8 +234,79 @@ def resolve_rules(
         saved.updated_at,
         assignment.max_identities if assignment is not None else None,
         replacement.on_proxy_down if replacement is not None else None,
-        binding if sources["account_status"] != "saved" else None,
+        merge_bindings(code_binding, status_binding(values["account_status"])),
     )
+
+
+def _status_predicates() -> dict[str, StatePredicate]:
+    """Статусы `domain.account_status` в виде условий на регионы, с тем же порядком проверки."""
+    active = RegionIn("lifecycle", states=frozenset(Lifecycle) - {Lifecycle.RETIRED})
+    unblocked = RegionIn("standing", states=frozenset(Standing) - BLOCKED_STANDING)
+    authenticated = RegionIn("auth", states={AuthState.AUTHENTICATED})
+    return {
+        "retired": RegionIn("lifecycle", states={Lifecycle.RETIRED}),
+        "banned": AllOf(active, RegionIn("standing", states=BLOCKED_STANDING)),
+        "needs_login": AllOf(
+            active, unblocked, RegionIn("auth", states=frozenset(AuthState) - {AuthState.AUTHENTICATED})
+        ),
+        "paused": AllOf(
+            active,
+            unblocked,
+            authenticated,
+            AnyOf(
+                RegionIn("lifecycle", states={Lifecycle.PROVISIONING}),
+                RegionIn("availability", states=frozenset(Availability) - {Availability.AVAILABLE}),
+            ),
+        ),
+        "working": AllOf(
+            RegionIn("lifecycle", states={Lifecycle.READY}),
+            unblocked,
+            authenticated,
+            RegionIn("availability", states={Availability.AVAILABLE}),
+        ),
+    }
+
+
+_STATUS_PREDICATES = _status_predicates()
+
+
+def _any(rules: list[StatePredicate]) -> StatePredicate | None:
+    return None if not rules else rules[0] if len(rules) == 1 else AnyOf(*rules)
+
+
+def status_binding(rules: ProxyAccountStatusRules | None) -> ProxyBindingPolicy | None:
+    """Правило подтверждения и снятия пары из действий по статусу. Все `hold` — без правила."""
+    if rules is None:
+        return None
+    bind = [_STATUS_PREDICATES[status] for status in STATUS_ORDER if getattr(rules, status) == "bind"]
+    unbind = [_STATUS_PREDICATES[status] for status in STATUS_ORDER if getattr(rules, status) == "unbind"]
+    if not bind and not unbind:
+        return None
+    return ProxyBindingPolicy(
+        mode="deferred" if bind else "immediate", bind_when=_any(bind), unbind_when=_any(unbind)
+    )
+
+
+def merge_bindings(
+    code: ProxyBindingPolicy | None, status: ProxyBindingPolicy | None
+) -> ProxyBindingPolicy | None:
+    """`bind_when` и `unbind_when` из кода действуют вместе с действиями по статусу."""
+    if code is None or status is None:
+        return code or status
+    bind = [rule for rule in (code.bind_when, status.bind_when) if rule is not None]
+    unbind = [rule for rule in (code.unbind_when, status.unbind_when) if rule is not None]
+    return ProxyBindingPolicy(
+        mode="deferred" if "deferred" in (code.mode, status.mode) else "immediate",
+        bind_when=None if not bind else bind[0] if len(bind) == 1 else AllOf(*bind),
+        unbind_when=_any(unbind),
+    )
+
+
+async def service_rules(space: SpaceBase, service: Service[Any, Any], *, tx: StoreTx) -> ProxyRuleSnapshot:
+    """Итоговые правила сервиса без пула: код сервиса, сохранённое, значения библиотеки."""
+    policy = service.proxy_policy
+    saved = await load_saved_rules(space, service.name, tx=tx)
+    return resolve_rules(policy, None, saved, binding=policy.binding if policy is not None else None)
 
 
 async def load_saved_rules(space: SpaceBase, service: str, *, tx: StoreTx | None = None) -> SavedProxyRules:

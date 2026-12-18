@@ -6,6 +6,7 @@ from typing import Any
 
 from identity_hub.domain.fields import FieldInfo
 from identity_hub.domain.query import REGION_KEYS
+from identity_hub.enums import AccountStatus
 from identity_hub.errors import ValidationFailed
 from identity_hub.read.search import ACCOUNT_SORT_FIELDS, AccountListItem
 from identity_hub.service import Service
@@ -24,11 +25,24 @@ _SYSTEM_FILTERS = {
     "last_leased_at",
     "last_synced_at",
     "requirements",
+    "account_status",
 }
 _SYSTEM_COLUMNS = (
     *(field.name for field in fields(AccountListItem) if field.name != "verification_tier_rank"),
     "access",
 )
+# Колонки списка, которых нет в каталоге полей сервиса, но у которых есть набор значений.
+_SYSTEM_EXTRA = {
+    "account_status": FieldInfo(
+        "account_status",
+        "system",
+        None,
+        ("account_status",),
+        "enum",
+        "Статус",
+        choices=tuple(status.value for status in AccountStatus),
+    ),
+}
 _DEFAULT_COLUMNS = ("external_ref", "lifecycle", "standing", "auth", "availability")
 _EXTRA_BLOCKS = (
     "credentials_rejected",
@@ -73,7 +87,9 @@ def _column_catalog(service: Service) -> tuple[FieldInfo, ...]:
     catalog = service.fields
     system = tuple(
         replace(
-            catalog[key] if key in catalog else FieldInfo(key, "system", None, (key,), "object", key),
+            catalog[key]
+            if key in catalog
+            else _SYSTEM_EXTRA.get(key) or FieldInfo(key, "system", None, (key,), "object", key),
             sortable=key in ACCOUNT_SORT_FIELDS,
             filterable=key in _SYSTEM_FILTERS,
         )

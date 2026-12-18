@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+from identity_hub.enums import AccountStatus
 from identity_hub.events import EventDraft
 from identity_hub.proxy_allocator import choose_candidate, lock_identity_proxy_rows, rebind
 from identity_hub.proxy_issuance import accessible, managed, replacement_due, selection_for
@@ -30,6 +31,9 @@ __all__ = ["ProxyReplacement", "ProxyReplacementChange", "ProxyRulesImpact"]
 # прокси по умолчанию (`proxies.create(max_identities=3)`).
 DEFAULT_ACCOUNTS_PER_PROXY = 3
 _IMPACT_TIMEOUT_MS = 5_000
+_ISSUED = frozenset(
+    {AccountStatus.WORKING.value, AccountStatus.NEEDS_LOGIN.value, AccountStatus.PAUSED.value}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,8 +68,9 @@ class ProxyReplacement:
 class ProxyRulesImpact:
     """Расчёт правил до сохранения.
 
-    `gain` — аккаунты, которые получат прокси при следующей выдаче (без пары или с неработающей
-    парой после срока замены); `lose` — потеряют пару; `waiting` — будут ждать, потому что
+    `gain` — аккаунты, которые получат прокси при следующей выдаче (без пары в статусах `working`,
+    `needs_login`, `paused` или с неработающей парой после срока замены); `lose` — потеряют пару
+    по действию `unbind` для своего статуса или из-за режима `unbound`; `waiting` — будут ждать, потому что
     подходящих мест нет; `missing_proxies` — сколько прокси не хватает им; `free_slots` —
     свободные подходящие места, `None` — без предела.
     """
@@ -193,15 +198,30 @@ async def rules_impact(space: SpaceBase, pool: Pool[Any, Any]) -> ProxyRulesImpa
         for row in await tx.proxy_down_bindings(service):
             proxy = await tx.get_proxy(row.proxy_id)
             due += proxy is not None and replacement_due(proxy, rule, now)
-    need = await _count(
-        space,
-        SearchFilter(
-            services=frozenset({service}),
-            has_proxy=False,
-            regions={"lifecycle": frozenset({"provisioning", "ready"})},
-        ),
+    statuses = pool._proxy_rules.rules.account_status
+    unbind = frozenset(
+        status.value
+        for status in AccountStatus
+        if statuses is not None and getattr(statuses, status) == "unbind"
     )
-    return _impact(need, due, 0, available, pool)
+    lose = (
+        await _count(
+            space, SearchFilter(services=frozenset({service}), has_proxy=True, account_status=unbind)
+        )
+        if unbind
+        else 0
+    )
+    # Выведенные и заблокированные аккаунты не выдаются и прокси не получат.
+    waiting_statuses = _ISSUED - unbind
+    need = (
+        await _count(
+            space,
+            SearchFilter(services=frozenset({service}), has_proxy=False, account_status=waiting_statuses),
+        )
+        if waiting_statuses
+        else 0
+    )
+    return _impact(need, due, lose, available, pool)
 
 
 def _impact(need: int, due: int, lose: int, available: int | None, pool: Pool[Any, Any]) -> ProxyRulesImpact:

@@ -8,6 +8,7 @@ from __future__ import annotations
 from enum import StrEnum
 
 __all__ = [
+    "AccountStatus",
     "AuthState",
     "Availability",
     "ChangeSource",
@@ -39,6 +40,16 @@ class Standing(StrEnum):
     APPEALING = "appealing"
     BANNED = "banned"
     DELETED = "deleted"
+
+
+class AccountStatus(StrEnum):
+    """Единый статус аккаунта. Считает библиотека, см. `domain.account_status`."""
+
+    WORKING = "working"  # Работает
+    NEEDS_LOGIN = "needs_login"  # Нужно войти
+    PAUSED = "paused"  # Пауза
+    BANNED = "banned"  # Заблокирован
+    RETIRED = "retired"  # Выведен из работы
 
 
 class AuthState(StrEnum):

@@ -56,6 +56,7 @@ class AccountCardResponse:
     auth: str
     availability: str
     availability_until: datetime | None
+    account_status: str
     profile: dict[str, Any]
     attributes: dict[str, Any]
     labels: dict[str, Any]
@@ -100,6 +101,7 @@ class AccountCardResponse:
             auth=item.auth_state,
             availability=item.availability,
             availability_until=item.availability_until,
+            account_status=card.account_status.value,
             profile=json_value(item.profile),
             attributes=json_value(item.attributes),
             labels=item.labels,

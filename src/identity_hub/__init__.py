@@ -56,6 +56,7 @@ from identity_hub.domain.field_aggregate import AggregateGroup, FieldAggregate, 
 from identity_hub.domain.fields import DataField, DataNamespace, FieldCatalog, FieldInfo
 from identity_hub.domain.verification import VerificationMode, VerificationSpec, VerificationTier
 from identity_hub.enums import (
+    AccountStatus,
     AuthState,
     Availability,
     ChangeSource,
@@ -227,6 +228,7 @@ __all__ = [
     "AccountFacets",
     "AccountProjectionPage",
     "AccountSource",
+    "AccountStatus",
     "AccountViewOptions",
     "AggregateGroup",
     "AllOf",
