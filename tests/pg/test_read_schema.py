@@ -73,9 +73,13 @@ EXPECTED_COLUMNS = {
         "next_check_at", "status_changed_at", "status_source", "checked_at", "pinned_until",
         "max_identities", "bound_count", "created_at", "enabled", "disabled_reason", "disabled_by",
         "disabled_at", "reserved_count", "draining_count",
+        "kind", "country", "country_source", "down_since", "resting_until",
     },
     "proxy_bindings": {"identity_id", "space_id", "proxy_id", "bound_at", "binding_id"},
-    "proxy_groups": {"space_id", "name", "capacity_accounting", "revision"},
+    "proxy_groups": {
+        "space_id", "name", "capacity_accounting", "revision",
+        "title", "access", "provider_url", "default_kind", "created_at", "updated_at",
+    },
     "proxy_allocations": {
         "id", "space_id", "identity_id", "proxy_id", "state", "owner_lease_id", "created_at",
         "updated_at", "ended_at", "reason",
