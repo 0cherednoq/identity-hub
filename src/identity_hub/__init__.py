@@ -169,6 +169,17 @@ from identity_hub.protocols import (
 )
 from identity_hub.proxies import ProxyHealthPolicy
 from identity_hub.proxy_assignment import AllOf, AnyOf, ProxyAssignment, ProxyBindingPolicy, RegionIn
+from identity_hub.proxy_rules import (
+    ProxyAccountStatusRules,
+    ProxyAfterUnbindRule,
+    ProxyAssignmentRule,
+    ProxyFilters,
+    ProxyReplacementRule,
+    ProxyRuleBlock,
+    ProxyRules,
+    ProxyRuleSnapshot,
+    ProxyRuleSource,
+)
 from identity_hub.read.access import (
     AccessDetail,
     AccessSummary,
@@ -332,8 +343,11 @@ __all__ = [
     "ProbeResult",
     "Probes",
     "Proxy",
+    "ProxyAccountStatusRules",
+    "ProxyAfterUnbindRule",
     "ProxyAssignment",
     "ProxyAssignmentConflict",
+    "ProxyAssignmentRule",
     "ProxyBindingPolicy",
     "ProxyCheckItem",
     "ProxyCheckResult",
@@ -342,9 +356,15 @@ __all__ = [
     "ProxyCreated",
     "ProxyDeleteManyResult",
     "ProxyDownPolicy",
+    "ProxyFilters",
     "ProxyGroup",
     "ProxyHealthPolicy",
     "ProxyPolicy",
+    "ProxyReplacementRule",
+    "ProxyRuleBlock",
+    "ProxyRuleSnapshot",
+    "ProxyRuleSource",
+    "ProxyRules",
     "ProxyStatus",
     "ProxyUrl",
     "Quota",

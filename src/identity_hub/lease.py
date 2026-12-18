@@ -59,6 +59,7 @@ from identity_hub.proxy_issuance import (
     ProxyCandidateBlocked,
     ProxyIssuance,
     assignment_fingerprint,
+    has_managed_group,
 )
 from identity_hub.proxy_issuance import (
     issue as issue_proxy,
@@ -1342,7 +1343,7 @@ async def acquire(
     """
     # Resolve at the async boundary so a long-lived Pool observes a runtime
     # definition being disabled or revised by another process.
-    pool = pool._for_service(
+    pool = await pool._for_service(
         cast(
             "Service[TCreds, TSession]",
             await pool.space.hub.resolve_service(pool.service.name),
@@ -1406,9 +1407,12 @@ async def acquire(
             async with space._tx(own=True) as tx:
                 policy = pool.proxy_policy
                 primary = await tx.proxy_group(policy.group) if policy else None
-                strict = managed_proxy_group(primary)
-                if policy is not None and policy.binding is not None and not strict:
-                    raise ValidationFailed("proxy binding policy requires allocations accounting")
+                groups = pool._proxy_rules.rules.groups or ()
+                strict = len(groups) == 1 and managed_proxy_group(primary)
+                if policy is not None and policy.binding is not None:
+                    if not await has_managed_group(tx, groups, primary):
+                        raise ValidationFailed("proxy binding policy requires allocations accounting")
+                    strict = True
                 key_claim = None
                 if idempotency_key is not None:
                     # Ключ принадлежит одной команде (пул + сервис + holder) и блокируется первым:
@@ -1485,6 +1489,8 @@ async def acquire(
                     lease_id = new_id()
                     issuance = await _resolve_proxy(pool, tx, candidate, lease_id, primary)
                     proxy, drafts = issuance.proxy, issuance.drafts
+                    if proxy is not None and proxy.checked_at is None:
+                        await tx.update_proxy(proxy.id, {"checked_at": await tx.now()})
                     if (
                         issuance.allocation is not None
                         and key_claim is not None
@@ -1517,7 +1523,9 @@ async def acquire(
                         fence = LeaseFence(row.identity_id, row.lease_id, row.token, row.fencing)
                         await attach_use(tx, fence, allocation.id, request=issuance.request)
                         assert policy is not None
-                        if policy.sticky and (policy.binding is None or policy.binding.mode == "immediate"):
+                        if policy.sticky is not False and (
+                            policy.binding is None or policy.binding.mode == "immediate"
+                        ):
                             previous = await tx.proxy_bindings(identity_id=candidate.id)
                             allocation, changed = await confirm(
                                 tx,
@@ -1585,10 +1593,13 @@ async def acquire(
                 continue  # Новая TX перечитывает свободные proxy без обратного захвата locks.
             if not recovery_attempted and pool.proxy_policy is not None:
                 recovery_attempted = True
-                recovered = await space.hub._proxy_recovery.run_and_repair(
-                    space, group=pool.proxy_policy.group, limit=16, managed_only=True
-                )
-                if any(recovered):
+                retry = False
+                for group in pool._proxy_rules.rules.groups or ():
+                    recovered = await space.hub._proxy_recovery.run_and_repair(
+                        space, group=group, limit=16, managed_only=True
+                    )
+                    retry |= any(recovered)
+                if retry:
                     if candidate_budget is not None and recovery_candidate is not None:
                         candidate_budget.remaining += 1
                         candidate_budget.inspected.discard(recovery_candidate)

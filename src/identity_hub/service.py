@@ -44,6 +44,7 @@ from identity_hub.protocols import (
     _MappingClassifier,
 )
 from identity_hub.proxy_assignment import ProxyBindingPolicy, predicate_regions
+from identity_hub.proxy_rules import ProxyRuleBlock, ProxyRules, declared_blocks
 from identity_hub.sources import AccountSource, _FilesSource
 
 __all__ = [
@@ -181,18 +182,32 @@ class ProxyPolicy:
     """Привязка прокси (FR-8.2, 8.3). `group` — группа прокси, из которой выдаются адреса."""
 
     group: str = ""
-    sticky: bool = True
+    sticky: bool | None = None  # None — привязка по умолчанию, без явного правила
     max_identities: int | None = None  # None — берётся из прокси (ih_proxies.max_identities)
-    on_proxy_down: ProxyDownPolicy = ProxyDownPolicy.WAIT
+    on_proxy_down: ProxyDownPolicy | None = None
     binding: ProxyBindingPolicy | None = None
+    rules: ProxyRules | None = field(default=None, kw_only=True)
+    initial: frozenset[ProxyRuleBlock] = field(default_factory=frozenset, kw_only=True)
 
     def __post_init__(self) -> None:
-        if not self.group:
+        if not self.group and self.rules is None:
             raise ValueError("ProxyPolicy: нужна группа прокси (group)")
+        if self.rules is not None and self.rules.groups is not None:
+            first = next(iter(self.rules.groups), "")
+            if self.group and self.group != first:
+                raise ValueError("ProxyPolicy.group должен совпадать с первой группой rules.groups")
+            object.__setattr__(self, "group", first)
+        object.__setattr__(self, "initial", frozenset(self.initial))
+        if self.initial - declared_blocks(self).keys():
+            raise ValueError("ProxyPolicy.initial: можно указать только объявленные блоки")
         if self.binding is not None:
             if not isinstance(self.binding, ProxyBindingPolicy):
                 raise ValueError("ProxyPolicy.binding: нужен ProxyBindingPolicy")
-            if not self.sticky:
+            if self.sticky is False or (
+                self.rules is not None
+                and self.rules.assignment is not None
+                and self.rules.assignment.mode == "unbound"
+            ):
                 raise ValueError("ProxyPolicy.binding требует sticky=True")
 
 

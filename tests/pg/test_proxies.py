@@ -145,13 +145,13 @@ async def test_health_cycle(
     ]
 
 
-async def test_override_and_success_decay(
+async def test_override_and_success_reset(
     space: SpaceHandle, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
     proxy_id, _ = await add_proxy(space, "http://1.1.1.1:80", pool="dc")
     await space.proxies.report_failure(proxy_id, actor="test")
     await space.proxies.report_success(proxy_id)
-    assert (await _proxy(sessionmaker)).error_score == 0.5
+    assert (await _proxy(sessionmaker)).error_score == 0.0
     assert await space.proxies.override(proxy_id, "dead", reason="провайдер закрыт", actor="admin") == "dead"
     assert await space.proxies.override(proxy_id, "alive", reason="продлили", actor="admin") == "alive"
     with pytest.raises(ValidationFailed):

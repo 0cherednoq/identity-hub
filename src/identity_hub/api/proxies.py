@@ -19,17 +19,32 @@ from identity_hub.api._base import Namespace
 from identity_hub.api.batch import MAX_BATCH, BatchResult
 from identity_hub.api.identities import OnConflict, Page
 from identity_hub.enums import ProxyStatus
-from identity_hub.errors import AlreadyExists, NotFound, RevisionConflict, ValidationFailed
+from identity_hub.errors import (
+    AlreadyExists,
+    ConcurrentModification,
+    NotFound,
+    RevisionConflict,
+    ValidationFailed,
+)
 from identity_hub.events import EventDraft
 from identity_hub.identities import UNSET, _Unset
 from identity_hub.proxies import parse_proxy_url
+from identity_hub.proxy_assignment import compose_proxy_policy
 from identity_hub.proxy_metadata import normalize_country, validate_kind
+from identity_hub.proxy_rules import (
+    RULE_BLOCKS,
+    ProxyRules,
+    ProxyRuleSnapshot,
+    SavedProxyRules,
+    resolve_rules,
+)
 from identity_hub.read.search import decode_cursor, encode_cursor
 from identity_hub.service import ProxyPolicy, Service
 from identity_hub.store.base import NewProxy, ProxyGroupRow, ProxyReadRow, ProxyRow
 
 if TYPE_CHECKING:
     from identity_hub.hub import SpaceHandle
+    from identity_hub.pool import Pool
     from identity_hub.proxies import ProxyChecker, ProxyHealthPolicy
     from identity_hub.store.base import StoreTx
 
@@ -108,8 +123,8 @@ def _validate_group_metadata(title: str, provider_url: str | None, default_kind:
 class Proxy:
     """Прокси без логина и пароля. `bound_count` заполняется только в `list()`.
 
-    `status` — наблюдаемое здоровье, `enabled` — намерение оператора: выдаётся только включённый
-    и живой прокси. У выключенного заполнены `disabled_reason`, `disabled_by`, `disabled_at`.
+    `status` — наблюдаемое здоровье, `enabled` — намерение оператора. У выключенного
+    заполнены `disabled_reason`, `disabled_by`, `disabled_at`. У нового прокси `checked_at=None`.
     """
 
     id: UUID
@@ -140,6 +155,7 @@ class Proxy:
     country_source: str | None = None
     down_since: datetime | None = None
     resting_until: datetime | None = None
+    checked_at: datetime | None = None
 
     @classmethod
     def from_row(cls, row: ProxyRow | ProxyReadRow) -> Proxy:
@@ -174,6 +190,7 @@ class Proxy:
             country_source=row.country_source,
             down_since=row.down_since,
             resting_until=row.resting_until,
+            checked_at=row.checked_at,
         )
 
 
@@ -283,6 +300,80 @@ class Proxies(Namespace):
     """Прокси пространства: `space.proxies`."""
 
     __slots__ = ()
+
+    async def get_rules(self, service: str, *, pool: Pool | None = None) -> ProxyRuleSnapshot:
+        """Прочитать актуальные правила сервиса и источники блоков для указанного пула."""
+        declared, override = await self._rules_context(service, pool)
+        async with self._space._tx(own=True) as tx:
+            saved = SavedProxyRules.from_row(await tx.get_service_proxy_policy(service))
+        return self._effective_rules(declared, override, saved)
+
+    async def save_rules(
+        self, service: str, rules: ProxyRules, *, revision: int, actor: str, pool: Pool | None = None
+    ) -> ProxyRuleSnapshot:
+        """Сохранить переданные блоки сервиса целиком с проверкой ревизии и приоритета кода."""
+        if type(revision) is not int or revision < 0:
+            raise ValidationFailed("revision должна быть целым числом от 0")
+        if not isinstance(actor, str) or not actor.strip():
+            raise ValidationFailed("для сохранения правил нужен actor")
+        if not isinstance(rules, ProxyRules):
+            raise ValidationFailed("для сохранения правил нужен объект ProxyRules")
+        patch = rules.model_dump(mode="json", exclude_none=True)
+        if not patch:
+            raise ValidationFailed("нужно передать хотя бы один блок правил прокси")
+        declared, override = await self._rules_context(service, pool)
+        clock = self._space.hub.clock
+        started = clock.monotonic()
+        async with self._space._tx(own=True) as tx:
+            current = SavedProxyRules.from_row(await tx.get_service_proxy_policy(service))
+            if current.revision != revision:
+                raise ConcurrentModification("service_proxy_policy", service, revision, current.revision)
+            effective = self._effective_rules(declared, override, current)
+            for block in RULE_BLOCKS:
+                source = effective.sources[block]
+                if block in patch and source in ("service", "pool"):
+                    raise ValidationFailed(f"блок правил прокси {block} задан в коде ({source})")
+            settings = current.rules.model_dump(mode="json", exclude_none=True) | patch
+            row = await tx.put_service_proxy_policy(
+                service, settings, expected_revision=revision, actor=actor
+            )
+            saved = SavedProxyRules.from_row(row)
+            result = self._effective_rules(declared, override, saved)
+            if (
+                result.binding is not None
+                and result.rules.assignment is not None
+                and (result.rules.assignment.mode == "unbound")
+            ):
+                raise ValidationFailed("режим без привязки несовместим с ProxyBindingPolicy")
+        cache = self._space.hub._proxy_rules_cache
+        cached = cache.get(service)
+        if cached is None or cached[1].revision <= saved.revision:
+            cache[service] = (started, saved)
+        return result
+
+    async def _rules_context(
+        self, service: str, pool: Pool | None
+    ) -> tuple[ProxyPolicy | None, ProxyPolicy | None]:
+        if pool is not None and (
+            pool.service.name != service
+            or pool.space.hub is not self._space.hub
+            or pool.space.slug != self._space.slug
+        ):
+            raise ValidationFailed("пул должен принадлежать тому же сервису и пространству")
+        resolved = await self._space.hub._resolve_service(service, include_disabled=True)
+        return resolved.proxy_policy, pool._declared_proxy_policy() if pool is not None else None
+
+    @staticmethod
+    def _effective_rules(
+        service_policy: ProxyPolicy | None, pool_policy: ProxyPolicy | None, saved: SavedProxyRules
+    ) -> ProxyRuleSnapshot:
+        try:
+            composed = compose_proxy_policy(service_policy, pool_policy)
+        except ValueError as exc:
+            raise ValidationFailed(str(exc)) from None
+        return resolve_rules(
+            service_policy, pool_policy, saved, binding=composed.binding if composed is not None else None
+        )
 
     # ------------------------------------------------------------------ чтение
 
@@ -716,7 +807,7 @@ class Proxies(Namespace):
         )
 
     async def report_success(self, proxy_id: UUID) -> None:
-        """Успешный запрос: `error_score` затухает."""
+        """Успешный запрос сбрасывает счёт ошибок и возвращает прокси в работу."""
         await self._space._report_proxy_success(proxy_id)
 
     async def report_many(
@@ -734,7 +825,7 @@ class Proxies(Namespace):
         for proxy_id, outcome in sorted(outcomes.items(), key=lambda item: item[0]):
             try:
                 if outcome is True:
-                    await self._space._report_proxy_success(proxy_id)
+                    await self._space._report_proxy_success(proxy_id, actor=actor)
                     statuses[proxy_id] = (await self.get(proxy_id)).status
                 else:
                     weight = 1.0 if outcome is False else float(outcome)
@@ -923,7 +1014,7 @@ class Proxies(Namespace):
         root: Pool = Pool(
             self._space, "identity-hub:proxy-reconcile", resolved, proxy_policy=proxy_policy, holder=actor
         )
-        pool = root._for_service(resolved)
+        pool = await root._for_service(resolved)
         if expected_service_revision is not None and pool._service_revision != expected_service_revision:
             raise RevisionConflict(
                 "service", resolved.name, expected_service_revision, pool._service_revision

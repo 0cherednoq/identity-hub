@@ -38,6 +38,7 @@ from identity_hub.events import EventDraft
 from identity_hub.identities import UNSET, _Unset
 from identity_hub.proxy_metadata import (
     COUNTRY_SOURCE_PRIORITY,
+    SCHEMES,
     normalize_country,
     validate_country_source,
     validate_kind,
@@ -54,7 +55,6 @@ __all__ = [
     "parse_proxy_url",
 ]
 
-SCHEMES = frozenset({"http", "https", "socks4", "socks5", "socks5h", "mtproxy"})
 ProxyChecker = Callable[[str], Awaitable[bool]]
 """Проверка прокси пользователем: URL с логином и паролем → работает ли."""
 
@@ -65,7 +65,6 @@ class ProxyHealthPolicy:
     base_backoff: timedelta = timedelta(seconds=60)
     max_backoff: timedelta = timedelta(hours=1)
     dead_after: int = 5  # неудачных перепроверок подряд
-    success_decay: float = 0.5
     jitter: float = 0.2  # доля случайной добавки к паузе: прокси одной группы не проверяются залпом
     check_timeout: float = 15.0  # секунд на один вызов чекера; превышение — отказ прокси
     check_concurrency: int = 8  # одновременных проверок в recheck_due и recheck_group
@@ -418,12 +417,24 @@ class ProxiesMixin(SpaceBase):
             )
             return decision.state.state
 
-    async def _report_proxy_success(self, proxy_id: UUID) -> None:
+    async def _report_proxy_success(self, proxy_id: UUID, *, actor: str = "worker") -> None:
         async with self._tx(own=True) as tx:
             row = await self._proxy(tx, proxy_id)
-            if row.error_score > 0 and row.status == ProxyStatus.ALIVE and row.enabled:
-                score = row.error_score * self._proxy_health.success_decay
-                await tx.update_proxy(proxy_id, {"error_score": score if score >= 0.01 else 0.0})
+            if not row.enabled or (row.error_score == 0 and row.status == ProxyStatus.ALIVE):
+                return
+            await tx.proxy_lock_rows([proxy_id])
+            row = await self._proxy(tx, proxy_id)
+            if not row.enabled or (row.error_score == 0 and row.status == ProxyStatus.ALIVE):
+                return
+            now = await tx.now()
+            if row.pinned_until is not None and row.pinned_until > now:
+                return
+            await self._apply(
+                tx,
+                row,
+                Command(ProxyStatus.ALIVE, actor=actor, reason="успешная операция через прокси"),
+                {"checked_at": now, "error_score": 0.0, "fail_streak": 0, "next_check_at": None},
+            )
 
     async def _recheck_proxies(self, checker: ProxyChecker, *, limit: int = 50) -> dict[UUID, str]:
         """Плановая перепроверка: `quarantined` и (редко) `dead`, у которых наступил срок."""
@@ -957,6 +968,7 @@ class ProxiesMixin(SpaceBase):
             "status_source": str(new.change_source),
             "pinned_until": new.pinned_until,
             "pending_observation": new.pending_observation,
+            "down_since": None if new.state == ProxyStatus.ALIVE else row.down_since or new.changed_at,
         }
         if not await tx.update_proxy(row.id, values, {"status": row.status}):
             raise ConcurrentModification("proxy", row.id)

@@ -3,6 +3,7 @@
 from identity_hub.errors import ValidationFailed
 
 COUNTRY_SOURCE_PRIORITY = {"proxy_ip": 1, "exit_ip": 2, "manual": 3}
+SCHEMES = frozenset({"http", "https", "socks4", "socks5", "socks5h", "mtproxy"})
 _KINDS = {"residential", "mobile", "datacenter"}
 # Действующие коды ISO 3166-1 alpha-2.
 _COUNTRIES = {

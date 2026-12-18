@@ -8,18 +8,27 @@ from uuid import UUID
 
 from identity_hub.domain.idempotency import LEASE_FAMILY, fingerprint
 from identity_hub.enums import LeaseUnavailableReason
-from identity_hub.errors import IdempotencyConflict, LeaseUnavailable
+from identity_hub.errors import IdempotencyConflict, LeaseUnavailable, ProxyAssignmentConflict
 from identity_hub.events import EventDraft
 from identity_hub.pool import Pool
 from identity_hub.proxy_allocator import (
     ProxyCapacityChanged,
+    ProxyGroupEmpty,
+    choose_candidate,
     close_use,
     detach,
     lock_identity_proxy_rows,
     reserve,
 )
 from identity_hub.service import ProxyDownPolicy
-from identity_hub.store.base import IdentityRow, ProxyAllocationRow, ProxyGroupRow, ProxyRow, StoreTx
+from identity_hub.store.base import (
+    IdentityRow,
+    ProxyAllocationRow,
+    ProxyGroupRow,
+    ProxyRow,
+    ProxySelection,
+    StoreTx,
+)
 
 _SUBJECT_FINGERPRINT = "allocation_policy_fingerprint"
 
@@ -66,6 +75,28 @@ def managed(group: ProxyGroupRow | None) -> bool:
     return group is not None and group.capacity_accounting == "allocations"
 
 
+async def has_managed_group(tx: StoreTx, groups: tuple[str, ...], primary: ProxyGroupRow | None) -> bool:
+    if managed(primary):
+        return True
+    for name in groups[1:]:
+        if managed(await tx.proxy_group(name)):
+            return True
+    return False
+
+
+def _accessible(group: ProxyGroupRow | None, service: str) -> bool:
+    return group is None or group.access is None or service in group.access
+
+
+def _selection(pool: Pool[Any, Any]) -> ProxySelection | None:
+    rules = pool._proxy_rules.rules
+    assert rules.assignment is not None and rules.filters is not None
+    filters, limit = rules.filters, rules.assignment.service_limit
+    if limit is None and not (filters.kinds or filters.countries or filters.schemes):
+        return None
+    return ProxySelection(pool.service.name, limit, filters.kinds, filters.countries, filters.schemes)
+
+
 def _group(group: ProxyGroupRow | None, name: str) -> dict[str, Any]:
     return {
         "name": name,
@@ -76,7 +107,7 @@ def _group(group: ProxyGroupRow | None, name: str) -> dict[str, Any]:
 
 def request_base(pool: Pool[Any, Any], primary: ProxyGroupRow | None) -> dict[str, Any]:
     policy = pool.proxy_policy
-    return {
+    request: dict[str, Any] = {
         "version": 2,
         "service": pool.service.name,
         "service_revision": pool._service_revision,
@@ -85,13 +116,23 @@ def request_base(pool: Pool[Any, Any], primary: ProxyGroupRow | None) -> dict[st
         if policy is None
         else {
             "group": policy.group,
-            "sticky": policy.sticky,
+            "sticky": policy.sticky is not False,
             "max_identities": policy.max_identities,
-            "on_proxy_down": str(policy.on_proxy_down),
+            "on_proxy_down": policy.on_proxy_down,
             "binding": policy.binding.to_dict() if policy.binding else None,
         },
         "primary_group": _group(primary, policy.group) if policy else None,
     }
+    rules = pool._proxy_rules.rules
+    selection = _selection(pool)
+    if selection is not None or (rules.groups is not None and len(rules.groups) > 1):
+        assert rules.filters is not None
+        request["selection"] = {
+            "groups": list(rules.groups or ()),
+            "filters": rules.filters.model_dump(mode="json"),
+            "service_limit": selection.service_limit if selection is not None else None,
+        }
+    return request
 
 
 def request_snapshot(
@@ -134,7 +175,9 @@ async def issue(
     policy = pool.proxy_policy
     if policy is None:
         return ProxyIssuance()
-    current = await tx.get_binding(candidate.id) if policy.sticky else None
+    service = pool.service.name
+    groups = pool._proxy_rules.rules.groups or ()
+    current = await tx.get_binding(candidate.id) if policy.sticky is not False else None
     current_group = await tx.proxy_group(current.pool) if current else None
     if (
         current is not None
@@ -142,44 +185,73 @@ async def issue(
         and (not current.enabled or policy.on_proxy_down is ProxyDownPolicy.WAIT)
     ):
         raise ProxyCandidateBlocked
-    reuse = current is not None and current.issuable
+    reuse = current is not None and (current.issuable or policy.on_proxy_down is None)
     # Opt-in строгой группы переносит прежнюю legacy-пару через резерв, не присваивая ей новый режим.
-    if reuse and managed(primary) and not managed(current_group):
+    if (
+        reuse
+        and current is not None
+        and current.issuable
+        and managed(primary)
+        and not managed(current_group)
+        and current.pool not in groups
+        and _accessible(primary, service)
+    ):
         reuse = False
-    actual = current_group if reuse else primary
-    if managed(actual):
-        assert actual is not None
-        request = request_snapshot(pool, primary, actual)
-        allocation = await reserve(
-            tx,
-            candidate.id,
-            actual.name,
-            owner_lease_id=lease_id,
-            proxy_id=current.id if reuse and current else None,
-            max_identities=policy.max_identities,
-            policy_fingerprint=assignment_fingerprint(request),
-            policy=request,
-        )
-        use_request = {**request, _SUBJECT_FINGERPRINT: allocation.policy_fingerprint}
-        return ProxyIssuance(await tx.get_proxy(allocation.proxy_id), allocation, use_request)
-    chosen = current if reuse else await tx.choose_proxy(policy.group, policy.max_identities, claim=False)
+    chosen = current if reuse else None
+    selection = _selection(pool)
+    if reuse and current_group is not None and managed(current_group):
+        assert current is not None
+        return await _reserve_in_group(tx, pool, candidate, lease_id, primary, current_group, current=current)
+    if not reuse:
+        # Общая аренда присоединяется к уже используемому резерву даже при наличии мест
+        # в более приоритетной группе. Снимок правил проверит reserve под тем же аккаунтом.
+        if len(groups) > 1 and not pool.exclusive:
+            for row in await tx.proxy_allocations(identity_id=candidate.id):
+                if row.state == "reserved" and await tx.proxy_allocation_in_use(row.id):
+                    proxy = await tx.get_proxy(row.proxy_id)
+                    if proxy is None or proxy.pool not in groups:
+                        raise ProxyAssignmentConflict("policy_changed", row.id)
+                    groups = (proxy.pool,)
+                    break
+        for name in groups:
+            actual = await tx.proxy_group(name)
+            if not _accessible(actual, service):
+                continue
+            if actual is not None and managed(actual):
+                try:
+                    return await _reserve_in_group(
+                        tx, pool, candidate, lease_id, primary, actual, selection=selection
+                    )
+                except ProxyGroupEmpty:
+                    continue
+            if policy.binding is None:
+                chosen = await choose_candidate(tx, name, policy.max_identities, selection)
+                if chosen is not None:
+                    break
     if chosen is None:
         raise LeaseUnavailable("no available proxy", reason=LeaseUnavailableReason.NO_PROXY)
+    group = chosen.pool
     await lock_identity_proxy_rows(tx, [candidate.id], additional_proxy_ids=[chosen.id])
     for row in await tx.proxy_allocations(identity_id=candidate.id):
         await close_use(tx, row.id)
     chosen = await tx.get_proxy(chosen.id)
-    if chosen is None or not chosen.issuable:
-        raise LeaseUnavailable("proxy became unavailable", reason=LeaseUnavailableReason.NO_PROXY)
-    if reuse:
+    if chosen is None or chosen.pool != group:
+        raise ProxyCapacityChanged()
+    if reuse or (current is not None and chosen.id == current.id):
+        if not chosen.enabled or (not chosen.issuable and policy.on_proxy_down is not None):
+            raise ProxyCandidateBlocked()
         return ProxyIssuance(chosen)
     drafts: list[EventDraft] = []
-    if policy.sticky:
+    if (
+        await choose_candidate(
+            tx, group, policy.max_identities, selection, claim=policy.sticky is not False, proxy_id=chosen.id
+        )
+        is None
+    ):
+        raise ProxyCapacityChanged()
+    if policy.sticky is not False:
         if current is not None and managed(current_group):
             await detach(tx, candidate.id, cancel_reservations=False)
-        claimed = await tx.choose_proxy(policy.group, policy.max_identities, claim=True, proxy_id=chosen.id)
-        if claimed is None:
-            raise ProxyCapacityChanged()
         await tx.bind_proxy(
             candidate.id, chosen.id, current.id if current and not managed(current_group) else None
         )
@@ -199,3 +271,33 @@ async def issue(
             )
         )
     return ProxyIssuance(chosen, drafts=drafts)
+
+
+async def _reserve_in_group(
+    tx: StoreTx,
+    pool: Pool[Any, Any],
+    candidate: IdentityRow,
+    lease_id: UUID,
+    primary: ProxyGroupRow | None,
+    actual: ProxyGroupRow,
+    *,
+    current: ProxyRow | None = None,
+    selection: ProxySelection | None = None,
+) -> ProxyIssuance:
+    policy = pool.proxy_policy
+    assert policy is not None
+    request = request_snapshot(pool, primary, actual)
+    allocation = await reserve(
+        tx,
+        candidate.id,
+        actual.name,
+        owner_lease_id=lease_id,
+        proxy_id=current.id if current is not None else None,
+        allow_down=current is not None and policy.on_proxy_down is None,
+        selection=selection,
+        max_identities=policy.max_identities,
+        policy_fingerprint=assignment_fingerprint(request),
+        policy=request,
+    )
+    use_request = {**request, _SUBJECT_FINGERPRINT: allocation.policy_fingerprint}
+    return ProxyIssuance(await tx.get_proxy(allocation.proxy_id), allocation, use_request)

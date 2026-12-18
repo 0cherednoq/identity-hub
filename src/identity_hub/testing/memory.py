@@ -143,6 +143,7 @@ from identity_hub.store.base import (
     ProxyPoolCapacityRow,
     ProxyReadRow,
     ProxyRow,
+    ProxySelection,
     QuotaCharge,
     QuotaWindow,
     RuntimeServiceRow,
@@ -2133,10 +2134,10 @@ class MemoryTx(StoreTx):
 
     async def add_proxy_error(self, proxy_id: UUID, weight: float) -> float | None:
         row = await self.get_proxy(proxy_id)
-        if row is None or row.status != "alive":
+        if row is None or not row.issuable:
             return None
         score = row.error_score + weight
-        self.state.proxies[proxy_id] = replace(row, error_score=score)
+        self.state.proxies[proxy_id] = replace(row, error_score=score, checked_at=row.checked_at or self._now)
         return score
 
     async def proxy_by_fingerprint(self, fingerprints: Sequence[str]) -> UUID | None:
@@ -2199,21 +2200,50 @@ class MemoryTx(StoreTx):
         return await self.get_proxy(proxy_id) if proxy_id is not None and self._own(identity_id) else None
 
     async def choose_proxy(
-        self, pool: str, max_identities: int | None, *, claim: bool, proxy_id: UUID | None = None
+        self,
+        pool: str,
+        max_identities: int | None,
+        *,
+        claim: bool,
+        proxy_id: UUID | None = None,
+        selection: ProxySelection | None = None,
     ) -> ProxyRow | None:
         group = await self.proxy_group(pool)
-        if claim and group is not None and group.capacity_accounting == "allocations":
+        managed = group is not None and group.capacity_accounting == "allocations"
+        if claim and managed:
             raise ValidationFailed("managed proxy requires allocator")
+        service_limit = selection.service_limit if selection is not None else None
+        service_accounts: dict[UUID, set[UUID]] = {}
+        if selection is not None and service_limit is not None:
+            if claim and proxy_id is None:
+                raise ValidationFailed("claim с лимитом сервиса требует proxy_id")
+            occupied = (
+                (
+                    (row.identity_id, row.proxy_id)
+                    for row in self.state.proxy_allocations.values()
+                    if row.state != "released"
+                )
+                if managed
+                else self.state.bindings.items()
+            )
+            for identity_id, target in occupied:
+                identity = self._own(identity_id)
+                if identity is not None and identity.service == selection.service:
+                    service_accounts.setdefault(target, set()).add(identity_id)
         candidates = []
         for proxy in self.state.proxies.values():
-            capacity = proxy.max_identities if max_identities is None else max_identities
             load = self.state.proxy_load.get(proxy.id, 0) + proxy.reserved_count + proxy.draining_count
+            capacity = proxy.max_identities if max_identities is None or service_limit is not None else None
             if (
                 proxy.space_id == self.space.id
                 and proxy.pool == pool
                 and proxy.issuable
+                and (proxy.resting_until is None or proxy.resting_until <= self._now)
                 and (capacity is None or load < capacity)
+                and (max_identities is None or load < max_identities)
                 and (proxy_id is None or proxy.id == proxy_id)
+                and (selection is None or selection.matches(proxy))
+                and (service_limit is None or len(service_accounts.get(proxy.id, ())) < service_limit)
             ):
                 candidates.append(proxy)
         candidates.sort(

@@ -20,7 +20,15 @@ from identity_hub.errors import (
     ValidationFailed,
 )
 from identity_hub.events import EventDraft
-from identity_hub.store.base import LeaseFence, LeaseRow, ProxyAllocationRow, ProxyGroupRow, StoreTx
+from identity_hub.store.base import (
+    LeaseFence,
+    LeaseRow,
+    ProxyAllocationRow,
+    ProxyGroupRow,
+    ProxyRow,
+    ProxySelection,
+    StoreTx,
+)
 
 _COUNTER = {"bound": "bound", "reserved": "reserved", "draining": "draining"}
 _TRANSITIONS = {
@@ -36,6 +44,27 @@ class ProxyCapacityChanged(LeaseUnavailable):
 
     def __init__(self) -> None:
         super().__init__("proxy capacity changed during selection", reason=LeaseUnavailableReason.NO_PROXY)
+
+
+class ProxyGroupEmpty(LeaseUnavailable):
+    """В группе нет кандидата, ни одна строка прокси ещё не заблокирована."""
+
+    def __init__(self) -> None:
+        super().__init__("no available proxy in group", reason=LeaseUnavailableReason.NO_PROXY)
+
+
+async def choose_candidate(
+    tx: StoreTx,
+    group: str,
+    max_identities: int | None,
+    selection: ProxySelection | None,
+    *,
+    claim: bool = False,
+    proxy_id: UUID | None = None,
+) -> ProxyRow | None:
+    if selection is None:
+        return await tx.choose_proxy(group, max_identities, claim=claim, proxy_id=proxy_id)
+    return await tx.choose_proxy(group, max_identities, claim=claim, proxy_id=proxy_id, selection=selection)
 
 
 async def require_legacy(tx: StoreTx, proxy_id: UUID) -> None:
@@ -238,6 +267,8 @@ async def reserve(
     owner_lease_id: UUID,
     max_identities: int | None = None,
     proxy_id: UUID | None = None,
+    allow_down: bool = False,
+    selection: ProxySelection | None = None,
     policy_fingerprint: str | None = None,
     policy: dict[str, object] | None = None,
 ) -> ProxyAllocationRow:
@@ -264,14 +295,19 @@ async def reserve(
         # не занимается. Захваты одного аккаунта сериализованы его блокировкой, поэтому двух
         # резервов не возникает. Собственной строки аренды ещё нет: «используется» — значит соседом.
         if row.state == "reserved" and await tx.proxy_allocation_in_use(row.id):
+            await lock_identity_proxy_rows(tx, [identity_id])
             proxy = await tx.get_proxy(row.proxy_id)
             if proxy is None or proxy.pool != group or row.policy_fingerprint != policy_fingerprint:
                 raise ProxyAssignmentConflict("policy_changed", row.id)
+            if not proxy.issuable:
+                raise LeaseUnavailable(
+                    "reserved proxy became unavailable", reason=LeaseUnavailableReason.NO_PROXY
+                )
             return row
     chosen = (
         await tx.get_proxy(proxy_id)
         if proxy_id is not None
-        else await tx.choose_proxy(group, max_identities, claim=False)
+        else await choose_candidate(tx, group, max_identities, selection)
     )
     if chosen is None:
         for stale in active:
@@ -280,6 +316,8 @@ async def reserve(
                 candidate is not None
                 and candidate.pool == group
                 and candidate.issuable
+                and (candidate.resting_until is None or candidate.resting_until <= await tx.now())
+                and (selection is None or selection.matches(candidate))
                 and (
                     stale.state == "bound"
                     or (
@@ -290,8 +328,13 @@ async def reserve(
             ):
                 chosen = candidate
                 break
-    if chosen is None or chosen.pool != group or not chosen.issuable:
-        raise LeaseUnavailable("no available proxy", reason=LeaseUnavailableReason.NO_PROXY)
+    if (
+        chosen is None
+        or chosen.pool != group
+        or not chosen.enabled
+        or (not allow_down and not chosen.issuable)
+    ):
+        raise ProxyGroupEmpty()
     bindings = await tx.proxy_bindings(identity_id=identity_id)
     await tx.proxy_lock_rows(
         sorted({chosen.id, *(row.proxy_id for row in active), *(row.proxy_id for row in bindings)})
@@ -301,8 +344,13 @@ async def reserve(
             await close_use(tx, stale.id)
     active = await tx.proxy_allocations(identity_id=identity_id)
     chosen = await tx.get_proxy(chosen.id)
-    if chosen is None or chosen.pool != group or not chosen.issuable:
-        raise LeaseUnavailable("proxy became unavailable", reason=LeaseUnavailableReason.NO_PROXY)
+    if (
+        chosen is None
+        or chosen.pool != group
+        or not chosen.enabled
+        or (not allow_down and not chosen.issuable)
+    ):
+        raise ProxyCapacityChanged()
     if max_identities is not None and (
         chosen.max_identities is not None and max_identities > chosen.max_identities
     ):
@@ -312,11 +360,7 @@ async def reserve(
             if row.state == "bound":
                 return row
             raise ProxyAssignmentConflict("assignment_changed", row.id)
-    capacity = chosen.max_identities if max_identities is None else max_identities
-    if (
-        capacity is not None
-        and chosen.bound_count + chosen.reserved_count + chosen.draining_count >= capacity
-    ):
+    if await choose_candidate(tx, group, max_identities, selection, proxy_id=chosen.id) is None:
         raise ProxyCapacityChanged()
     now = await tx.now()
     binding = bindings[0] if bindings else None

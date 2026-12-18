@@ -238,6 +238,7 @@ from identity_hub.store.base import (
     ProxyPoolCapacityRow,
     ProxyReadRow,
     ProxyRow,
+    ProxySelection,
     QuotaCharge,
     QuotaWindow,
     RuntimeServiceRow,
@@ -3466,9 +3467,13 @@ class PgTx(StoreTx):
                     PROXIES.c.id == proxy_id,
                     PROXIES.c.space_id == self.space.id,
                     PROXIES.c.status == ProxyStatus.ALIVE,
+                    PROXIES.c.enabled.is_(True),
                 )
                 # сложение в SQL: параллельные сообщения об ошибках не затирают друг друга (R2-F23)
-                .values(error_score=PROXIES.c.error_score + weight)
+                .values(
+                    error_score=PROXIES.c.error_score + weight,
+                    checked_at=func.coalesce(PROXIES.c.checked_at, func.now()),
+                )
                 .returning(PROXIES.c.error_score)
             )
         ).scalar_one_or_none()
@@ -3566,22 +3571,59 @@ class PgTx(StoreTx):
         return _proxy_row(row) if row else None
 
     async def choose_proxy(
-        self, pool: str, max_identities: int | None, *, claim: bool, proxy_id: UUID | None = None
+        self,
+        pool: str,
+        max_identities: int | None,
+        *,
+        claim: bool,
+        proxy_id: UUID | None = None,
+        selection: ProxySelection | None = None,
     ) -> ProxyRow | None:
         group = await self.proxy_group(pool)
-        if claim and group is not None and group.capacity_accounting == "allocations":
+        managed = group is not None and group.capacity_accounting == "allocations"
+        if claim and managed:
             raise ValidationFailed("managed proxy requires allocator")
-        capacity = PROXIES.c.max_identities if max_identities is None else literal(max_identities)
+        load = PROXIES.c.bound_count + PROXIES.c.reserved_count + PROXIES.c.draining_count
         alive = [
             PROXIES.c.space_id == self.space.id,
             PROXIES.c.pool == pool,
             PROXIES.c.status == ProxyStatus.ALIVE,
             PROXIES.c.enabled.is_(True),
-            or_(
-                capacity.is_(None),
-                PROXIES.c.bound_count + PROXIES.c.reserved_count + PROXIES.c.draining_count < capacity,
-            ),
+            or_(PROXIES.c.resting_until.is_(None), PROXIES.c.resting_until <= func.now()),
         ]
+        # В bindings прежний max_identities политики заменяет предел прокси. Новый лимит
+        # сервиса считается поверх обоих ограничений.
+        if max_identities is None or (selection is not None and selection.service_limit is not None):
+            alive.append(or_(PROXIES.c.max_identities.is_(None), load < PROXIES.c.max_identities))
+        if max_identities is not None:
+            alive.append(load < max_identities)
+        if selection is not None:
+            for column, values in (
+                (PROXIES.c.kind, selection.kinds),
+                (PROXIES.c.country, selection.countries),
+                (PROXIES.c.scheme, selection.schemes),
+            ):
+                if values:
+                    alive.append(column.in_(values))
+            if selection.service_limit is not None:
+                if claim:
+                    if proxy_id is None:
+                        raise ValidationFailed("claim с лимитом сервиса требует proxy_id")
+                    await self.proxy_lock_rows([proxy_id])
+                occupied = PROXY_ALLOCATIONS if managed else BINDINGS
+                proxy_key = occupied.c.active_proxy_id if managed else occupied.c.proxy_id
+                service_load = (
+                    select(func.count(func.distinct(occupied.c.identity_id)))
+                    .select_from(occupied.join(IDENTITIES, IDENTITIES.c.id == occupied.c.identity_id))
+                    .where(
+                        proxy_key == PROXIES.c.id,
+                        occupied.c.space_id == self.space.id,
+                        IDENTITIES.c.service == selection.service,
+                    )
+                    .correlate(PROXIES)
+                    .scalar_subquery()
+                )
+                alive.append(service_load < selection.service_limit)
         if proxy_id is not None:
             alive.append(PROXIES.c.id == proxy_id)
         candidates = list(
@@ -3590,7 +3632,7 @@ class PgTx(StoreTx):
                     select(PROXIES.c.id)
                     .where(*alive)
                     .order_by(
-                        PROXIES.c.bound_count + PROXIES.c.reserved_count + PROXIES.c.draining_count,
+                        load,
                         PROXIES.c.error_score,
                         PROXIES.c.id,
                     )

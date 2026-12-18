@@ -156,7 +156,7 @@ async def finalize(
                 raise ProxyAssignmentConflict("assignment_changed", allocation_id)
             # Проверка свежей композиции до любого отрицательного действия тоже обязательна.
             try:
-                fresh = lease.pool._for_service(service)
+                fresh = await lease.pool._for_service(service, tx=tx)
                 current = await tx.lease_by_id(lease.lease_id)
                 policy = fresh.proxy_policy
                 if current is None or current.proxy_allocation_id != allocation_id:

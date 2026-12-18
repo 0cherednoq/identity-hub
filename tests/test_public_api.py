@@ -409,3 +409,29 @@ def test_proxy_import_check_is_public_and_documented() -> None:
     assert callable(Proxies.check)
     guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
     assert all(f"`{name}`" in guide for name in (*names, "proxies.check", 'on_existing="update"'))
+
+
+def test_proxy_check_time_is_public_and_documented() -> None:
+    assert hasattr(identity_hub.Proxy, "checked_at")
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert "`Proxy.checked_at`" in guide
+
+
+def test_service_proxy_rules_api_is_public_and_documented() -> None:
+    from identity_hub.api.proxies import Proxies
+
+    names = {
+        "ProxyAccountStatusRules",
+        "ProxyAfterUnbindRule",
+        "ProxyAssignmentRule",
+        "ProxyFilters",
+        "ProxyReplacementRule",
+        "ProxyRuleBlock",
+        "ProxyRuleSnapshot",
+        "ProxyRuleSource",
+        "ProxyRules",
+    }
+    assert names <= set(identity_hub.__all__)
+    assert callable(Proxies.get_rules) and callable(Proxies.save_rules)
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert all(f"`{name}`" in guide for name in (*names, "proxies.get_rules", "proxies.save_rules"))
