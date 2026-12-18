@@ -5,10 +5,10 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any
 
 import pytest
+from fastapi import FastAPI, Header, HTTPException
 from httpx import ASGITransport, AsyncClient
 from litestar import Litestar, Request, asgi, get
 from litestar.exceptions import NotAuthorizedException
-from litestar.types import Receive, Scope, Send
 from tests._backends import selected_backends
 
 from identity_hub.testing import MemoryStore
@@ -16,7 +16,34 @@ from identity_hub.testing import MemoryStore
 ClientFactory = Callable[[Litestar], AbstractAsyncContextManager[AsyncClient]]
 
 
-@pytest.fixture(params=["standalone", "litestar", "starlette"])
+def _litestar_project(api: Litestar, prefix: str) -> Litestar:
+    """Приложение Litestar со своей ручкой и API Identity Hub по адресу prefix."""
+
+    @get("/project")
+    async def project(request: Request[Any, Any, Any]) -> dict[str, str]:
+        if request.headers.get("x-project-token") != "project-key":
+            raise NotAuthorizedException()
+        return {"owner": "project"}
+
+    mount = asgi(prefix, is_mount=True, copy_scope=True)(api.__call__)
+    return Litestar([project, mount], logging_config=None)
+
+
+def _fastapi_project(api: Litestar, prefix: str) -> FastAPI:
+    """Приложение FastAPI со своей ручкой и API Identity Hub по адресу prefix."""
+    app = FastAPI(openapi_url="/schema/openapi.json", docs_url=None, redoc_url=None)
+
+    @app.get("/project")
+    async def project(x_project_token: str | None = Header(default=None)) -> dict[str, str]:
+        if x_project_token != "project-key":
+            raise HTTPException(status_code=401)
+        return {"owner": "project"}
+
+    app.mount(prefix, api)
+    return app
+
+
+@pytest.fixture(params=["standalone", "litestar", "fastapi"])
 def api_client(request: pytest.FixtureRequest) -> ClientFactory:
     """Клиент с базовым адресом API независимо от адреса подключения."""
     mode = request.param
@@ -24,40 +51,21 @@ def api_client(request: pytest.FixtureRequest) -> ClientFactory:
     @asynccontextmanager
     async def client(api: Litestar) -> AsyncIterator[AsyncClient]:
         prefix = ""
-        app = api
-        owner = api
-        if mode != "standalone":
-
-            @get("/project")
-            async def project(request: Request[Any, Any, Any]) -> dict[str, str]:
-                if request.headers.get("x-project-token") != "project-key":
-                    raise NotAuthorizedException()
-                return {"owner": "project"}
-
-            if mode == "litestar":
-                prefix = "/internal/accounts"
-                mount = asgi(prefix, is_mount=True, copy_scope=True)(api.__call__)
-                app = Litestar([project, mount], logging_config=None)
-                owner = app
-            else:
-                prefix = "/tools/identity"
-                parent = Litestar([project], logging_config=None)
-                owner = parent
-
-                async def starlette_mount(scope: Scope, receive: Receive, send: Send) -> None:
-                    # Mount дописывает префикс в root_path, сохраняя полный path.
-                    root_path = scope.get("root_path", "")
-                    mounted_at = root_path + prefix
-                    if scope["type"] == "http" and scope["path"].startswith(mounted_at + "/"):
-                        await api({**scope, "root_path": mounted_at}, receive, send)
-                    else:
-                        await parent(scope, receive, send)
-
-                app = starlette_mount
+        app: Any = api
+        lifespan: AbstractAsyncContextManager[Any] = api.lifespan()
+        if mode == "litestar":
+            prefix = "/internal/accounts"
+            app = _litestar_project(api, prefix)
+            lifespan = app.lifespan()
+        elif mode == "fastapi":
+            prefix = "/tools/identity"
+            app = _fastapi_project(api, prefix)
+            # FastAPI не запускает подключённые приложения, поэтому жизненный цикл только проекта.
+            lifespan = app.router.lifespan_context(app)
 
         # Запросы и фикстуры PostgreSQL работают в одном цикле asyncio.
         async with (
-            owner.lifespan(),
+            lifespan,
             AsyncClient(
                 transport=ASGITransport(app),
                 base_url=f"http://testserver.local{prefix}/",

@@ -55,6 +55,7 @@ dev = [
     "mypy>=1.11",
     "pytest-timeout>=2.4.0",
     "import-linter>=2.1",
+    "fastapi>=0.115",
 ]
 
 [build-system]
