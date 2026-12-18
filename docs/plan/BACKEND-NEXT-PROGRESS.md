@@ -56,7 +56,7 @@
 | BN4.8 | Фильтр и числа по стране прокси | BN4.1, BN2.5 | done | 60de8c3 |  |
 | BN4.9 | Ручки: прокси, группы, импорт, правила, расчёт, замена | BN4.6, BN4.7, BN2.2 | todo |  |  |
 | BN5.1 | Журнал изменений: миграция, правила записи, `patch`, `increment`, `lease.data` | BN1.6 | done | 1f09a19 |  |
-| BN5.2 | История профиля и импорта, чтение, очистка, `init-history` | BN5.1, BN3.1 | todo |  |  |
+| BN5.2 | История профиля и импорта, чтение, очистка, `init-history` | BN5.1, BN3.1 | done | b1f9f0f |  |
 | BN5.3 | Гонки и замер цены записи | BN5.2 | todo |  |  |
 | BN5.4 | Итоги по полям с группировкой | BN1.7 | done | 780fc78 |  |
 | BN5.5 | Почасовые приросты и остатки | BN5.1 | todo |  |  |
@@ -71,7 +71,7 @@
 | BN7.4 | `upgrade.md`, `CHANGELOG.md`, руководства | BN7.3 | todo |  |  |
 | BN7.5 | Слияние в `master`, `2.0.0b1`, затем `2.0.0` | BN7.4 | todo |  |  |
 
-**Итого:** 36 / 50 done
+**Итого:** 37 / 50 done
 
 ## Журнал сессий
 2026-12-17 · BN0.1 · done · ветка next от 1.0.0a13, документы фич в репозитории · дальше BN0.2
@@ -111,3 +111,4 @@
 2026-12-18 · BN5.1 · done · ih_field_changes (0054), patch, increment, lease.data, гонки CF-R01–R05, R07
 2026-12-18 · BN7.1 · done · тесты в четырёх вариантах подключения с настоящим FastAPI, examples/fastapi_project, раздел в руководстве
 2026-12-18 · BN6.2 · done · identity_hub.geo (extra geo, maxminddb), скачивание и замена с проверкой, assign_countries, раздел HTTP geo; исправлен IPv6 в URL прокси
+2026-12-18 · BN5.2 · done · журнал профиля и атрибутов, fields.history, hub.read.field_changes, Retention.field_changes, init-history
