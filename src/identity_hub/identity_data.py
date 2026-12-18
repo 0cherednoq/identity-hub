@@ -11,6 +11,7 @@ from uuid import UUID
 
 from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
+from pydantic.fields import FieldInfo as ModelFieldInfo
 from pydantic_core import PydanticUndefined, to_jsonable_python
 
 from identity_hub._space import SpaceBase
@@ -217,7 +218,7 @@ class IdentityDataMixin(SpaceBase):
             row = await tx.lock_data(identity_id, namespace)
             current_version = row.version if row is not None else None
             replacing = isinstance(value, BaseModel)
-            if (replacing or expected_version is not None) and expected_version != current_version:
+            if not replacing and expected_version is not None and expected_version != current_version:
                 raise ConcurrentModification("identity_data", f"{identity_id}/{namespace}", expected_version)
 
             if isinstance(value, BaseModel):
@@ -237,12 +238,24 @@ class IdentityDataMixin(SpaceBase):
                     )
                 raw = payload_input(declared.model, row.data) if row is not None else {}
                 if increment:
+                    if row is None:
+                        try:
+                            raw = declared.model.model_construct().model_dump(round_trip=True)
+                        except (KeyError, ValueError):
+                            raise ValidationFailed(
+                                f"increment: {namespace}: начальные значения неизвестны"
+                            ) from None
                     value, baselines = _increment_patch(declared.model, fields, raw, value)
                 merged = _merge_patch(declared.model, raw, value)
                 model = validate_model(declared.model, merged, f"identity_data.{namespace}")
 
             data = model_payload(model)
             validate_json_payload(data, f"identity_data.{namespace}")
+            if replacing and expected_version != current_version:
+                raise ConcurrentModification("identity_data", f"{identity_id}/{namespace}", expected_version)
+            for field in fields:
+                if field.key in baselines and numeric_value(_at_path(data, field.path)) is None:
+                    raise ValidationFailed(f"increment: {field.key}: результат неизвестен")
             historical = tuple(field for field in fields if field.history)
             changes: list[FieldChange] = []
             if declared is not None and historical:
@@ -347,9 +360,14 @@ def _merge_patch(
     for name, value in patch.items():
         if name not in model.model_fields:
             raise ValidationFailed(f"identity_data: неизвестное поле {name}")
-        annotation, _ = field_annotation(model.model_fields[name].annotation)
+        field = model.model_fields[name]
+        annotation, _ = field_annotation(field.annotation)
         if isinstance(annotation, type) and issubclass(annotation, BaseModel) and isinstance(value, Mapping):
             previous = current.get(name)
+            if previous is None:
+                previous = _model_default(field, result)
+                if isinstance(previous, BaseModel):
+                    previous = previous.model_dump(round_trip=True)
             value = _merge_patch(annotation, previous if isinstance(previous, Mapping) else {}, value)
         result[name] = value
     return result
@@ -357,9 +375,12 @@ def _merge_patch(
 
 def _at_path(value: Any, path: tuple[str, ...]) -> Any:
     for name in path:
-        if not isinstance(value, Mapping):
+        if isinstance(value, BaseModel):
+            value = getattr(value, name, None)
+        elif isinstance(value, Mapping):
+            value = value.get(name)
+        else:
             return None
-        value = value.get(name)
     return value
 
 
@@ -377,15 +398,9 @@ def _explicit(value: Any, path: tuple[str, ...]) -> bool:
 def _default_value(model: type[BaseModel], path: tuple[str, ...], previous: Mapping[str, Any]) -> Any:
     for index, name in enumerate(path):
         field = model.model_fields[name]
-        default = field.default
-        if field.default_factory is not None:
-            default = (
-                field.get_default(call_default_factory=True, validated_data=dict(previous))
-                if getattr(field, "default_factory_takes_validated_data", False)
-                else field.get_default(call_default_factory=True)
-            )
+        default = _model_default(field, previous)
         if default is not PydanticUndefined and default is not None:
-            return _at_path(to_jsonable_python(default), path[index + 1 :])
+            return to_jsonable_python(_at_path(default, path[index + 1 :]))
         annotation, _ = field_annotation(field.annotation)
         if not isinstance(annotation, type) or not issubclass(annotation, BaseModel):
             return None
@@ -395,12 +410,22 @@ def _default_value(model: type[BaseModel], path: tuple[str, ...], previous: Mapp
     return None
 
 
+def _model_default(field: ModelFieldInfo, previous: Mapping[str, Any]) -> Any:
+    if field.default_factory is None:
+        return field.default
+    if getattr(field, "default_factory_takes_validated_data", False):
+        return field.get_default(call_default_factory=True, validated_data=dict(previous))
+    return field.get_default(call_default_factory=True)
+
+
 def _decimal_key(value: Decimal) -> str:
     """Каноническая запись прибавки без округления и незначащих нулей."""
     if not value:
         return "0"
-    text = format(value, "f")
-    return text.rstrip("0").rstrip(".") if "." in text else text
+    sign, digits, exponent = value.as_tuple()
+    coefficient = "".join(map(str, digits))
+    trimmed = coefficient.rstrip("0")
+    return f"{'-' if sign else ''}{trimmed}e{int(exponent) + len(coefficient) - len(trimmed)}"
 
 
 def _increment_patch(
@@ -459,8 +484,6 @@ async def _calculate_changes(
         has_history = field.key in existing
         if field.key in baselines:
             baseline = baselines[field.key]
-            if after is None:
-                raise ValidationFailed(f"increment: {field.key}: результат неизвестен")
             if not has_history or before is None:
                 changes.append(
                     FieldChange(

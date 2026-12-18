@@ -17,7 +17,7 @@ class Details(BaseModel):
 class Wallet(BaseModel):
     coins: Annotated[int, DataField("Монеты", history=True), Field(ge=0)] = 0
     balance: Annotated[Decimal, DataField("Баланс", history=True)] = Decimal("0.00")
-    details: Details = Field(default_factory=Details)
+    details: Details = Field(default_factory=lambda: Details(label="default"))
     count: int = 0
     optional: Annotated[int | None, DataField("Остаток", history=True)] = None
     secret: Annotated[SecretStr, DataField("Секрет", history=True)] = SecretStr("hidden")

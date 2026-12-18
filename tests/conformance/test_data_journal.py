@@ -5,6 +5,7 @@ from decimal import Decimal
 from uuid import UUID
 
 import pytest
+from pydantic import SecretBytes, SecretStr
 from sqlalchemy import func, update
 from tests.fixtures.data_journal import BALANCE, COINS, NAMESPACE, Details, Wallet, create_wallet
 
@@ -151,7 +152,7 @@ async def test_increment_multiple_fields(space: SpaceHandle, wallet_id: UUID) ->
     record = await space.data.load(wallet_id, NAMESPACE, Wallet)
     assert record is not None and record.version == 2
     assert record.value.coins == 3 and record.value.balance == Decimal("0.020")
-    assert record.value.details.level == 1 and record.value.count == 3
+    assert record.value.details == Details(level=1, label="default") and record.value.count == 3
     async with space._tx() as tx:
         for field, baseline, deltas in (
             (COINS, 0, [-2, 5]),
@@ -188,6 +189,54 @@ async def test_increment_baseline_existing_document(space: SpaceHandle, wallet_i
             ("change", 2, 2),
             ("initial", 0, None),
         ]
+
+
+async def test_undeclared_data_keeps_old_contract(space: SpaceHandle, wallet_id: UUID) -> None:
+    await space.data.save(
+        wallet_id, "legacy.wallet", Wallet(coins=3), expected_version=None, schema_version=7
+    )
+    await space.data.save(wallet_id, "legacy.wallet", Wallet(coins=4), expected_version=1, schema_version=7)
+    record = await space.data.load(wallet_id, "legacy.wallet", Wallet, schema_version=7)
+    assert record is not None and (record.version, record.value.coins) == (2, 4)
+    async with space._tx() as tx:
+        assert await tx.list_field_changes(wallet_id, "data.legacy.wallet.coins") == []
+
+
+async def test_declared_save_checks_schema_and_records_changes(space: SpaceHandle, wallet_id: UUID) -> None:
+    await space.data.save(
+        wallet_id,
+        NAMESPACE,
+        Wallet(coins=4, secret=SecretStr("first"), secret_bytes=SecretBytes(b"first")),
+        expected_version=None,
+        actor="import",
+    )
+    await space.data.save(
+        wallet_id,
+        NAMESPACE,
+        Wallet(coins=7, secret=SecretStr("second"), secret_bytes=SecretBytes(b"second")),
+        expected_version=1,
+        actor="sync",
+    )
+    with pytest.raises(ValidationFailed):
+        await space.data.save(wallet_id, NAMESPACE, Wallet.model_construct(coins=-1), expected_version=2)
+    async with space._tx() as tx:
+        rows = await tx.list_field_changes(wallet_id, COINS)
+        assert [(r.kind, r.new_num, r.actor) for r in rows] == [
+            ("change", 7, "sync"),
+            ("initial", 4, "import"),
+        ]
+        assert (
+            await tx.fields_with_history(
+                wallet_id,
+                [
+                    "data.farm.wallet.secret",
+                    "data.farm.wallet.secret_bytes",
+                ],
+            )
+            == set()
+        )
+    record = await space.data.load(wallet_id, NAMESPACE, Wallet)
+    assert record is not None and (record.version, record.value.coins) == (2, 7)
 
 
 async def test_multiple_lease_holders_data(space: SpaceHandle, wallet_id: UUID) -> None:

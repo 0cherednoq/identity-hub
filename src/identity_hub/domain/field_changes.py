@@ -27,6 +27,14 @@ class FieldChange:
     lease_id: UUID | None = None
     reason: str | None = None
 
+    def __post_init__(self) -> None:
+        if self.kind not in ("initial", "change", "correction", "removed"):
+            raise ValidationFailed("неизвестный вид изменения поля")
+        if (self.old_num is not None or self.new_num is not None or self.delta is not None) and (
+            self.old_text is not None or self.new_text is not None
+        ):
+            raise ValidationFailed("числовые и текстовые значения изменения несовместимы")
+
 
 def choose_kind(
     old: Any,

@@ -31,6 +31,38 @@ async def test_patch_in_user_transaction(
         assert await tx.list_field_changes(identity_id, COINS) == []
 
 
+async def test_increment_key_in_user_transaction(
+    space: SpaceHandle,
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    identity_id = await create_wallet(space)
+    async with sessionmaker() as user:
+        await user.begin()
+        await space.using(user).data.increment(
+            identity_id,
+            NAMESPACE,
+            {"coins": 3},
+            actor="worker",
+            idempotency_key="rollback",
+        )
+        await user.rollback()
+    # Ключ откатывается вместе с документом и журналом, повтор действительно прибавляет.
+    assert (
+        await space.data.increment(
+            identity_id,
+            NAMESPACE,
+            {"coins": 3},
+            actor="worker",
+            idempotency_key="rollback",
+        )
+        == 1
+    )
+    record = await space.data.load(identity_id, NAMESPACE, Wallet)
+    assert record is not None and record.value.coins == 3
+    async with space._tx() as tx:
+        assert [r.new_num for r in await tx.list_field_changes(identity_id, COINS)] == [3, 0]
+
+
 async def test_cf_r04_parallel_patches(space: SpaceHandle) -> None:
     identity_id = await create_wallet(space)
     async with asyncio.timeout(8):
