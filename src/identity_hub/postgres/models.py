@@ -1291,8 +1291,14 @@ class ServiceViewRecord(IdentityHubBase):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     __table_args__ = (
-        UniqueConstraint(
-            "service", "owner", name="uq_ih_service_views_owner", postgresql_nulls_not_distinct=True
+        # NULLS NOT DISTINCT есть только с PostgreSQL 15, библиотека поддерживает 14.
+        Index("uq_ih_service_views_shared", "service", unique=True, postgresql_where=text("owner IS NULL")),
+        Index(
+            "uq_ih_service_views_owner",
+            "service",
+            "owner",
+            unique=True,
+            postgresql_where=text("owner IS NOT NULL"),
         ),
         CheckConstraint("revision > 0", name="revision_positive"),
         CheckConstraint("jsonb_typeof(config) = 'object'", name="config_object"),

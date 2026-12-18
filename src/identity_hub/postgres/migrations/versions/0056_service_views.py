@@ -30,12 +30,26 @@ def upgrade() -> None:
             ondelete="CASCADE",
         ),
         sa.PrimaryKeyConstraint("id", name=op.f(f"pk_{_VIEWS}")),
-        # Общий вид хранится с owner NULL: NULL не должен давать второй общий вид.
-        sa.UniqueConstraint(
-            "service", "owner", name=op.f(f"uq_{_VIEWS}_owner"), postgresql_nulls_not_distinct=True
-        ),
         sa.CheckConstraint("revision > 0", name=op.f(f"ck_{_VIEWS}_revision_positive")),
         sa.CheckConstraint("jsonb_typeof(config) = 'object'", name=op.f(f"ck_{_VIEWS}_config_object")),
+        schema=schema,
+    )
+    # Общий вид хранится с owner NULL. NULLS NOT DISTINCT появился только в PostgreSQL 15,
+    # поэтому один общий и по одному личному виду обеспечивают два частичных индекса.
+    op.create_index(
+        f"uq_{_VIEWS}_shared",
+        _VIEWS,
+        ["service"],
+        unique=True,
+        postgresql_where=sa.text("owner IS NULL"),
+        schema=schema,
+    )
+    op.create_index(
+        f"uq_{_VIEWS}_owner",
+        _VIEWS,
+        ["service", "owner"],
+        unique=True,
+        postgresql_where=sa.text("owner IS NOT NULL"),
         schema=schema,
     )
 
