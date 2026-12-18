@@ -63,7 +63,7 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 `hub.read` — публичная read-схема на SQLAlchemy Core (версия `hub.read.version`). Она даёт
 стабильные selectable без секретов и служебных полей: `identities`, `identity_links`, `leases`,
 `lease_history`, `region_states`, `events`, `proxies`, `proxy_bindings`, `proxy_groups`,
-`proxy_allocations`, `credentials`, `sessions`. Read-схема v6 отделяет постоянные пары от
+`proxy_allocations`, `credentials`, `sessions`, `field_changes`. Read-схема v6 отделяет постоянные пары от
 reserved/draining: join с `proxy_bindings` по-прежнему возвращает только закреплённый proxy.
 Для временного использования берите `leases.c.proxy_allocation_id` → `proxy_allocations.c.id`,
 проверяйте space_id и срок canonical lease. Owner lease ID — ссылка, не lease token.
@@ -97,6 +97,11 @@ async with farmers.lease(among=stmt) as lease:                # тот же sele
   по одной на держателя (`D-354`): запросы, рассчитанные на одну строку аренды на аккаунт,
   переводятся на агрегат.
 - Только чтение: изменения — через `space.*`.
+- **Журнал полей.** `field_changes` (`id`, `space_id`, `service`, `identity_id`, `field`,
+  `changed_at`, `kind`, `old_num`, `new_num`, `delta`, `old_text`, `new_text`, `actor`,
+  `lease_id`, `reason`) — изменения полей с `history=True`. Числовые строки переживают удаление
+  аккаунта, поэтому join с `identities` делайте внешним. Таблица добавлена без повышения
+  `READ_SCHEMA_VERSION`.
 - **Связи.** `identity_links` содержит `identity_id`, `role`, `linked_identity_id`,
   `space_id`, `created_at`. Таблица предназначена в том числе для своих join/anti-join;
   её добавление не меняет `READ_SCHEMA_VERSION`, поскольку это совместимое расширение.

@@ -30,7 +30,7 @@ from identity_hub.errors import (
     StorageError,
     ValidationFailed,
 )
-from identity_hub.identities import UNSET, PreparedIdentity, _Unset, prepare_identity
+from identity_hub.identities import UNSET, PreparedIdentity, _Unset, initial_field_changes, prepare_identity
 from identity_hub.service import Service
 from identity_hub.state import DEFAULT_SLOT, Observation, Override
 from identity_hub.store.base import IdentityRow, StoreTx
@@ -458,8 +458,13 @@ class Identities(Namespace):
                 refs = ", ".join(f"{ref.service}:{ref.external_ref}" for ref in skipped)
                 raise AlreadyExists("identity", refs)
             # секреты и связи — после вставки всех строк: связь может вести на соседа по пачке
-            for svc, item in fresh:
+            for _svc, item in fresh:
                 await self._space._write_children_command(tx, item)
+            # первые значения полей с историей — одним запросом на пачку
+            await tx.insert_field_changes_many(
+                initial_field_changes([item for _svc, item in fresh], actor=actor)
+            )
+            for svc, item in fresh:
                 await self._space._emit_registered(tx, svc, item, actor=actor)
             fresh_ids = {item.row.id for _svc, item in fresh}
             created = [

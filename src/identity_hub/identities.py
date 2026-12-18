@@ -21,6 +21,8 @@ from identity_hub.domain.data import (
     validate_model,
     validate_tags,
 )
+from identity_hub.domain.field_changes import document_changes, field_change, is_explicit, value_at
+from identity_hub.domain.fields import FieldInfo
 from identity_hub.domain.fingerprint import value_fingerprint as hash_payload
 from identity_hub.domain.payloads import json_value, model_payload, payload_dict
 from identity_hub.domain.regions import Command, RegionState
@@ -29,9 +31,19 @@ from identity_hub.errors import AlreadyExists, NotFound, ValidationFailed
 from identity_hub.events import EventDraft
 from identity_hub.service import Service
 from identity_hub.state import DEFAULT_SLOT, apply_region_change
-from identity_hub.store.base import IdentityRow, LeaseRow, NewIdentity, SearchFilter, StoreTx
+from identity_hub.store.base import (
+    IdentityFieldChange,
+    IdentityRow,
+    LeaseRow,
+    NewIdentity,
+    SearchFilter,
+    StoreTx,
+)
 
-__all__ = ["IdentitiesMixin", "PreparedIdentity", "RegisterResult"]
+__all__ = ["IdentitiesMixin", "PreparedIdentity", "RegisterResult", "initial_field_changes"]
+
+# Источники аккаунта, чьи поля с `history=True` попадают в журнал.
+_HISTORY_SOURCES = ("profile", "attributes")
 
 
 class _Unset:
@@ -74,6 +86,19 @@ class PreparedIdentity:
     session_fingerprints: dict[str, str]
     links: dict[str, UUID]
     credential_records: tuple[PreparedCredential, ...] = ()
+    # явно переданные значения полей профиля и атрибутов с историей: `initial` при создании
+    history: tuple[tuple[FieldInfo, Any], ...] = ()
+
+
+def initial_field_changes(prepared: Iterable[PreparedIdentity], *, actor: str) -> list[IdentityFieldChange]:
+    """Строки `initial` созданных аккаунтов для записи одним запросом."""
+    return [
+        IdentityFieldChange(item.row.id, item.row.service, change)
+        for item in prepared
+        for field, value in item.history
+        if (change := field_change(field, None, value, explicit=True, has_history=False, actor=actor))
+        is not None
+    ]
 
 
 def prepare_identity(
@@ -121,6 +146,18 @@ def prepare_identity(
     validate_json_payload(attrs, "attributes")
     validate_json_payload(full_profile, "profile")
     validate_json_payload(clean_labels, "labels")
+    history: tuple[tuple[FieldInfo, Any], ...] = ()
+    if _existing is None:
+        documents = {"profile": open_profile, "attributes": attrs}
+        inputs = {"profile": profile, "attributes": attributes}
+        history = tuple(
+            (field, value)
+            for field in service.fields.values()
+            if field.history
+            and field.source in _HISTORY_SOURCES
+            and (value := value_at(documents[field.source], field.path)) is not None
+            and is_explicit(inputs[field.source], field.path)
+        )
 
     creds_payload = None
     credential_fingerprint = None
@@ -192,6 +229,7 @@ def prepare_identity(
         session_fingerprints=session_fingerprints,
         links=link_map,
         credential_records=tuple(records),
+        history=history,
     )
 
 
@@ -269,6 +307,7 @@ class IdentitiesMixin(SpaceBase):
                 )
             return existing
         await self._write_children(tx, prepared, source=ChangeSource.COMMAND)
+        await tx.insert_field_changes_many(initial_field_changes([prepared], actor=actor))
         await self._emit_registered(tx, svc, prepared, actor=actor)
         return RegisterResult(prepared.row.id, created=True)
 
@@ -526,7 +565,7 @@ class IdentitiesMixin(SpaceBase):
             schema = self.hub.service(row.service).attributes
             return {"attributes": model_payload(validate_model(schema, attributes, "attributes"))}
 
-        return await self._mutate(identity_id, actor, mutate)
+        return await self._mutate(identity_id, actor, mutate, explicit={"attributes": attributes})
 
     async def _update_profile(
         self,
@@ -554,7 +593,7 @@ class IdentitiesMixin(SpaceBase):
             open_part = model_payload(model, exclude_none=True)
             return {"profile": open_part}
 
-        return await self._mutate(identity_id, actor, mutate)
+        return await self._mutate(identity_id, actor, mutate, explicit={"profile": changes})
 
     async def _set_note(self, identity_id: UUID, note: str | None, *, actor: str = "system") -> IdentityRow:
         """Свободная заметка из админки (FR-3.5)."""
@@ -602,7 +641,7 @@ class IdentitiesMixin(SpaceBase):
                 values["profile"] = model_payload(model, exclude_none=True)
             return values
 
-        return await self._mutate(identity_id, actor, mutate)
+        return await self._mutate(identity_id, actor, mutate, explicit={"profile": profile_changes or {}})
 
     async def _delete(self, identity_id: UUID, *, actor: str = "system", revoke: bool = False) -> None:
         """Удалить аккаунт. Нельзя, пока на него ссылаются связи (FR-4.2); журналы переживают удаление.
@@ -668,6 +707,8 @@ class IdentitiesMixin(SpaceBase):
         identity_id: UUID,
         actor: str,
         mutate: Callable[[IdentityRow, dict[str, Any]], dict[str, Any]],
+        *,
+        explicit: Mapping[str, Any] | None = None,
     ) -> IdentityRow:
         async with self._tx() as tx:
             # Чтение, слияние в Python и запись — под блокировкой строки: иначе параллельные
@@ -677,7 +718,7 @@ class IdentitiesMixin(SpaceBase):
             await self.hub.resolve_service(row.service)
             profile = dict(row.profile)
             values = mutate(row, profile)
-            return await _write_identity_changes(self, tx, row, values, actor)
+            return await _write_identity_changes(self, tx, row, values, actor, explicit=explicit)
 
 
 async def _write_identity_changes(
@@ -688,8 +729,14 @@ async def _write_identity_changes(
     actor: str,
     *,
     related_fields: Iterable[str] = (),
+    explicit: Mapping[str, Any] | None = None,
 ) -> IdentityRow:
-    """Записать изменения аккаунта под уже взятой блокировкой строки."""
+    """Записать изменения аккаунта под уже взятой блокировкой строки.
+
+    Поля профиля и атрибутов с `history=True` попадают в журнал. `explicit` — то, что передал
+    вызывающий, по источникам (`profile`, `attributes`); без него явным считается значение,
+    которое есть в новом документе.
+    """
     for field in ("profile", "labels", "attributes"):
         if field in values:
             validate_json_payload(values[field], field)
@@ -704,6 +751,7 @@ async def _write_identity_changes(
             service, row.id, row.external_ref, merged["profile"], merged["labels"], merged["note"]
         )
         await tx.update_identity(row.id, values)
+        await _write_field_history(space, tx, row, values, actor, explicit or {})
     data: dict[str, Any] = {"fields": changed}
     for public in ("labels", "tags"):
         if public in fields:
@@ -714,6 +762,44 @@ async def _write_identity_changes(
     updated = await tx.get_identity(row.id)
     assert updated is not None
     return updated
+
+
+async def _write_field_history(
+    space: SpaceBase,
+    tx: StoreTx,
+    row: IdentityRow,
+    values: Mapping[str, Any],
+    actor: str,
+    explicit: Mapping[str, Any],
+) -> None:
+    sources = [
+        source for source in _HISTORY_SOURCES if source in values and values[source] != getattr(row, source)
+    ]
+    if not sources:
+        return
+    service = space.hub.service(row.service)
+    tracked = {
+        source: [field for field in service.fields.values() if field.history and field.source == source]
+        for source in sources
+    }
+    keys = [field.key for fields in tracked.values() for field in fields]
+    if not keys:
+        return
+    existing = await tx.fields_with_history(row.id, keys)
+    changes = [
+        IdentityFieldChange(row.id, row.service, change)
+        for source, fields in tracked.items()
+        for change in document_changes(
+            service.profile if source == "profile" else service.attributes,
+            fields,
+            getattr(row, source),
+            values[source],
+            explicit.get(source, values[source]),
+            existing=existing,
+            actor=actor,
+        )
+    ]
+    await tx.insert_field_changes_many(changes)
 
 
 def _row_values(row: IdentityRow) -> dict[str, Any]:

@@ -125,6 +125,7 @@ class Retention:
     state_snapshots: timedelta = timedelta(days=365)
     metric_batches: timedelta = timedelta(days=7)  # квитанции записи метрик (защита от повтора пачки)
     closed_challenges: timedelta = timedelta(days=30)  # закрытые вопросы платформы
+    field_changes: timedelta = timedelta(days=365)  # журнал полей; последняя строка поля остаётся
 
 
 class IdentityHub:

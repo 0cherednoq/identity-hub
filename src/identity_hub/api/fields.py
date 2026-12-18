@@ -2,14 +2,21 @@
 
 from collections.abc import Sequence
 from dataclasses import replace
+from datetime import datetime
+from typing import Any
+from uuid import UUID
 
 from identity_hub.api._base import Namespace
+from identity_hub.api.identities import Page
 from identity_hub.domain.field_aggregate import SYSTEM_GROUP_COLUMNS, AggregateSpec, FieldAggregate, Measure
+from identity_hub.domain.field_changes import FieldHistoryEntry
 from identity_hub.domain.fields import FieldCatalog
 from identity_hub.domain.profile_query import NUMERIC_KINDS
 from identity_hub.domain.query import SearchQuery, parse_query
 from identity_hub.errors import ValidationFailed
+from identity_hub.field_history import init_history, read_history
 from identity_hub.read.search import AccountSearchOptions
+from identity_hub.service import Service
 
 __all__ = ["Fields"]
 
@@ -22,6 +29,37 @@ class Fields(Namespace):
     async def catalog(self, service: str) -> FieldCatalog:
         """Вернуть каталог текущего объявления сервиса."""
         return (await self._space.hub.resolve_service(service)).fields
+
+    async def history(
+        self,
+        identity_id: UUID,
+        field: str,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        limit: int = 100,
+        after: str | None = None,
+    ) -> Page[FieldHistoryEntry]:
+        """История поля аккаунта от новых записей к старым: `start <= changed_at < end`.
+
+        `field` — ключ каталога с `history=True`, иначе `ValidationFailed`. `limit` — от 1 до 500;
+        `next_cursor` передаётся в `after` следующего вызова, строки с одинаковым временем не
+        теряются. Аккаунт другого пространства — `NotFound`.
+        """
+        items, cursor = await read_history(
+            self._space, identity_id, field, start=start, end=end, limit=limit, after=after
+        )
+        return Page(items, cursor)
+
+    async def init_history(
+        self, service: str | Service[Any, Any], *, batch_size: int = 500, actor: str = "init-history"
+    ) -> int:
+        """Записать текущие значения полей с историей как `initial` и вернуть число строк.
+
+        Для полей, у которых строк ещё нет; значение `None` и умолчание модели пропускаются.
+        Повтор не создаёт дублей, прерванный запуск продолжается. CLI: `identity-hub fields init-history`.
+        """
+        return await init_history(self._space, service, batch_size=batch_size, actor=actor)
 
     async def aggregate(
         self,

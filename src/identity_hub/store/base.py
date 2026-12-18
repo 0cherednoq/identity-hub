@@ -57,6 +57,7 @@ __all__ = [
     "FieldChangeRow",
     "IdempotencyClaim",
     "IdempotencyRequest",
+    "IdentityFieldChange",
     "IdentityRow",
     "ImportItemResult",
     "ImportItemRow",
@@ -420,6 +421,15 @@ class FieldChangeRow(FieldChange):
     service: str
     identity_id: UUID
     changed_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class IdentityFieldChange:
+    """Строка журнала с аккаунтом: пачка разных аккаунтов пишется одним запросом."""
+
+    identity_id: UUID
+    service: str
+    change: FieldChange
 
 
 @dataclass(frozen=True, slots=True)
@@ -1638,18 +1648,51 @@ class StoreTx(ABC):
         """Новая версия или None при конфликте (expected_version=None — только вставка новой строки)."""
 
     @abstractmethod
+    async def load_data_many(self, identity_ids: Sequence[UUID], namespace: str) -> dict[UUID, DataRow]:
+        """Документы неймспейса для нескольких аккаунтов пространства без блокировки."""
+
     async def insert_field_changes(
         self, identity_id: UUID, service: str, changes: Sequence[FieldChange]
     ) -> None:
-        """Добавить строки журнала в текущей транзакции и пространстве."""
+        """Добавить строки журнала одного аккаунта в текущей транзакции и пространстве."""
+        await self.insert_field_changes_many(
+            [IdentityFieldChange(identity_id, service, change) for change in changes]
+        )
 
     @abstractmethod
+    async def insert_field_changes_many(self, changes: Sequence[IdentityFieldChange]) -> None:
+        """Добавить строки журнала разных аккаунтов одним запросом; пустая пачка ничего не делает."""
+
     async def fields_with_history(self, identity_id: UUID, fields: Sequence[str]) -> set[str]:
         """Ключи из переданного набора, для которых уже есть строки журнала."""
+        return {field for _, field in await self.field_history_keys([identity_id], fields)}
 
     @abstractmethod
+    async def field_history_keys(
+        self, identity_ids: Sequence[UUID], fields: Sequence[str]
+    ) -> set[tuple[UUID, str]]:
+        """Пары (аккаунт, ключ поля) из переданных наборов, у которых уже есть строки журнала."""
+
     async def list_field_changes(self, identity_id: UUID, field: str) -> list[FieldChangeRow]:
-        """Строки поля в текущем пространстве, от новых к старым."""
+        """Все строки поля в текущем пространстве, от новых к старым."""
+        return await self.read_field_changes(identity_id, field)
+
+    @abstractmethod
+    async def read_field_changes(
+        self,
+        identity_id: UUID,
+        field: str,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        before: tuple[datetime, int] | None = None,
+        limit: int | None = None,
+    ) -> list[FieldChangeRow]:
+        """Строки поля в пространстве от новых к старым: `start <= changed_at < end`.
+
+        `before` — `(changed_at, id)` последней строки предыдущей страницы: следующая страница
+        начинается строго после неё, поэтому строки с одинаковым временем не теряются.
+        """
 
     # --------------------------------------------------------- связи (P2.6)
 
@@ -2864,8 +2907,9 @@ class Store(ABC):
         Категории: `quota_windows` (завершившиеся окна), `operation_keys` (истёкшие ключи),
         `lease_logs`, `lease_history` (закрытые аренды), `webhook_deliveries`, `notifications`,
         `events`, `import_runs`, `provider_operations` (завершённые), `metric_batches`,
-        `closed_challenges`, `rollup_hours`, `rollup_days`. Срок берётся из `retention` по имени
-        категории; у `webhook_deliveries` и `notifications` общий срок `deliveries`, у
+        `closed_challenges`, `rollup_hours`, `rollup_days`, `field_changes` (журнал полей: последняя
+        строка каждого поля аккаунта остаётся независимо от возраста). Срок берётся из `retention`
+        по имени категории; у `webhook_deliveries` и `notifications` общий срок `deliveries`, у
         `quota_windows` срока нет.
 
         Вместе с событиями удаляются их доставки вебхуков; они входят в счёт `webhook_deliveries`.

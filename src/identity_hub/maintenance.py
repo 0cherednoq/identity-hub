@@ -201,6 +201,7 @@ class Maintenance:
             "closed_challenges": retention.closed_challenges,
             "rollup_hours": retention.rollup_hours,
             "rollup_days": retention.rollup_days,
+            "field_changes": retention.field_changes,
         }
 
     async def _hourly(self) -> MaintenanceReport:
@@ -228,6 +229,7 @@ class Maintenance:
                     "closed_challenges",
                     "rollup_hours",
                     "rollup_days",
+                    "field_changes",
                 }
             ),
             batch_size=self.schedule.cleanup_batch_size,

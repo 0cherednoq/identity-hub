@@ -53,6 +53,7 @@ from identity_hub.dispatch.notifications import (
 from identity_hub.dispatch.webhooks import WebhookPolicy
 from identity_hub.domain.credentials import CredentialInput
 from identity_hub.domain.field_aggregate import AggregateGroup, FieldAggregate, Measure, MeasureResult
+from identity_hub.domain.field_changes import FieldHistoryEntry
 from identity_hub.domain.fields import DataField, DataNamespace, FieldCatalog, FieldInfo
 from identity_hub.domain.verification import VerificationMode, VerificationSpec, VerificationTier
 from identity_hub.enums import (
@@ -271,6 +272,7 @@ __all__ = [
     "Fault",
     "FieldAggregate",
     "FieldCatalog",
+    "FieldHistoryEntry",
     "FieldInfo",
     "FileImporter",
     "FileSecretsProvider",

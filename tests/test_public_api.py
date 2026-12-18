@@ -301,6 +301,25 @@ def test_field_aggregate_types_are_public_and_documented() -> None:
     assert "`space.fields.aggregate(" in guide
 
 
+def test_field_history_is_public_and_documented() -> None:
+    from identity_hub.api.fields import Fields
+
+    assert "FieldHistoryEntry" in identity_hub.__all__
+    assert callable(Fields.history) and callable(Fields.init_history)
+    assert identity_hub.Retention().field_changes == timedelta(days=365)
+    guide = (ROOT / "docs" / "guide" / "api.md").read_text(encoding="utf-8")
+    assert all(
+        name in guide
+        for name in (
+            "`FieldHistoryEntry`",
+            "`space.fields.history(",
+            "`space.fields.init_history(",
+            "`Retention.field_changes`",
+            "`identity-hub fields init-history`",
+        )
+    )
+
+
 def test_account_facets_api_is_public_and_documented() -> None:
     from identity_hub.api.admin import Admin
     from identity_hub.read.search import AccountFacets

@@ -268,6 +268,28 @@ READ_TABLES: Mapping[str, tuple[str, Mapping[str, str]]] = {
             "created_at": "created_at",
         },
     ),
+    # журнал полей с history=True: свои графики и итоги приложения; числовые строки переживают
+    # удаление аккаунта, поэтому join с identities — внешний
+    "field_changes": (
+        "ih_field_changes",
+        {
+            "id": "id",
+            "space_id": "space_id",
+            "service": "service",
+            "identity_id": "identity_id",
+            "field": "field",
+            "changed_at": "changed_at",
+            "kind": "kind",
+            "old_num": "old_num",
+            "new_num": "new_num",
+            "delta": "delta",
+            "old_text": "old_text",
+            "new_text": "new_text",
+            "actor": "actor",
+            "lease_id": "lease_id",
+            "reason": "reason",
+        },
+    ),
 }
 
 
@@ -313,6 +335,7 @@ class ReadSchema:
         self.identity_links: Table = built["identity_links"]
         self.credentials: Table = built["credentials"]
         self.sessions: Table = built["sessions"]
+        self.field_changes: Table = built["field_changes"]
 
     def __repr__(self) -> str:
         return f"ReadSchema(version={self.version}, db_schema={self.db_schema!r})"

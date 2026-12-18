@@ -98,6 +98,17 @@ def _parser() -> argparse.ArgumentParser:
     snapshot_action.add_argument("--purge", action="store_true", help="удалить старые снимки")
     snapshots.add_argument("--before", help="граница ISO 8601 для --purge")
     _yes_argument(snapshots)
+
+    fields = sub.add_parser("fields", help="журнал изменений полей с history=True")
+    _factory_argument(fields)
+    fields_sub = fields.add_subparsers(dest="fields_command")
+    init_history = fields_sub.add_parser(
+        "init-history", help="записать текущие значения полей с историей как initial"
+    )
+    _factory_argument(init_history, inherited=True)
+    init_history.add_argument("--space", help="slug пространства; без него — все пространства")
+    init_history.add_argument("--service", help="имя сервиса; без него — все сервисы с историей полей")
+    init_history.add_argument("--batch-size", type=int, default=500)
     return parser
 
 
@@ -125,6 +136,11 @@ def _check_arguments(args: argparse.Namespace) -> None:
         return
     if command == "doctor" and args.doctor_command == "renormalize" and args.batch_size < 1:
         raise _UsageError("--batch-size должен быть положительным")
+    if command == "fields":
+        if args.fields_command is None:
+            raise _UsageError("укажите команду fields: init-history")
+        if args.batch_size < 1:
+            raise _UsageError("--batch-size должен быть положительным")
     destructive: str | None = None
     if command == "rollups":
         if args.rebuild:
@@ -292,7 +308,31 @@ async def _run(hub: IdentityHub, args: argparse.Namespace) -> int:
             return 0
         print(await hub._state_snapshots.purge(before=args.before))
         return 0
+    if args.command == "fields":
+        return await _init_history(hub, args)
     raise _UsageError("укажите команду")
+
+
+async def _init_history(hub: IdentityHub, args: argparse.Namespace) -> int:
+    """Повторный запуск не пишет дублей и продолжает прерванный: печатает число строк по сервисам."""
+    slugs = [args.space] if args.space else [info.slug for info in await hub.list_spaces()]
+    if args.service:
+        services = [args.service]
+    else:
+        services = [
+            service.name
+            for service in hub.services
+            if any(field.history for field in service.fields.values())
+        ]
+    total = 0
+    for slug in slugs:
+        space = hub.space(slug)
+        for service in services:
+            written = await space.fields.init_history(service, batch_size=args.batch_size)
+            print(f"{slug} {service}: {written}")
+            total += written
+    print(f"written: {total}")
+    return 0
 
 
 async def _renormalize(hub: IdentityHub, args: argparse.Namespace) -> int:

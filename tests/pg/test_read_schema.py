@@ -91,6 +91,11 @@ EXPECTED_COLUMNS = {
         "id", "identity_id", "space_id", "slot", "status", "expires_at", "last_verified_at",
         "last_rejected_at", "reject_code", "revision", "created_at", "updated_at", "revoked_at",
     },
+    # BN5.2: журнал полей с history=True; секретные поля в него не попадают
+    "field_changes": {
+        "id", "space_id", "service", "identity_id", "field", "changed_at", "kind", "old_num",
+        "new_num", "delta", "old_text", "new_text", "actor", "lease_id", "reason",
+    },
 }  # fmt: skip
 
 IDENTITY_V4_TYPES = {

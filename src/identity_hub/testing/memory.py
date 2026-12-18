@@ -34,7 +34,6 @@ from identity_hub.domain.field_aggregate import (
     enum_group_choices,
     measure_result,
 )
-from identity_hub.domain.field_changes import FieldChange
 from identity_hub.domain.fields import FieldInfo
 from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEGACY_FINGERPRINT_VERSION
 from identity_hub.domain.profile_query import (
@@ -101,6 +100,7 @@ from identity_hub.store.base import (
     FieldChangeRow,
     IdempotencyClaim,
     IdempotencyRequest,
+    IdentityFieldChange,
     IdentityRow,
     ImportItemResult,
     ImportItemRow,
@@ -1068,39 +1068,61 @@ class MemoryTx(StoreTx):
         self.state.data[key] = DataRow(deepcopy(data), schema_version, version, self._now)
         return version
 
-    async def insert_field_changes(
-        self, identity_id: UUID, service: str, changes: Sequence[FieldChange]
-    ) -> None:
-        for change in changes:
+    async def load_data_many(self, identity_ids: Sequence[UUID], namespace: str) -> dict[UUID, DataRow]:
+        return {
+            identity_id: row
+            for identity_id in identity_ids
+            if (row := await self.load_data(identity_id, namespace)) is not None
+        }
+
+    async def insert_field_changes_many(self, changes: Sequence[IdentityFieldChange]) -> None:
+        for item in changes:
             change_id = self.state.next_field_change_id
             self.state.field_changes[change_id] = FieldChangeRow(
-                **asdict(change),
+                **asdict(item.change),
                 id=change_id,
                 space_id=self.space.id,
-                identity_id=identity_id,
-                service=service,
+                identity_id=item.identity_id,
+                service=item.service,
                 changed_at=self._now,
             )
             self.state.next_field_change_id += 1
 
-    async def fields_with_history(self, identity_id: UUID, fields: Sequence[str]) -> set[str]:
-        keys = set(fields)
+    async def field_history_keys(
+        self, identity_ids: Sequence[UUID], fields: Sequence[str]
+    ) -> set[tuple[UUID, str]]:
+        accounts, keys = set(identity_ids), set(fields)
         return {
-            row.field
+            (row.identity_id, row.field)
             for row in self.state.field_changes.values()
-            if row.space_id == self.space.id and row.identity_id == identity_id and row.field in keys
+            if row.space_id == self.space.id and row.identity_id in accounts and row.field in keys
         }
 
-    async def list_field_changes(self, identity_id: UUID, field: str) -> list[FieldChangeRow]:
-        return sorted(
+    async def read_field_changes(
+        self,
+        identity_id: UUID,
+        field: str,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        before: tuple[datetime, int] | None = None,
+        limit: int | None = None,
+    ) -> list[FieldChangeRow]:
+        rows = sorted(
             (
                 row
                 for row in self.state.field_changes.values()
-                if row.space_id == self.space.id and row.identity_id == identity_id and row.field == field
+                if row.space_id == self.space.id
+                and row.identity_id == identity_id
+                and row.field == field
+                and (start is None or row.changed_at >= start)
+                and (end is None or row.changed_at < end)
+                and (before is None or (row.changed_at, row.id) < before)
             ),
             key=lambda row: (row.changed_at, row.id),
             reverse=True,
         )
+        return rows if limit is None else rows[:limit]
 
     async def delete_link(self, identity_id: UUID, role: str) -> UUID | None:
         if self._own(identity_id) is None:
@@ -5422,6 +5444,24 @@ class MemoryStore(Store):
                 for rollup_key in rollup_keys:
                     del self._state.rollups[rollup_key]
                 result[name] = len(rollup_keys)
+            if "field_changes" in names:
+                cutoff = now - retention["field_changes"]
+                latest: dict[tuple[UUID, UUID, str], tuple[datetime, int]] = {}
+                for change in self._state.field_changes.values():
+                    field_key = (change.space_id, change.identity_id, change.field)
+                    position = (change.changed_at, change.id)
+                    latest[field_key] = max(latest.get(field_key, position), position)
+                # последняя строка поля остаётся: без неё неизвестен текущий остаток
+                stale = [
+                    change.id
+                    for change in self._state.field_changes.values()
+                    if change.changed_at < cutoff
+                    and (change.changed_at, change.id)
+                    != latest[(change.space_id, change.identity_id, change.field)]
+                ]
+                for change_id in stale:
+                    del self._state.field_changes[change_id]
+                result["field_changes"] = len(stale)
             return result
 
     async def renew_leases(self, tokens: Sequence[UUID], ttl_seconds: float) -> dict[UUID, LeaseRenewal]:

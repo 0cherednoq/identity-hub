@@ -826,4 +826,46 @@ async with pool.lease() as lease:
 Секретные поля и необъявленные неймспейсы исключены из журнала.
 При удалении аккаунта его текстовая история удаляется вместе с ним, числовая история сохраняется.
 
+Поля профиля и атрибутов с `history=True` ведут журнал по тем же правилам. Строки пишут
+`space.identities.create`, `ensure`, `create_many`, `update`, `replace_profile`,
+`replace_attributes` и импорт, в том числе `on_existing="update"`. При создании `initial`
+получают только явно переданные значения, умолчания модели строк не дают. Импорт пишет первые
+значения всей пачки одним запросом.
+
+```python
+class Profile(BaseModel):
+    level: Annotated[int, DataField("Уровень", history=True)] = 0
+    nickname: Annotated[str | None, DataField("Ник", history=True), Field(max_length=64)] = None
+
+page = await space.fields.history(identity_id, "profile.level", limit=50)
+for entry in page.items:
+    print(entry.changed_at, entry.kind, entry.old, entry.new, entry.delta, entry.actor)
+if page.next_cursor:
+    page = await space.fields.history(identity_id, "profile.level", after=page.next_cursor)
+```
+
+`space.fields.history` читает историю одного поля аккаунта от новых записей к старым.
+`start` и `end` ограничивают время (`start <= changed_at < end`), `limit` задаёт размер
+страницы от 1 до 500. Курсор `next_cursor` учитывает и время, и номер строки, поэтому записи
+с одинаковым временем не теряются между страницами. Числовые `old`, `new` и `delta` приходят
+как `Decimal`, остальные значения как строка. Поле без `history=True` или вне каталога даёт
+`ValidationFailed`, аккаунт другого пространства даёт `NotFound`. Для своих отчётов по многим
+аккаунтам журнал доступен в read-схеме как `hub.read.field_changes`.
+
+Журнал хранится `Retention.field_changes`, по умолчанию 365 дней. Ежедневное обслуживание
+удаляет старые строки, но последняя строка каждого поля аккаунта остаётся, чтобы был известен
+текущий остаток.
+
+**Включение истории у существующих данных.** Прошлое не восстановить. После того как поле
+получило `history=True`, один раз запишите текущие значения:
+
+```python
+written = await space.fields.init_history("farm")
+```
+
+или `identity-hub fields init-history` для всех пространств и сервисов
+([командная строка](../cli.md#fields-init-history)). Команда идёт пачками по аккаунтам под их
+блокировкой, пишет `initial` только полям без строк и пропускает `None` и умолчание модели.
+Повторный запуск не создаёт дублей, а прерванный продолжается с места обрыва.
+
 Дальше: [состояния аккаунта](04-states.md).
