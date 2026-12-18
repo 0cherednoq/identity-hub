@@ -48,11 +48,68 @@ def create_app(hub: IdentityHub) -> Litestar:
 Функция `auth(request)` получает запрос Litestar. Подойдёт и обычная функция, и
 `async def`. Верните `Principal` для принятого пользователя или `None` для ответа 401.
 Подключённое приложение использует эту функцию для своих ручек. Вход для ручек проекта
-настраивается в проекте. При подключении к FastAPI или Starlette передайте приложение в
-`mount`. Зависимости FastAPI через `Depends` действуют только на ручках проекта.
+настраивается в проекте. Как подключить API к проекту на FastAPI, описано в разделе
+[FastAPI](#fastapi).
 
 В [запускаемом примере на Litestar](../../examples/litestar_project/README.md) есть своя ручка проекта,
 общий вход по токену и тестовые аккаунты. Пример работает в памяти или с PostgreSQL.
+
+## FastAPI
+
+Приложение из `create_identity_api` подключается к FastAPI через `app.mount`. Ответы, ошибки и
+описание API те же, что у отдельного приложения и внутри Litestar.
+
+```bash
+pip install "identity-hub[litestar]" fastapi
+```
+
+```python
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from identity_hub import IdentityHub
+from identity_hub.web import create_identity_api
+
+
+def create_app(hub: IdentityHub) -> FastAPI:
+    @asynccontextmanager
+    async def run_hub(app: FastAPI):
+        async with hub:
+            await hub.spaces.ensure("main", "Основное")
+            yield
+
+    app = FastAPI(lifespan=run_hub)
+
+    @app.get("/status")
+    def status() -> dict[str, str]:
+        return {"status": "ok"}
+
+    app.mount("/api/identity", create_identity_api(hub=hub, auth=auth))
+    return app
+```
+
+Функция `auth` здесь та же, что в примере выше: она получает запрос Litestar.
+
+Ограничения:
+
+- Litestar ставится как зависимость и в проекте на FastAPI. API Identity Hub написано на нём,
+  отдельный сервер для Litestar не нужен.
+- `Depends` из FastAPI на ручки библиотеки не действует. Пользователя для них определяет только `auth`.
+  Если проект проверяет вход через `Depends`, вынесите проверку в функцию и вызывайте её из обоих мест.
+- Обработчики исключений FastAPI на ручки библиотеки тоже не действуют. Ошибки приходят в формате
+  из раздела [Ошибки](#ошибки). Промежуточные слои проекта, например CORS, оборачивают всё приложение
+  и действуют на подключённое API.
+- FastAPI не запускает подключённые приложения. Хаб запускайте в `lifespan` самого проекта.
+- Описание проекта по адресу `/openapi.json` не содержит ручек Identity Hub. Их описание открывается
+  по адресу `/api/identity/schema`.
+- Префикс сервера за прокси (`uvicorn --root-path /proxy`) поддерживается: API отвечает по адресу
+  `/proxy/api/identity/...`.
+- В строгом режиме mypy сообщает о несовпадении типов в `app.mount`, потому что Litestar и Starlette
+  описывают ASGI по-разному. Во время работы ошибки нет. Строку можно пометить `# type: ignore[arg-type]`.
+
+В [запускаемом примере на FastAPI](../../examples/fastapi_project/README.md) ручка проекта проверяет
+токен через `Depends`, а API Identity Hub использует ту же проверку через `auth`.
 
 ## Права и пространства
 

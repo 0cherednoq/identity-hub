@@ -19,22 +19,22 @@ HTTP_METHODS = {"get", "put", "post", "delete", "options", "head", "patch", "tra
 type Schema = dict[str, Any]
 
 
-def _without_generated_examples(value: Any) -> Any:
+def without_generated_examples(value: Any) -> Any:
     if isinstance(value, dict):
         # Litestar подставляет списки примеров для схем через генератор случайных данных.
         return {
-            key: _without_generated_examples(item)
+            key: without_generated_examples(item)
             for key, item in value.items()
             if not (key == "examples" and isinstance(item, list))
         }
     if isinstance(value, (list, tuple)):
-        return [_without_generated_examples(item) for item in value]
+        return [without_generated_examples(item) for item in value]
     return value
 
 
 def current_openapi() -> Schema:
     app = create_identity_api(hub=IdentityHub(store=MemoryStore()), auth=lambda request: None)
-    return _without_generated_examples(app.openapi_schema.to_schema())
+    return without_generated_examples(app.openapi_schema.to_schema())
 
 
 def load_snapshot() -> Schema:

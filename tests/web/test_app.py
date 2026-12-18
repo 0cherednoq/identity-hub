@@ -4,8 +4,11 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 from litestar import Request, post
 from litestar.params import JSONBody
+from scripts import openapi_snapshot as snapshot
 
 from identity_hub import IdentityHub
 from identity_hub.errors import (
@@ -167,7 +170,7 @@ async def test_openapi(memory_hub, api_client, enabled):
     auth.assert_not_called()
 
 
-@pytest.mark.parametrize("api_client", ["litestar", "starlette"], indirect=True)
+@pytest.mark.parametrize("api_client", ["litestar", "fastapi"], indirect=True)
 async def test_project_route_and_schema_are_separate(memory_hub, api_client):
     def auth(request):
         if request.headers.get("x-identity-token") == "identity-key":
@@ -201,3 +204,28 @@ async def test_project_owns_hub_lifespan(memory_hub, api_client, monkeypatch):
     start.assert_not_called()
     close.assert_not_called()
     await memory_hub.aclose()
+
+
+async def test_openapi_does_not_depend_on_mount(memory_hub, api_client):
+    app = create_identity_api(hub=memory_hub, auth=lambda request: None)
+    async with api_client(app) as client:
+        response = await client.get("/schema/openapi.json")
+    assert response.status_code == 200, response.text
+    # Litestar создаёт примеры случайными, поэтому описание сравнивается без них.
+    assert snapshot.without_generated_examples(response.json()) == snapshot.current_openapi()
+
+
+async def test_fastapi_server_root_path(memory_hub):
+    """Сервер за прокси передаёт свой префикс в root_path, как uvicorn --root-path."""
+    project = FastAPI()
+    project.mount("/api/identity", create_identity_api(hub=memory_hub, auth=lambda request: None))
+    transport = ASGITransport(project, root_path="/proxy")
+    async with AsyncClient(
+        transport=transport, base_url="http://testserver.local/proxy/api/identity/"
+    ) as client:
+        me = await client.get("v1/me")
+        schema = await client.get("schema/openapi.json")
+    assert me.status_code == 401
+    assert me.json()["error"]["code"] == "unauthorized"
+    assert schema.status_code == 200
+    assert "/v1/me" in schema.json()["paths"]
