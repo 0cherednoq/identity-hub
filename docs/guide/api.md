@@ -27,6 +27,15 @@
 `MeasureResult` в порядке запрошенных мер. У меры есть `value`, `with_value` и `invalid`.
 [Операции, ключи групп и пример](02-services.md#итоги-по-полям).
 
+`space.fields.history(identity_id, field, start=None, end=None, limit=100, after=None)` возвращает
+`Page` записей `FieldHistoryEntry` от новых к старым. У записи есть `changed_at`, `kind`, `old`,
+`new`, `delta`, `actor`, `lease_id` и `reason`. Числовые значения приходят как `Decimal`, остальные
+как строка. Поле без `history=True` даёт `ValidationFailed`, аккаунт другого пространства `NotFound`.
+`space.fields.init_history(service, batch_size=500, actor="init-history")` записывает текущие
+значения полей с историей как `initial` и возвращает число строк; то же делает
+`identity-hub fields init-history`. Журнал хранится `Retention.field_changes`.
+[Подробности](03-accounts.md#журнал-изменений).
+
 ## Точка входа
 
 ```mermaid
@@ -68,10 +77,11 @@ Credentials, сессии и другие значения доступов хр
 | `space.verifications` | верификация | `status`, `review`, `requirements.add`, `requirements.resolve` | [Верификация](06-verification.md) |
 | `space.links` | связи identity | `add`, `remove`, `of`, `impact` | [Аккаунты](03-accounts.md#связи-между-аккаунтами) |
 | `space.data` | данные приложения | `load`, `load_declared`, `save` | [Аккаунты](03-accounts.md#свои-данные-домена) |
+| `space.fields` | каталог и журнал полей | `catalog`, `aggregate`, `history`, `init_history` | [Сервисы](02-services.md#итоги-по-полям), [Аккаунты](03-accounts.md#журнал-изменений) |
 | `space.webhooks`, `space.notifications` | доставки | `create`, `create_rule`, `send_test`… | [События](10-events.md) |
 | `space.admin` | read-модели UI | `overview`, `account_page` (`identity_page`), `account_facets`, `lease_dashboard`, `event_page`, `human_queue`… | для админок |
 | `space.analytics` | отчёты | `series`, `funnel`, `cohorts`, `ban_rate`, `utilization`… | для админок |
-| `hub.read` | read-схема Core | `identities`, `identity_links`, `leases`, `lease_history`, `region_states`, `events`, `proxies`, `proxy_bindings`, `credentials`, `sessions` — для join и `among=` | [Интеграция](../integrations.md#read-схема-join-с-таблицами-приложения) |
+| `hub.read` | read-схема Core | `identities`, `identity_links`, `leases`, `lease_history`, `region_states`, `events`, `proxies`, `proxy_bindings`, `credentials`, `sessions`, `field_changes` — для join и `among=` | [Интеграция](../integrations.md#read-схема-join-с-таблицами-приложения) |
 | `space.maintenance` | обслуживание | `expire_challenges`, `expire_verifications`, `reindex_search`, `cleanup_proxy_allocations` | обычно вызывает диспетчер |
 
 ## Контракт хаба
@@ -314,6 +324,7 @@ JSON. Неизвестный ввод завершается `ValidationFailed`;
 | `Retention.events` | 180 дн | хранение событий |
 | `Retention.lease_history` | 90 дн | хранение истории аренд |
 | `Retention.operation_keys` | 7 дн | хранение ключей идемпотентности операций |
+| `Retention.field_changes` | 365 дн | хранение журнала полей; последняя строка поля остаётся |
 | `identities.create_many` | 1000 | записей в одном атомарном вызове |
 | `imports.stage` | 10000 | записей в одном фоновом импорте |
 | `limit` | 500 | наибольшая страница `identities.list`/`search` (прокси — 200) |
