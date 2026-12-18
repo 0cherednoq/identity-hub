@@ -13,7 +13,8 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from identity_hub.enums import AccountStatus
+from identity_hub.enums import AccountStatus, LeaseUnavailableReason
+from identity_hub.errors import LeaseUnavailable, ValidationFailed
 from identity_hub.events import EventDraft
 from identity_hub.proxy_allocator import choose_candidate, lock_identity_proxy_rows, rebind
 from identity_hub.proxy_issuance import accessible, managed, replacement_due, selection_for
@@ -181,6 +182,63 @@ async def replace_down(
         tuple(changes),
         dry_run,
     )
+
+
+async def assign_by_rules(
+    space: SpaceBase,
+    tx: StoreTx,
+    pool: Pool[Any, Any],
+    identity_id: UUID,
+    *,
+    groups: list[str],
+    actor: str,
+    reason: str,
+) -> UUID:
+    """Назначить аккаунту прокси по правилам сервиса, как при выдаче; вернуть id прокси.
+
+    Вызывающий заранее заблокировал аккаунт, его прокси и все прокси групп `groups`
+    (`lock-order.md`). Текущая пара считается занятой; если выбран текущий прокси, пара не
+    меняется и события нет.
+    Мест нет — `LeaseUnavailable` (`no_resource_available`).
+    """
+    policy = pool.proxy_policy
+    if policy is None or policy.sticky is False:
+        raise ValidationFailed(f"сервис {pool.service.name} не закрепляет прокси за аккаунтом")
+    if not groups:
+        raise ValidationFailed(f"у сервиса {pool.service.name} нет доступных групп прокси")
+    if any(
+        allocation.state == "reserved" for allocation in await tx.proxy_allocations(identity_id=identity_id)
+    ):
+        raise ValidationFailed("идёт проверка новой пары аккаунта: дождитесь окончания аренды")
+    selection = selection_for(pool)
+    target = None
+    for name in groups:
+        target = await choose_candidate(tx, name, policy.max_identities, selection)
+        if target is not None:
+            break
+    if target is None:
+        raise LeaseUnavailable(
+            "нет свободного подходящего прокси по правилам сервиса", reason=LeaseUnavailableReason.NO_PROXY
+        )
+    previous, claimed = await rebind(tx, identity_id, target.id)
+    if previous != claimed:
+        await space._emit(
+            tx,
+            EventDraft(
+                "proxy.binding.changed",
+                actor=actor,
+                service=pool.service.name,
+                identity_id=identity_id,
+                proxy_id=claimed,
+                data={
+                    "from_proxy_id": str(previous) if previous else None,
+                    "to_proxy_id": str(claimed),
+                    "reason": reason,
+                    "pool": target.pool,
+                },
+            ),
+        )
+    return claimed
 
 
 async def rules_impact(space: SpaceBase, pool: Pool[Any, Any]) -> ProxyRulesImpact:

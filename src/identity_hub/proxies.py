@@ -448,35 +448,65 @@ class ProxiesMixin(SpaceBase):
         return await self._recheck_batch(due, checker, actor="maintenance", manual=False)
 
     async def _recheck_group(
-        self, group: str, checker: ProxyChecker, *, actor: str, limit: int = 500
+        self,
+        group: str,
+        checker: ProxyChecker,
+        *,
+        actor: str,
+        limit: int = 500,
+        include_alive: bool = False,
     ) -> dict[UUID, str]:
-        """Массовая ручная перепроверка всех недоступных прокси группы, не дожидаясь срока."""
+        """Массовая ручная перепроверка недоступных (или всех) прокси группы, не дожидаясь срока."""
         async with self._tx(own=True) as tx:
             page = await tx.proxy_read_page(limit=limit, before=None, pool=group, status=None, capacity=None)
-        waiting = [row.id for row in page if row.status != ProxyStatus.ALIVE]
-        results = await self._recheck_batch(waiting, checker, actor=actor, manual=True)
+        selected = [row.id for row in page if include_alive or row.status != ProxyStatus.ALIVE]
+        return await self._recheck_selected(selected, checker, actor=actor, include_alive=include_alive)
+
+    async def _recheck_selected(
+        self, proxy_ids: Sequence[UUID], checker: ProxyChecker, *, actor: str, include_alive: bool
+    ) -> dict[UUID, str]:
+        """Ручная перепроверка выбранных прокси: исчезнувший прокси пропускается."""
+        results = await self._recheck_batch(
+            list(proxy_ids), checker, actor=actor, manual=True, include_alive=include_alive
+        )
         # выход из карантина требует двух успешных проверок подряд — как у recheck одного прокси
         again = [proxy_id for proxy_id in results if await self._awaits_confirmation(proxy_id)]
         results.update(await self._recheck_batch(again, checker, actor=actor, manual=True))
         return results
 
     async def _awaits_confirmation(self, proxy_id: UUID) -> bool:
-        return (await self._get_proxy(proxy_id)).pending_observation == ProxyStatus.ALIVE
+        try:
+            return (await self._get_proxy(proxy_id)).pending_observation == ProxyStatus.ALIVE
+        except NotFound:
+            return False  # удалён во время проверки
 
     async def _recheck_batch(
-        self, proxy_ids: list[UUID], checker: ProxyChecker, *, actor: str, manual: bool
+        self,
+        proxy_ids: list[UUID],
+        checker: ProxyChecker,
+        *,
+        actor: str,
+        manual: bool,
+        include_alive: bool = False,
     ) -> dict[UUID, str]:
         """Проверить прокси параллельно и применить исходы.
 
         Сбой чекера и одновременный отказ всех прокси группы не считаются отказом прокси: это
         почти всегда недоступность контрольного адреса или провайдера целиком (R2-F04). Такие
         прокси остаются как есть и проверяются позже; пишется событие `proxy.checker.failed`.
+        `include_alive=True` проверяет и рабочие прокси (ручная проверка выбранных, D-390).
         """
-        rows = [await self._get_proxy(proxy_id) for proxy_id in proxy_ids]
+        rows = []
+        for proxy_id in proxy_ids:
+            try:
+                rows.append(await self._get_proxy(proxy_id))
+            except NotFound:
+                continue  # удалён после отбора
         rows = [
             row
             for row in rows
-            if row.status != ProxyStatus.ALIVE and (manual or (row.enabled and not self._is_pinned(row)))
+            if (include_alive or row.status != ProxyStatus.ALIVE)
+            and (manual or (row.enabled and not self._is_pinned(row)))
         ]
         if not rows:
             return {}
@@ -502,7 +532,12 @@ class ProxiesMixin(SpaceBase):
             if outcome is None or row.pool in outage:
                 reason = "checker_error" if outcome is None else "all_failed"
                 deferred[(row.pool, reason)] = deferred.get((row.pool, reason), 0) + 1
-                statuses[row.id] = await self._defer_check(row)
+                # о рабочем прокси сбой чекера ничего не говорит: дата проверки не меняется
+                statuses[row.id] = (
+                    row.status if row.status == ProxyStatus.ALIVE else await self._defer_check(row)
+                )
+            elif row.status == ProxyStatus.ALIVE:
+                statuses[row.id] = await self._apply_alive_check(row, outcome, actor=actor)
             else:
                 statuses[row.id] = await self._apply_check(row, outcome, actor=actor, manual=manual)
         for (group, reason), count in deferred.items():
@@ -567,6 +602,38 @@ class ProxiesMixin(SpaceBase):
         if outcome is None:
             return await self._defer_check(row)
         return await self._apply_check(row, outcome, actor=actor, manual=manual)
+
+    async def _apply_alive_check(self, row: ProxyRow, ok: bool, *, actor: str) -> str:
+        """Исход ручной проверки рабочего прокси (D-390).
+
+        Успех отмечает дату проверки и сбрасывает счёт ошибок. Отказ — наблюдение карантина сразу:
+        человек сам попросил проверить, порог ошибок операций здесь не нужен. Закреплённый статус
+        не меняется.
+        """
+        policy = self._proxy_health
+        try:
+            async with self._tx(own=True) as tx:
+                current = await self._proxy(tx, row.id)
+                if current.status != row.status:
+                    return current.status  # изменился параллельно
+                now = await tx.now()
+                if ok:
+                    await tx.update_proxy(
+                        row.id,
+                        {"checked_at": now, "error_score": 0.0, "fail_streak": 0, "next_check_at": None},
+                    )
+                    return current.status
+                decision = await self._apply(
+                    tx,
+                    current,
+                    Observation(
+                        ProxyStatus.QUARANTINED, observed_at=now, source=ChangeSource.PROBE, actor=actor
+                    ),
+                    {"checked_at": now, "fail_streak": 1, "next_check_at": now + policy.delay(1)},
+                )
+                return decision.state.state
+        except ConcurrentModification:
+            return (await self._get_proxy(row.id)).status
 
     async def _apply_check(self, row: ProxyRow, ok: bool, *, actor: str, manual: bool) -> str:
         policy = self._proxy_health

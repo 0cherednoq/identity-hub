@@ -82,7 +82,7 @@ Credentials, сессии и другие значения доступов хр
 | `space.imports` | импорт | `run`, `run_files`, `stage`, `get`, `cancel` | [Аккаунты](03-accounts.md#импорт) |
 | `space.secrets` | credentials, сессии | `access_page`, `access`, `describe`, `reveal`, `replace_credentials`, `replace_session`, `verify_credential`, `reject_credential`, `verify_session`, `reject_session` | [Аккаунты](03-accounts.md#секреты) |
 | `space.pools` | пул и аренда | `define` → `Pool.lease()` / `Pool.acquire()`; `revoke`, `revoke_lease` | [Аренда](07-leases.md) |
-| `space.proxies` | прокси | `get`, `list`, `url`, `create`, `ensure`, `create_many`, `replace_credentials`, `move`, `delete`, `report_failure`, `report_success`, `recheck`, `recheck_group`, `recheck_due`, `override`, `rebind` | [Прокси](09-proxies.md) |
+| `space.proxies` | прокси | `get`, `list`, `url`, `create`, `ensure`, `create_many`, `replace_credentials`, `move`, `delete`, `report_failure`, `report_success`, `recheck`, `recheck_group`, `recheck_many`, `recheck_due`, `override`, `rebind`, `assign`, `unbind` и пакетные `*_many` | [Прокси](09-proxies.md) |
 | `space.auth` | вход и сетевой verdict сессии | `verify_session`, `adopt_session`, `login`, `login_many`, `answer_challenge` | [Вход](05-login.md) |
 | `space.sync` | сверка с платформой | `refresh`, `refresh_many` | [Состояния](04-states.md#синхронизация-статусов-с-платформой) |
 | `space.verifications` | верификация | `status`, `review`, `requirements.add`, `requirements.resolve` | [Верификация](06-verification.md) |
@@ -635,6 +635,9 @@ await space.proxies.recheck_due(checker)
 транзакции. Вызов через `using(session)` запрещён. Повтор того же режима не меняет revision и
 не создаёт повторного события. Режим `allocations` конвертирует существующие привязки в ledger
 без увеличения занятой ёмкости; физически переполненная группа не переключается.
+`wait=timedelta(...)` ждёт окончания живых аренд, повторяя попытку каждые 0,2 с; без `wait`
+отказ приходит сразу (`ValidationFailed`). Выдачу на время ожидания стоит остановить: новые
+аренды продолжают выдаваться.
 
 `proxies.rebind(identity_id, proxy_id, actor=..., reason=..., expected_binding_id=None)` — явное
 доверенное назначение администратора. Оно проходит общий allocator; заполненный proxy не меняет
@@ -642,6 +645,8 @@ await space.proxies.recheck_due(checker)
 В режиме allocations используемый proxy удерживает место в draining до завершения аренды.
 `expected_binding_id` защищает новую пару от поздней команды с ID предыдущего назначения;
 несовпадение даёт `ProxyAssignmentConflict(reason="assignment_changed")`.
+`proxies.assign(identity_id, actor=..., reason=...)` выбирает прокси по правилам сервиса, как
+выдача, и назначает его сейчас; возвращает id прокси, нет места — `LeaseUnavailable`.
 `disable(..., unbind=True)` отменяет и резервы выключаемого proxy. Изменение endpoint/credentials
 строгого proxy требует drain. `move` сохраняет режим учёта; для его смены используют configure_group.
 Обычный импорт deferred-сервиса с `ImportRecord.proxy` отклоняется с `confirmation_required`;
@@ -818,10 +823,19 @@ Expiry-счётчик относится к освобождённым врем�
 ### Пакетные команды
 
 Команды над множеством (`identities.activate_many`, `retire_many`, `restore_standing_many`,
-`override_many`, `delete_many`; `proxies.delete_many`, `override_many`, `set_enabled_many`, `rebind_many`) возвращают
+`override_many`, `delete_many`; `proxies.delete_many`, `override_many`, `set_enabled_many`, `rebind_many`,
+`proxies.move_many`, `proxies.update_many`, `proxies.unbind_many`, `proxies.assign_many`) возвращают
 `BatchResult`: `applied` — ключи применённых сущностей, `rejected` — список `BatchRejection`
 (`key`, `code`, `message`). Пачка — одна транзакция, до 1000 ключей; ключи блокируются по
 возрастанию. Параметр `atomic=True` отменяет пачку при первом отказе.
+
+`proxies.update_many(ids, kind=..., country=..., actor=...)` задаёт тип или страну (источник
+`manual`), `set_enabled_many(..., unbind=True)` при выключении отвязывает аккаунты.
+`proxies.recheck_many(ids, checker, actor=...)` проверяет выбранные прокси функцией проекта,
+включая рабочие, и возвращает `RecheckReport`; `recheck_group(..., include_alive=True)` делает
+то же для всей группы. Отбор id прокси по условиям списка для таких команд —
+`admin.proxy_selection(filters=ProxyFilters(...), limit=1000)`: больше `limit` даёт
+`ValidationFailed`.
 
 ### Вход, верификация, связи, данные, секреты, импорт
 

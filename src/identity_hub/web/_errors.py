@@ -13,8 +13,10 @@ from identity_hub.errors import (
     AlreadyExists,
     ConcurrentModification,
     IdempotencyConflict,
+    LeaseUnavailable,
     NotFound,
     OperationNotAllowed,
+    ProxyAssignmentConflict,
     TransitionNotAllowed,
     ValidationFailed,
 )
@@ -27,6 +29,9 @@ _CONFLICTS = (
     IdempotencyConflict,
     OperationNotAllowed,
     TransitionNotAllowed,
+    # Админ назначает прокси: нет места на нём или пара изменилась параллельно.
+    LeaseUnavailable,
+    ProxyAssignmentConflict,
 )
 _HTTP_ERRORS = {
     400: ("bad_request", "Некорректный запрос"),
@@ -36,6 +41,14 @@ _HTTP_ERRORS = {
     405: ("method_not_allowed", "Метод не разрешён"),
     413: ("payload_too_large", "Тело запроса превышает допустимый размер"),
 }
+
+
+class HttpConflict(Exception):
+    """Отказ HTTP-слоя со своим кодом ответа 409, например `proxy_checker_not_configured`."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,7 +114,7 @@ def error_response(_request: Request[Any, Any, Any], exc: Exception) -> Response
         return _error(404, exc.code, str(exc))
     if isinstance(exc, ValidationFailed):
         return _error(422, exc.code, str(exc), details=exc.context["errors"])
-    if isinstance(exc, _CONFLICTS):
+    if isinstance(exc, (*_CONFLICTS, HttpConflict)):
         return _error(409, exc.code, str(exc))
     if isinstance(exc, HTTPException) and 400 <= exc.status_code < 500:
         code, message = _HTTP_ERRORS.get(exc.status_code, ("bad_request", "Некорректный запрос"))

@@ -100,6 +100,11 @@ ADDED_PATHS = {
         "/v1/spaces/{space}/proxies/delete-down",
         "/v1/spaces/{space}/services/{service}/proxy-rules",
         "/v1/spaces/{space}/services/{service}/proxies/replace-down",
+        "/v1/spaces/{space}/proxies/bulk",
+        "/v1/spaces/{space}/proxies/{id}/move",
+        "/v1/spaces/{space}/proxies/{id}/accounts",
+        "/v1/spaces/{space}/proxies/groups/{name}/check",
+        "/v1/spaces/{space}/proxies/groups/{name}/places",
     },
     "fields": {
         "/v1/spaces/{space}/services/{service}/accounts/aggregate",
