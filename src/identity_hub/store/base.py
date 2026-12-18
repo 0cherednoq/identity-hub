@@ -1806,9 +1806,9 @@ class StoreTx(ABC):
     async def check_fence(self, fence: LeaseFence, *, lock: bool = True) -> None:
         """Аренда жива и принадлежит владельцу fence, иначе `LeaseOwnershipLost` (IMP-05, D-212).
 
-        Эксклюзивная: строка `ih_leases` с теми же `lease_id` и `token`, `expires_at > now()` и
-        `fencing_seq == fencing`; разделяемая — открытая история с теми же `lease_id` и `token`.
-        `lock=True` держит строку identity (`FOR NO KEY UPDATE`) до конца транзакции.
+        Строка `ih_leases` с теми же `lease_id` и `token`, живым сроком и
+        `fencing_seq == fencing`. `lock=True` держит строку identity (`FOR NO KEY UPDATE`)
+        до конца транзакции; срок сверяется после получения этой блокировки.
         """
         raise NotImplementedError
 

@@ -53,6 +53,7 @@
 | `lease.operation(kind, key=...)` | строка ключа в `ih_operation_keys`, затем окна квот | п. 0, до identity |
 | `pool.lease(idempotency_key=...)` | строка ключа в `ih_operation_keys` (и на повторе) | п. 0, до выбора кандидата |
 | `secrets.replace_*(idempotency_key=...)` | строка ключа, затем `expected_revision` и identity | п. 0 → п. 1 |
+| `space.data.save/patch/increment`, `lease.data` | ключ increment при наличии → identity (полный fence для аренды) → документ → журнал | п. 0 → п. 1 → п. 6; срок аренды проверяется после захвата identity |
 | Выбор кандидата аренды | строка `ih_identities`, `SKIP LOCKED` | одна строка |
 | Захват аренды с proxy | identity → отсортированные proxy → allocation/binding → lease/history → outbox | reserve и lease ID связываются одной TX; legacy claim использует выбранный ID |
 | Replay аренды | ключ → identity/full fence | исходные proxy/allocation читаются из lease, без выбора новой пары |

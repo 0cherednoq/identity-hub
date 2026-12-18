@@ -365,6 +365,18 @@ def test_data_increment_is_public_and_documented() -> None:
     assert "`space.data.increment`" in guide
 
 
+def test_lease_data_is_public_and_documented() -> None:
+    from identity_hub.api.data import LeaseData
+    from identity_hub.lease import Lease
+
+    assert isinstance(Lease.data, property)
+    assert all(
+        callable(getattr(LeaseData, name)) for name in ("load", "load_declared", "save", "patch", "increment")
+    )
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert "`lease.data`" in guide and "`LeaseData`" in guide
+
+
 def test_import_problem_is_public_and_documented() -> None:
     from identity_hub.importing import ImportProblem
 

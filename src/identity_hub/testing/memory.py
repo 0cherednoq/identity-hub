@@ -1613,7 +1613,7 @@ class MemoryTx(StoreTx):
                 live is not None
                 and live.identity_id == fence.identity_id
                 and live.token == fence.token
-                and live.expires_at > self._now
+                and live.expires_at > self.store.clock.now()
             ):
                 return
         raise LeaseOwnershipLost(

@@ -1,11 +1,14 @@
 """Гонки записи объявленных документов и транзакция вызывающего."""
 
 import asyncio
+from datetime import timedelta
 
 import pytest
+from sqlalchemy import func, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from identity_hub import ConcurrentModification, SpaceHandle
+from identity_hub import ConcurrentModification, LeaseLost, LeaseOwnershipLost, SpaceHandle
+from identity_hub.postgres.models import LeaseRecord
 from tests.fixtures.data_journal import COINS, NAMESPACE, Wallet, create_wallet
 
 pytestmark = pytest.mark.pg
@@ -91,3 +94,49 @@ async def test_cf_r07_duplicate_increment(space: SpaceHandle) -> None:
     assert record is not None and record.value.coins == 3
     async with space._tx() as tx:
         assert [row.kind for row in await tx.list_field_changes(identity_id, COINS)] == ["change", "initial"]
+
+
+async def test_cf_r05_increment_and_revoke(space: SpaceHandle) -> None:
+    identity_id = await create_wallet(space)
+    await space.data.save(identity_id, NAMESPACE, Wallet(coins=1), expected_version=None)
+    lease = await space.pools.define("work", service="wallet", max_holders=3).acquire()
+    async with asyncio.timeout(8):
+        written, revoked = await asyncio.gather(
+            lease.data.increment(NAMESPACE, {"coins": 2}),
+            space.pools.revoke(identity_id, actor="admin", reason="остановка"),
+            return_exceptions=True,
+        )
+    assert revoked is True
+    assert written == 2 or isinstance(written, LeaseLost)
+    record = await space.data.load(identity_id, NAMESPACE, Wallet)
+    assert record is not None
+    async with space._tx() as tx:
+        rows = await tx.list_field_changes(identity_id, COINS)
+    if written == 2:
+        assert record.value.coins == 3 and record.version == 2
+        assert rows[0].lease_id == lease.lease_id and len(rows) == 2
+    else:
+        assert record.value.coins == 1 and record.version == 1 and len(rows) == 1
+
+
+async def test_lease_expires_while_waiting_for_identity(
+    space: SpaceHandle,
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    identity_id = await create_wallet(space)
+    lease = await space.pools.define("work", service="wallet", max_holders=3).acquire()
+    async with asyncio.timeout(8), sessionmaker() as user:
+        await user.begin()
+        async with space.using(user)._tx() as tx:
+            await tx.lock_identities([identity_id])
+        await user.execute(
+            update(LeaseRecord)
+            .where(LeaseRecord.lease_id == lease.lease_id)
+            .values(expires_at=func.clock_timestamp() + timedelta(milliseconds=300))
+        )
+        pending = asyncio.create_task(lease.data.increment(NAMESPACE, {"coins": 1}))
+        await asyncio.sleep(0.4)
+        await user.commit()
+        with pytest.raises(LeaseOwnershipLost):
+            await pending
+    assert await space.data.load(identity_id, NAMESPACE, Wallet) is None

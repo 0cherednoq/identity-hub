@@ -34,7 +34,7 @@ from identity_hub.errors import (
     ValidationFailed,
 )
 from identity_hub.service import Service
-from identity_hub.store.base import DataRow, IdempotencyRequest, StoreTx
+from identity_hub.store.base import DataRow, IdempotencyRequest, LeaseFence, StoreTx
 
 __all__ = ["DataRecord", "IdentityDataMixin"]
 
@@ -49,11 +49,19 @@ class DataRecord[M: BaseModel]:
 
 class IdentityDataMixin(SpaceBase):
     async def _load_data[M: BaseModel](
-        self, identity_id: UUID, namespace: str, schema: type[M], *, schema_version: int | None = None
+        self,
+        identity_id: UUID,
+        namespace: str,
+        schema: type[M],
+        *,
+        schema_version: int | None = None,
+        fence: LeaseFence | None = None,
     ) -> DataRecord[M] | None:
         """Прочитать неймспейс. Другая версия схемы — ValidationFailed (миграция — у пользователя)."""
         check_namespace(namespace)
-        async with self._tx() as tx:
+        async with self._tx(own=fence is not None) as tx:
+            if fence is not None:
+                await tx.check_fence(fence, lock=False)
             identity = await self._identity(tx, identity_id)
             schema_version = await self._data_schema_version(
                 identity.service, namespace, schema, schema_version
@@ -61,9 +69,16 @@ class IdentityDataMixin(SpaceBase):
             row = await tx.load_data(identity_id, namespace)
         return _data_record(namespace, schema, schema_version, row)
 
-    async def _load_declared_data(self, identity_id: UUID) -> dict[str, DataRecord[BaseModel] | None]:
+    async def _load_declared_data(
+        self,
+        identity_id: UUID,
+        *,
+        fence: LeaseFence | None = None,
+    ) -> dict[str, DataRecord[BaseModel] | None]:
         """Прочитать значения всех неймспейсов, объявленных сервисом аккаунта."""
-        async with self._tx() as tx:
+        async with self._tx(own=fence is not None) as tx:
+            if fence is not None:
+                await tx.check_fence(fence, lock=False)
             identity = await self._identity(tx, identity_id)
             try:
                 service = await self.hub._resolve_service(identity.service, include_disabled=True)
@@ -86,6 +101,7 @@ class IdentityDataMixin(SpaceBase):
         expected_version: int | None,
         schema_version: int | None = None,
         actor: str = "system",
+        fence: LeaseFence | None = None,
     ) -> int:
         """Записать неймспейс. `expected_version=None` — создать; иначе — версия из `load_data`.
 
@@ -99,6 +115,7 @@ class IdentityDataMixin(SpaceBase):
             expected_version=expected_version,
             schema_version=schema_version,
             actor=actor,
+            fence=fence,
         )
 
     async def _patch_data(
@@ -111,6 +128,7 @@ class IdentityDataMixin(SpaceBase):
         expected_version: int | None = None,
         correction: bool = False,
         reason: str | None = None,
+        fence: LeaseFence | None = None,
     ) -> int:
         return await self._write_data(
             identity_id,
@@ -120,6 +138,7 @@ class IdentityDataMixin(SpaceBase):
             actor=actor,
             correction=correction,
             reason=reason,
+            fence=fence,
         )
 
     async def _write_data(
@@ -135,11 +154,13 @@ class IdentityDataMixin(SpaceBase):
         reason: str | None = None,
         increment: bool = False,
         idempotency_key: str | None = None,
+        fence: LeaseFence | None = None,
     ) -> int:
         check_namespace(namespace)
         if not actor.strip():
             raise ValidationFailed("actor: требуется имя автора")
-        async with self._tx(checked=idempotency_key is None) as tx:
+        async with self._tx(own=fence is not None, checked=idempotency_key is None) as tx:
+            replay: int | None = None
             if idempotency_key is not None:
                 assert isinstance(value, Mapping)
                 if not idempotency_key or len(idempotency_key) > 256:
@@ -173,8 +194,13 @@ class IdentityDataMixin(SpaceBase):
                         or type(version) is not int
                     ):
                         raise ConcurrentModification("idempotency_key", "increment")
-                    return version
-            await tx.lock_identities([identity_id])
+                    replay = version
+            if fence is None:
+                await tx.lock_identities([identity_id])
+            else:
+                await tx.check_fence(fence)
+            if replay is not None:
+                return replay
             identity = await self._identity(tx, identity_id)
             service = await self._data_service(identity.service)
             declared = _declaration(service, namespace)
@@ -232,6 +258,7 @@ class IdentityDataMixin(SpaceBase):
                     correction=correction,
                     reason=reason,
                     baselines=baselines,
+                    lease_id=fence.lease_id if fence is not None else None,
                 )
             version = await tx.save_data(identity_id, namespace, data, schema_version, current_version)
             if version is None:
@@ -257,6 +284,7 @@ class IdentityDataMixin(SpaceBase):
         *,
         actor: str,
         idempotency_key: str | None = None,
+        fence: LeaseFence | None = None,
     ) -> int:
         if not deltas:
             raise ValidationFailed("increment: требуется хотя бы одно поле")
@@ -275,6 +303,7 @@ class IdentityDataMixin(SpaceBase):
             actor=actor,
             increment=True,
             idempotency_key=idempotency_key,
+            fence=fence,
         )
 
     async def _data_schema_version(
@@ -421,6 +450,7 @@ async def _calculate_changes(
     correction: bool,
     reason: str | None,
     baselines: Mapping[str, Decimal],
+    lease_id: UUID | None,
 ) -> list[FieldChange]:
     existing = await tx.fields_with_history(identity_id, [field.key for field in fields])
     changes = []
@@ -438,6 +468,7 @@ async def _calculate_changes(
                         kind="initial",
                         new_num=baseline,
                         actor=actor,
+                        lease_id=lease_id,
                     )
                 )
             before = baseline
@@ -456,6 +487,7 @@ async def _calculate_changes(
             actor=actor,
             correction=correction,
             reason=reason,
+            lease_id=lease_id,
         )
         if change is not None:
             changes.append(change)

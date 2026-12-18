@@ -1,12 +1,23 @@
 """Запись объявленных документов и атомарность истории на обоих хранилищах."""
 
+from datetime import timedelta
 from decimal import Decimal
 from uuid import UUID
 
 import pytest
+from sqlalchemy import func, update
 from tests.fixtures.data_journal import BALANCE, COINS, NAMESPACE, Details, Wallet, create_wallet
 
-from identity_hub import ConcurrentModification, IdempotencyConflict, SpaceHandle, ValidationFailed
+from identity_hub import (
+    ConcurrentModification,
+    IdempotencyConflict,
+    LeaseLost,
+    LeaseOwnershipLost,
+    SpaceHandle,
+    ValidationFailed,
+)
+from identity_hub.clock import FakeClock
+from identity_hub.postgres.models import LeaseRecord
 
 pytestmark = pytest.mark.conformance
 
@@ -177,3 +188,70 @@ async def test_increment_baseline_existing_document(space: SpaceHandle, wallet_i
             ("change", 2, 2),
             ("initial", 0, None),
         ]
+
+
+async def test_multiple_lease_holders_data(space: SpaceHandle, wallet_id: UUID) -> None:
+    first = await space.pools.define("first", service="wallet", holder="first", max_holders=3).acquire()
+    second = await space.pools.define("second", service="wallet", holder="second", max_holders=3).acquire()
+    assert first.identity_id == second.identity_id == wallet_id
+    assert await first.data.load(NAMESPACE, Wallet) is None
+    assert await first.data.load_declared() == {NAMESPACE: None}
+    assert await first.data.save(NAMESPACE, Wallet(coins=1), expected_version=None) == 1
+    assert await second.data.patch(NAMESPACE, {"coins": 3}) == 2
+    assert await first.data.increment(NAMESPACE, {"coins": 2}, idempotency_key="once") == 3
+    assert await first.data.increment(NAMESPACE, {"coins": 2}, idempotency_key="once") == 3
+    record = await second.data.load(NAMESPACE, Wallet)
+    assert record is not None and record.value.coins == 5
+    assert (await second.data.load_declared())[NAMESPACE] == record
+    assert await space.pools.revoke_lease(first.lease_id, actor="admin", reason="остановка")
+    first._lost = None  # воркер ещё не заметил отзыв, проверку должен выполнить Store
+    with pytest.raises(LeaseOwnershipLost):
+        await first.data.increment(NAMESPACE, {"coins": 2}, idempotency_key="once")
+    assert await second.data.increment(NAMESPACE, {"coins": 1}) == 4
+    await second.release()
+    async with space._tx() as tx:
+        rows = await tx.list_field_changes(wallet_id, COINS)
+        assert [(r.new_num, r.actor, r.lease_id) for r in rows] == [
+            (6, "second", second.lease_id),
+            (5, "first", first.lease_id),
+            (3, "second", second.lease_id),
+            (1, "first", first.lease_id),
+        ]
+
+
+@pytest.mark.parametrize("lost", ["released", "revoked", "expired"])
+async def test_lost_lease_cannot_change_data(
+    space: SpaceHandle,
+    wallet_id: UUID,
+    backend_sessionmaker,
+    lost: str,
+) -> None:
+    lease = await space.pools.define("lost", service="wallet", holder="worker", max_holders=3).acquire()
+    await lease.data.increment(NAMESPACE, {"coins": 1}, idempotency_key="initial")
+    if lost == "released":
+        await lease.release()
+    elif lost == "revoked":
+        assert await space.pools.revoke(wallet_id, actor="admin", reason="остановка")
+        lease._lost = None
+    elif isinstance(space.hub.clock, FakeClock):
+        space.hub.clock.advance(lease.expires_at - space.hub.clock.now() + timedelta(seconds=1))
+        lease._last_ok = space.hub.clock.monotonic()
+    else:
+        async with backend_sessionmaker.begin() as session:
+            await session.execute(
+                update(LeaseRecord)
+                .where(LeaseRecord.lease_id == lease.lease_id)
+                .values(expires_at=func.now() - timedelta(seconds=1))
+            )
+    for command in (
+        lambda: lease.data.save(NAMESPACE, Wallet(coins=20), expected_version=1),
+        lambda: lease.data.patch(NAMESPACE, {"coins": 20}),
+        lambda: lease.data.increment(NAMESPACE, {"coins": 1}, idempotency_key="initial"),
+        lambda: lease.data.increment(NAMESPACE, {"coins": 20}, idempotency_key="new"),
+    ):
+        with pytest.raises(LeaseLost if lost == "released" else LeaseOwnershipLost):
+            await command()
+    record = await space.data.load(wallet_id, NAMESPACE, Wallet)
+    assert record is not None and (record.version, record.value.coins) == (1, 1)
+    async with space._tx() as tx:
+        assert [r.new_num for r in await tx.list_field_changes(wallet_id, COINS)] == [1, 0]

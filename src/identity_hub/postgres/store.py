@@ -2377,7 +2377,7 @@ class PgTx(StoreTx):
                 LEASES.c.lease_id == fence.lease_id,
                 LEASES.c.identity_id == fence.identity_id,
                 LEASES.c.token == fence.token,
-                LEASES.c.expires_at > func.now(),
+                LEASES.c.expires_at > func.statement_timestamp(),
             )
             if (await self.execute(owner)).scalar_one_or_none() is not None:
                 return
