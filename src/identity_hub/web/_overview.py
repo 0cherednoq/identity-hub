@@ -1,10 +1,11 @@
 """Обзор пространства, его пулов и фоновых процессов хаба."""
 
+from datetime import timedelta
 from typing import Annotated, Any
 
-from litestar import Request, Router, get, post
+from litestar import Request, Router, get, patch, post
 from litestar.exceptions import ValidationException
-from litestar.params import FromPath, FromQuery, JSONBody
+from litestar.params import FromPath, FromQuery, JSONBody, QueryParameter
 from pydantic import BaseModel, ConfigDict, Field
 
 from identity_hub import IdentityHub, ProxyPolicy
@@ -14,6 +15,7 @@ from identity_hub.web._errors import error_specs, validation_response
 from identity_hub.web._overview_models import (
     BackgroundSnapshotResponse,
     OverviewSpaceResponse,
+    PoolActivityResponse,
     PoolCapacityResponse,
     SpaceOverviewResponse,
     SpacesMatrixResponse,
@@ -25,6 +27,14 @@ class CreateSpaceRequest(BaseModel):
 
     slug: Annotated[str, Field(min_length=1, max_length=64)]
     title: Annotated[str, Field(max_length=200)] | None = None
+
+
+class UpdateSpaceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: Annotated[str, Field(min_length=1, max_length=200)] | None = None
+    timezone: Annotated[str, Field(min_length=1, max_length=64)] | None = None
+    reason: Annotated[str, Field(min_length=1)] | None = None
 
 
 class PoolProxyRequest(BaseModel):
@@ -64,6 +74,17 @@ def overview_routes(hub: IdentityHub, auth: Auth) -> Router:
             await hub.resolve_service(service)
         return SpaceOverviewResponse.model_validate(await handle.admin.overview(service=service))
 
+    @get("/spaces/{space:str}/overview/pools", responses=read_errors)
+    async def pool_activity(
+        request: Request[Any, Any, Any],
+        space: FromPath[str],
+        days: Annotated[int, QueryParameter(ge=1, le=366)] = 7,
+    ) -> PoolActivityResponse:
+        await require_principal(auth, request, "read", space=space)
+        handle = await hub.spaces.get(space)
+        result = await handle.admin.pool_activity(period=timedelta(days=days))
+        return PoolActivityResponse.model_validate(result)
+
     @post("/spaces/{space:str}/overview/pool-capacity", status_code=200, responses=read_errors)
     async def pool_capacity(
         request: Request[Any, Any, Any], space: FromPath[str], data: JSONBody[PoolCapacityRequest]
@@ -101,6 +122,16 @@ def overview_routes(hub: IdentityHub, auth: Auth) -> Router:
         handle = await hub.spaces.create(data.slug, data.title)
         return OverviewSpaceResponse.model_validate(await handle.ref())
 
+    @patch("/spaces/{space:str}", responses=error_specs(401, 403, 404, 422, 500))
+    async def update_space(
+        request: Request[Any, Any, Any], space: FromPath[str], data: JSONBody[UpdateSpaceRequest]
+    ) -> OverviewSpaceResponse:
+        principal = await require_principal(auth, request, "write", space=space)
+        handle = await hub.spaces.update(
+            space, title=data.title, timezone=data.timezone, actor=principal.name, reason=data.reason
+        )
+        return OverviewSpaceResponse.model_validate(await handle.ref())
+
     @get("/background", responses=error_specs(401, 403, 500))
     async def background_snapshot(request: Request[Any, Any, Any]) -> BackgroundSnapshotResponse:
         principal = await require_principal(auth, request, "read")
@@ -109,7 +140,15 @@ def overview_routes(hub: IdentityHub, auth: Auth) -> Router:
 
     return Router(
         "/v1",
-        route_handlers=[space_overview, pool_capacity, spaces_matrix, create_space, background_snapshot],
+        route_handlers=[
+            space_overview,
+            pool_capacity,
+            spaces_matrix,
+            create_space,
+            background_snapshot,
+            pool_activity,
+            update_space,
+        ],
         tags=["overview"],
         exception_handlers={ValidationException: validation_response},
     )

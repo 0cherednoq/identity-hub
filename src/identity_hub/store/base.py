@@ -63,7 +63,9 @@ __all__ = [
     "ImportRunRow",
     "LeaseCounters",
     "LeaseHistoryRow",
+    "LeaseLogRow",
     "LeaseOptions",
+    "LeasePoolRow",
     "LeaseReadRow",
     "LeaseRenewal",
     "LeaseRow",
@@ -1194,6 +1196,30 @@ class LeaseStatsRow:
 
 
 @dataclass(frozen=True, slots=True)
+class LeaseLogRow:
+    """Запись журнала воркера `ih_lease_logs`; `id` растёт в порядке записи."""
+
+    id: int
+    lease_id: UUID
+    identity_id: UUID
+    ts: datetime
+    level: int
+    message: str
+    fields: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class LeasePoolRow:
+    """Пул и сервис по истории аренд: открытые сейчас, взятые с начала периода, последняя."""
+
+    pool: str
+    service: str
+    active: int
+    acquired: int
+    last_acquired_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class NewWebhookEndpoint:
     id: UUID
     url: str
@@ -2235,6 +2261,22 @@ class StoreTx(ABC):
     async def insert_lease_logs(self, rows: Sequence[dict[str, Any]]) -> None:
         """Пачка записей ih_lease_logs: lease_id, identity_id, ts, level, message, fields."""
 
+    @abstractmethod
+    async def lease_log_page(
+        self,
+        lease_id: UUID,
+        *,
+        limit: int,
+        after: int | None,
+        min_level: int | None,
+        since: datetime | None,
+        until: datetime | None,
+    ) -> list[LeaseLogRow]:
+        """Записи журнала аренды своего пространства по возрастанию `id`, строго после `after`.
+
+        `min_level` — уровень не ниже; `since` и `until` — полуинтервал `[since, until)` по `ts`.
+        """
+
     # --------------------------------------------------------- read-модели (P6.2)
 
     @abstractmethod
@@ -2294,6 +2336,21 @@ class StoreTx(ABC):
         holder: str | None,
     ) -> list[LeaseReadRow]:
         """Stable page ordered by ``(acquired_at, lease_id) DESC``."""
+
+    @abstractmethod
+    async def lease_pool_rows(self, since: datetime) -> list[LeasePoolRow]:
+        """Пулы истории аренд пространства по `(pool, service)`, упорядоченные по ним же.
+
+        Берутся открытые аренды и аренды, взятые или закрытые с `since`; `active` — открытые,
+        `acquired` — взятые с `since`, `last_acquired_at` — последнее взятие среди них.
+        """
+
+    @abstractmethod
+    async def update_space(self, *, title: str | None, timezone: str | None) -> tuple[SpaceRef, SpaceRef]:
+        """Сменить название и часовой пояс пространства транзакции; `None` — не менять.
+
+        Строка блокируется до конца транзакции. Возвращает строку до и после изменения.
+        """
 
     @abstractmethod
     async def identities_page(self, service: str, after: UUID | None, limit: int) -> list[IdentityRow]:

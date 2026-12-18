@@ -37,6 +37,7 @@ ADDED_PATHS = {
         "/v1/spaces/{space}/leases/history",
         "/v1/spaces/{space}/leases/{lease_id}/revoke",
         "/v1/spaces/{space}/leases/accounts/{id}/revoke",
+        "/v1/spaces/{space}/leases/{lease_id}/logs",
     },
     "events": {
         "/v1/spaces/{space}/events",
@@ -67,6 +68,8 @@ ADDED_PATHS = {
         "/v1/spaces/matrix",
         "/v1/spaces/create",
         "/v1/background",
+        "/v1/spaces/{space}/overview/pools",
+        "/v1/spaces/{space}",
     },
     "analytics": {
         "/v1/spaces/{space}/analytics/series",

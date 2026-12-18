@@ -145,6 +145,7 @@ def create_app(hub: IdentityHub) -> FastAPI:
 | `POST /v1/spaces/{space}/imports/runs/{id}/cancel` | Подтверждение запроса на отмену | `imports` |
 | `GET /v1/spaces/{space}/leases` | Активные аренды, окна и срезы сводки | `leases` |
 | `GET /v1/spaces/{space}/leases/history` | Страница истории аренд | `leases` |
+| `GET /v1/spaces/{space}/leases/{lease_id}/logs` | Журнал воркера по аренде | `leases` |
 | `POST /v1/spaces/{space}/leases/{lease_id}/revoke` | Отзыв одной аренды | `leases` |
 | `POST /v1/spaces/{space}/leases/accounts/{id}/revoke` | Отзыв всех аренд аккаунта | `leases` |
 | `GET /v1/spaces/{space}/events` | Страница журнала событий | `events` |
@@ -165,9 +166,11 @@ def create_app(hub: IdentityHub) -> FastAPI:
 | `GET /v1/spaces/{space}/webhooks/deliveries` | Журнал вебхуков | `webhooks` |
 | `POST /v1/spaces/{space}/webhooks/deliveries/{id}/retry` | Повтор доставки вебхука | `webhooks` |
 | `GET /v1/spaces/{space}/overview` | Счётчики пространства и сервисов | `overview` |
+| `GET /v1/spaces/{space}/overview/pools` | Пулы по арендам за период | `overview` |
 | `POST /v1/spaces/{space}/overview/pool-capacity` | Ёмкость пула по переданным условиям | `overview` |
 | `GET /v1/spaces/matrix` | Сводка доступных пространств | `overview` |
 | `POST /v1/spaces/create` | Создание пространства | `overview` |
+| `PATCH /v1/spaces/{space}` | Название и часовой пояс пространства | `overview` |
 | `GET /v1/background` | Снимок фоновых процессов | `overview` |
 | `POST /v1/spaces/{space}/analytics/series` | Временной ряд с группировкой и фильтрами | `analytics` |
 | `GET /v1/spaces/{space}/analytics/funnel` | Воронка | `analytics` |
@@ -397,6 +400,13 @@ UUID перед выполнением. Проверка ожидаемой ре
 Отзыв по UUID аренды возвращает 404, если живой аренды нет. Для существующего аккаунта
 без живых аренд массовый отзыв возвращает `{"revoked": false}`.
 
+Журнал воркера по аренде возвращает `items` и `next_after`. Записи идут в порядке записи;
+передайте `next_after` в `after`, чтобы получить следующую страницу. `limit` от 1 до 200, по
+умолчанию 100. `min_level` принимает числовой уровень `logging` (`30` для `WARNING`), `since`
+и `until` отбирают записи по времени на воркере и требуют часовой пояс. У записи есть `id`,
+`lease_id`, `identity_id`, `ts`, `level`, `level_name`, `message` и `fields`. Аренда другого
+пространства и аренда без записей дают пустой список.
+
 Журнал событий принимает `type`, `group`, `severity`, `service`, `identity_id`, `proxy_id`,
 `lease_id`, `actor`, `occurred_from` и `occurred_to` с часовым поясом. Передайте
 `include_journal=true`, чтобы включить служебные события. Подробности по UUID содержат полные
@@ -444,6 +454,18 @@ UUID перед выполнением. Проверка ожидаемой ре
 Создание пространства принимает `slug` и необязательный `title`. Требуется `write`
 для переданного имени. При успехе ответ 201 содержит `id`, `slug`, `title` и
 `timezone`. Занятое имя возвращает 409.
+
+`PATCH /v1/spaces/{space}` принимает необязательные `title`, `timezone` (имя IANA, например
+`Europe/Moscow`) и `reason`. Требуется `write` для этого пространства. Slug не меняется,
+неизвестный пояс возвращает 422. Ответ 200 содержит `id`, `slug`, `title` и `timezone`.
+Изменение записывает событие `space.updated` с автором из `Principal.name`. Пространства с
+именами `matrix` и `create` этой ручкой не меняются: их пути заняты сводкой и созданием, ответ
+405. Для них используйте `hub.spaces.update`.
+
+`GET /v1/spaces/{space}/overview/pools` принимает `days` от 1 до 366, по умолчанию 7, и
+возвращает `generated_at`, `since` и `pools`. У пула есть `pool`, `service`, `active` (открытые
+аренды сейчас), `acquired` (взятые за период) и `last_acquired_at`. Пулы объявляет код воркеров,
+поэтому пул, по которому за период не было аренд, в списке не виден.
 
 ## Аналитика
 

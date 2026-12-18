@@ -30,8 +30,10 @@ pytestmark = pytest.mark.unit
 
 def test_catalog_covers_spec_and_region_events() -> None:
     # +proxy.secret.revealed (F1.6a), +proxy.checker.failed (F3.7a), +proxy.updated/deleted (F3.7b),
-    # +proxy.disabled/enabled (C1.4a), +identity.diagnostic.started (AR2.2), +proxy.group.configured (PA1.2)
-    assert len([s for s in CATALOG.values() if s.external]) == 56
+    # +proxy.disabled/enabled (C1.4a), +identity.diagnostic.started (AR2.2), +proxy.group.configured (PA1.2),
+    # +space.updated (BN6.4)
+    assert len([s for s in CATALOG.values() if s.external]) == 57
+    assert CATALOG["space.updated"].group == "space"
     assert CATALOG["proxy.binding.policy_reconciled"].group == "proxy"
     assert CATALOG["proxy.group.configured"].group == "proxy"
     assert CATALOG["pool.capacity.ok"].severity is Severity.INFO

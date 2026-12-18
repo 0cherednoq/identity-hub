@@ -8,6 +8,13 @@
 
 ### Added
 
+- BN6.4: чего не хватало экранам админки. `hub.spaces.update(slug, title=..., timezone=...,
+  actor=...)` переименовывает пространство и меняет часовой пояс IANA; slug не меняется,
+  изменение пишет новое событие `space.updated` (группа `space`). `space.admin.lease_logs`
+  читает журнал воркера `ih_lease_logs` одной аренды с курсором `after`, уровнем и временем.
+  `space.admin.pool_activity` перечисляет пулы по живым арендам и истории за период (7 дней по
+  умолчанию). HTTP: `PATCH /v1/spaces/{space}`, `GET /v1/spaces/{space}/leases/{lease_id}/logs`,
+  `GET /v1/spaces/{space}/overview/pools`.
 - BN6.2: страна прокси по скачанной базе IP. Модуль `identity_hub.geo` ставится дополнением
   `identity-hub[geo]` (`maxminddb`) и не входит в ядро. `GeoDatabase` определяет страну по
   файлу MMDB без сети, скачивает DB-IP Lite только явной командой, принимает свой файл и

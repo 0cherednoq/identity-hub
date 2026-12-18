@@ -104,6 +104,7 @@ def _specs() -> dict[str, EventSpec]:
             ("service.definition.enabled", Severity.INFO),
             ("service.definition.disabled", Severity.WARNING),
         ],
+        "space": [("space.updated", Severity.INFO)],
         "admin": [
             ("admin.bulk.executed", Severity.INFO),
             ("admin.accounts.exported", Severity.INFO),

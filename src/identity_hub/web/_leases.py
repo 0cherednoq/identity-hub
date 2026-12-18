@@ -14,7 +14,7 @@ from identity_hub.errors import NotFound
 from identity_hub.read.leases import LeaseFilters, LeaseGroup
 from identity_hub.web._auth import Auth, require_principal
 from identity_hub.web._errors import error_specs, validation_response
-from identity_hub.web._lease_models import LeaseDashboardResponse, LeaseHistoryResponse
+from identity_hub.web._lease_models import LeaseDashboardResponse, LeaseHistoryResponse, LeaseLogPageResponse
 from identity_hub.web._section_models import SectionResponse, before_cursor
 
 
@@ -65,6 +65,24 @@ def leases_routes(hub: IdentityHub, auth: Auth) -> Router:
         )
         return LeaseHistoryResponse.model_validate(result)
 
+    @get("/{lease_id:uuid}/logs", responses=error_specs(401, 403, 404, 422, 500))
+    async def lease_logs(
+        request: Request[Any, Any, Any],
+        space: FromPath[str],
+        lease_id: FromPath[UUID],
+        limit: FromQuery[int] = 100,
+        after: FromQuery[int | None] = None,
+        min_level: FromQuery[int | None] = None,
+        since: FromQuery[datetime | None] = None,
+        until: FromQuery[datetime | None] = None,
+    ) -> LeaseLogPageResponse:
+        await require_principal(auth, request, "read", space=space)
+        handle = await hub.spaces.get(space)
+        result = await handle.admin.lease_logs(
+            lease_id, limit=limit, after=after, min_level=min_level, since=since, until=until
+        )
+        return LeaseLogPageResponse.model_validate(result)
+
     @post("/{lease_id:uuid}/revoke", status_code=200, responses=error_specs(401, 403, 404, 422, 500))
     async def revoke_lease(
         request: Request[Any, Any, Any],
@@ -93,7 +111,7 @@ def leases_routes(hub: IdentityHub, auth: Auth) -> Router:
 
     return Router(
         "/v1/spaces/{space:str}/leases",
-        route_handlers=[lease_dashboard, lease_history, revoke_lease, revoke_account_leases],
+        route_handlers=[lease_dashboard, lease_history, revoke_lease, revoke_account_leases, lease_logs],
         tags=["leases"],
         exception_handlers={ValidationException: validation_response},
     )

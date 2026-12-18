@@ -473,3 +473,22 @@ def test_service_proxy_rules_api_is_public_and_documented() -> None:
     assert callable(Proxies.get_rules) and callable(Proxies.save_rules)
     guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
     assert all(f"`{name}`" in guide for name in (*names, "proxies.get_rules", "proxies.save_rules"))
+
+
+def test_space_update_lease_logs_and_pool_activity_are_public_and_documented() -> None:
+    from identity_hub.api.admin import Admin
+    from identity_hub.hub import Spaces
+    from identity_hub.read.leases import LeaseLogItem, LeaseLogPage
+    from identity_hub.read.overview import PoolActivity, PoolActivityItem
+
+    assert callable(Spaces.update) and callable(Admin.lease_logs) and callable(Admin.pool_activity)
+    assert {"next_after", "items"} <= set(LeaseLogPage.__dataclass_fields__)
+    assert "level_name" in LeaseLogItem.__dataclass_fields__
+    assert {"generated_at", "since", "pools"} <= set(PoolActivity.__dataclass_fields__)
+    assert "last_acquired_at" in PoolActivityItem.__dataclass_fields__
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    names = ("hub.spaces.update", "space.admin.lease_logs", "space.admin.pool_activity")
+    assert all(f"`{name}" in guide for name in names)
+    assert all(
+        f"`{name}" in guide for name in ("LeaseLogPage", "LeaseLogItem", "PoolActivity", "PoolActivityItem")
+    )

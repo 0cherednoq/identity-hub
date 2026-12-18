@@ -108,7 +108,9 @@ from identity_hub.store.base import (
     LeaseCounters,
     LeaseFence,
     LeaseHistoryRow,
+    LeaseLogRow,
     LeaseOptions,
+    LeasePoolRow,
     LeaseReadRow,
     LeaseRenewal,
     LeaseRow,
@@ -284,6 +286,7 @@ class _MemoryState:
     next_lease_order: int = 1
     next_webhook_delivery_id: int = 1
     next_notification_id: int = 1
+    next_lease_log_id: int = 1
 
 
 # Снимок для отката транзакции (R2-P22). Значения разделов — неизменяемые dataclass и кортежи,
@@ -3182,7 +3185,39 @@ class MemoryTx(StoreTx):
         for row in rows:
             identity_id = row.get("identity_id")
             if isinstance(identity_id, UUID) and self._own(identity_id):
-                self.state.lease_logs.append(deepcopy(row) | {"space_id": self.space.id})
+                entry = deepcopy(row) | {"space_id": self.space.id, "id": self.state.next_lease_log_id}
+                self.state.next_lease_log_id += 1
+                self.state.lease_logs.append(entry)
+
+    async def lease_log_page(
+        self,
+        lease_id: UUID,
+        *,
+        limit: int,
+        after: int | None,
+        min_level: int | None,
+        since: datetime | None,
+        until: datetime | None,
+    ) -> list[LeaseLogRow]:
+        rows = [
+            LeaseLogRow(
+                id=row["id"],
+                lease_id=row["lease_id"],
+                identity_id=row["identity_id"],
+                ts=row["ts"],
+                level=row["level"],
+                message=row["message"],
+                fields=deepcopy(row.get("fields") or {}),
+            )
+            for row in self.state.lease_logs
+            if row["lease_id"] == lease_id
+            and row["space_id"] == self.space.id
+            and (after is None or row["id"] > after)
+            and (min_level is None or row["level"] >= min_level)
+            and (since is None or row["ts"] >= since)
+            and (until is None or row["ts"] < until)
+        ]
+        return sorted(rows, key=lambda row: row.id)[:limit]
 
     async def regions_for(self, ids: Sequence[UUID]) -> dict[UUID, list[tuple[str, str, RegionState]]]:
         """I6.2: тот же пакетный контракт, что у PostgreSQL."""
@@ -3507,6 +3542,37 @@ class MemoryTx(StoreTx):
             rows.append(row)
         rows.sort(key=lambda item: (item.acquired_at, item.lease_id), reverse=True)
         return [self._lease_read_row(row) for row in rows[:limit]]
+
+    async def lease_pool_rows(self, since: datetime) -> list[LeasePoolRow]:
+        groups: dict[tuple[str, str], list[LeaseHistoryRow]] = defaultdict(list)
+        for row in self.state.history.values():
+            identity = self._own(row.identity_id)
+            if identity is None or self.state.history_spaces.get(row.lease_id) != self.space.id:
+                continue
+            if row.acquired_at >= since or row.released_at is None or row.released_at >= since:
+                groups[row.pool, identity.service].append(row)
+        return [
+            LeasePoolRow(
+                pool=pool,
+                service=service,
+                active=sum(row.released_at is None for row in rows),
+                acquired=sum(row.acquired_at >= since for row in rows),
+                last_acquired_at=max(row.acquired_at for row in rows),
+            )
+            for (pool, service), rows in sorted(groups.items())
+        ]
+
+    async def update_space(self, *, title: str | None, timezone: str | None) -> tuple[SpaceRef, SpaceRef]:
+        before = self.state.spaces.get(self.space.slug)
+        if before is None or before.id != self.space.id:
+            raise NotFound("space", self.space.slug)
+        after = replace(
+            before,
+            title=before.title if title is None else title,
+            timezone=before.timezone if timezone is None else timezone,
+        )
+        self.state.spaces[self.space.slug] = after
+        return before, after
 
     async def identities_page(self, service: str, after: UUID | None, limit: int) -> list[IdentityRow]:
         rows = [

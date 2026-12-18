@@ -5,6 +5,7 @@ from tests.fixtures.services import FAKE_TG
 from tests.web._sections import READ, WRITE, assert_errors, auth
 
 from identity_hub import IdentityCreate, IdentityHub
+from identity_hub.read.events import EventFilters
 from identity_hub.web import Principal, create_identity_api
 
 BASE = "/v1/spaces/visible/overview"
@@ -98,3 +99,55 @@ async def test_overview(api_client, account_backend):
                 assert payload["generated_at"]
                 webhook = next(item for item in payload["processes"] if item["name"] == "webhooks")
                 assert webhook["backlog"] == backlog
+
+
+async def test_space_update_and_pools(api_client, account_backend):
+    async with IdentityHub(**account_backend, services=[FAKE_TG]) as hub:
+        visible = await hub.spaces.ensure("visible", "Видимое")
+        await hub.spaces.ensure("hidden")
+        await visible.identities.create(
+            IdentityCreate(
+                service=FAKE_TG.name, external_ref="box", lifecycle="ready", session={"auth_key": "k"}
+            ),
+            actor="test",
+        )
+        lease = await visible.pools.define("worker-pool", service=FAKE_TG.name).acquire()
+        api = create_identity_api(hub=hub, auth=auth, include={"overview"})
+        async with api_client(api) as client:
+            pools = BASE + "/pools"
+            await assert_errors(client, "GET", pools, invalid={"params": {"days": 0}})
+            assert (await client.get(pools, headers=READ, params={"days": 367})).status_code == 422
+            response = await client.get(pools, headers=READ, params={"days": 1})
+            assert response.status_code == 200, response.text
+            payload = response.json()
+            assert payload["generated_at"] and payload["since"]
+            (pool,) = payload["pools"]
+            assert pool | {"last_acquired_at": None} == {
+                "pool": "worker-pool",
+                "service": FAKE_TG.name,
+                "active": 1,
+                "acquired": 1,
+                "last_acquired_at": None,
+            }
+
+            url = "/v1/spaces/visible"
+            body = {"title": "Основное", "timezone": "Europe/Moscow", "reason": "переезд"}
+            await assert_errors(client, "PATCH", url, write=True, json=body, invalid={"json": {"title": ""}})
+            for path, status in (("/v1/spaces/hidden", 403), ("/v1/spaces/missing", 404)):
+                assert (await client.patch(path, headers=WRITE, json=body)).status_code == status
+            bad_zone = await client.patch(url, headers=WRITE, json={"timezone": "Mars/Olympus"})
+            assert bad_zone.status_code == 422
+            assert (await client.patch(url, headers=WRITE, json={"slug": "other"})).status_code == 422
+            response = await client.patch(url, headers=WRITE, json=body)
+            assert response.status_code == 200, response.text
+            assert response.json() | {"id": None} == {
+                "id": None,
+                "slug": "visible",
+                "title": "Основное",
+                "timezone": "Europe/Moscow",
+            }
+            overview = await client.get(BASE, headers=READ)
+            assert overview.json()["space"]["title"] == "Основное"
+        page = await visible.admin.event_page(filters=EventFilters(type="space.updated"))
+        assert [(item.actor, item.data["reason"]) for item in page.items] == [("Оператор", "переезд")]
+        await lease.release()

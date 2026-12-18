@@ -98,7 +98,7 @@ async def test_lease_log_rows_are_stored(space: SpaceHandle) -> None:
         )
     await lease.release()
 
-    # чтения логов аренды в API нет: запись видна по чистке, которая возвращает число строк
+    # запись видна и по чистке, которая возвращает число строк
     store = space.hub._store
     assert await store.cleanup_maintenance({"lease_logs": timedelta(days=1)}, frozenset({"lease_logs"})) == {
         "lease_logs": 0

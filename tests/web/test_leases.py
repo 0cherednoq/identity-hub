@@ -1,6 +1,8 @@
 """HTTP-контракт аренд и отзыв отдельно от воркера."""
 
+import logging
 from dataclasses import replace
+from datetime import timedelta
 from uuid import uuid4
 
 from tests.fixtures.services import FAKE_TG
@@ -68,3 +70,55 @@ async def test_leases(api_client, account_backend):
             assert next_page.json()["items"][0]["lease_id"] != item["lease_id"]
             events = await space.admin.event_page(filters=EventFilters(include_journal=True))
             assert {event.actor for event in events.items if event.type == "lease.revoked"} == {"Оператор"}
+
+
+async def test_lease_logs(api_client, account_backend):
+    async with IdentityHub(**account_backend, services=[SERVICE]) as hub:
+        space = await hub.spaces.ensure("visible")
+        await space.identities.create(
+            IdentityCreate(
+                service=SERVICE.name, external_ref="box", lifecycle="ready", session={"auth_key": "k"}
+            ),
+            actor="test",
+        )
+        lease = await space.pools.define("worker-pool", service=SERVICE.name).acquire()
+        async with space._tx(own=True) as tx:
+            start = await tx.now()
+            await tx.insert_lease_logs(
+                [
+                    {
+                        "lease_id": lease.lease_id,
+                        "identity_id": lease.identity_id,
+                        "ts": start + timedelta(seconds=n),
+                        "level": level,
+                        "message": f"шаг {n}",
+                        "fields": {"step": n},
+                    }
+                    for n, level in enumerate([logging.INFO, logging.WARNING, logging.ERROR])
+                ]
+            )
+        url = f"{BASE}/{lease.lease_id}/logs"
+        api = create_identity_api(hub=hub, auth=auth, include={"leases"})
+        async with api_client(api) as client:
+            await assert_errors(client, "GET", url, invalid={"params": {"limit": 0}})
+            assert (
+                await client.get(url, headers=READ, params={"since": "2026-01-01T00:00:00"})
+            ).status_code == 422
+
+            page = await client.get(url, headers=READ, params={"limit": 2})
+            assert page.status_code == 200, page.text
+            payload = page.json()
+            assert [item["message"] for item in payload["items"]] == ["шаг 0", "шаг 1"]
+            assert payload["items"][0]["level_name"] == "INFO"
+            assert payload["items"][0]["fields"] == {"step": 0}
+            assert payload["next_after"] == payload["items"][-1]["id"]
+            rest = await client.get(url, headers=READ, params={"after": payload["next_after"]})
+            assert [item["message"] for item in rest.json()["items"]] == ["шаг 2"]
+            assert rest.json()["next_after"] is None
+
+            params = {"min_level": logging.WARNING, "until": (start + timedelta(seconds=2)).isoformat()}
+            filtered = await client.get(url, headers=READ, params=params)
+            assert [item["message"] for item in filtered.json()["items"]] == ["шаг 1"]
+            other = await client.get(f"{BASE}/{uuid4()}/logs", headers=READ)
+            assert other.json() == {"items": [], "next_after": None}
+        await lease.release()

@@ -1,6 +1,7 @@
 """Модели ответов раздела аренд."""
 
 from datetime import datetime, timedelta
+from typing import Any
 from uuid import UUID
 
 from identity_hub.read.leases import LeaseGroup
@@ -110,3 +111,19 @@ class LeaseHistoryItemResponse(SectionResponse):
 class LeaseHistoryResponse(SectionResponse):
     items: tuple[LeaseHistoryItemResponse, ...]
     next_before: tuple[datetime, UUID] | None
+
+
+class LeaseLogItemResponse(SectionResponse):
+    id: int
+    lease_id: UUID
+    identity_id: UUID
+    ts: datetime
+    level: int
+    level_name: str
+    message: str
+    fields: dict[str, Any]
+
+
+class LeaseLogPageResponse(SectionResponse):
+    items: tuple[LeaseLogItemResponse, ...]
+    next_after: int | None

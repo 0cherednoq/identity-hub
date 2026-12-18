@@ -67,6 +67,20 @@ class SpacesMatrixResponse(SectionResponse):
     service: str | None = None
 
 
+class PoolActivityItemResponse(SectionResponse):
+    pool: str
+    service: str
+    active: int
+    acquired: int
+    last_acquired_at: datetime
+
+
+class PoolActivityResponse(SectionResponse):
+    generated_at: datetime
+    since: datetime
+    pools: tuple[PoolActivityItemResponse, ...]
+
+
 class PoolCapacityResponse(SectionResponse):
     pool: str
     service: str

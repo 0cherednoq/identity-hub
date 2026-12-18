@@ -69,7 +69,7 @@ Credentials, сессии и другие значения доступов хр
 | `space.links` | связи identity | `add`, `remove`, `of`, `impact` | [Аккаунты](03-accounts.md#связи-между-аккаунтами) |
 | `space.data` | данные приложения | `load`, `load_declared`, `save` | [Аккаунты](03-accounts.md#свои-данные-домена) |
 | `space.webhooks`, `space.notifications` | доставки | `create`, `create_rule`, `send_test`… | [События](10-events.md) |
-| `space.admin` | read-модели UI | `overview`, `account_page` (`identity_page`), `account_facets`, `lease_dashboard`, `event_page`, `human_queue`… | для админок |
+| `space.admin` | read-модели UI | `overview`, `account_page` (`identity_page`), `account_facets`, `lease_dashboard`, `lease_logs`, `pool_activity`, `event_page`, `human_queue`… | для админок |
 | `space.analytics` | отчёты | `series`, `funnel`, `cohorts`, `ban_rate`, `utilization`… | для админок |
 | `hub.read` | read-схема Core | `identities`, `identity_links`, `leases`, `lease_history`, `region_states`, `events`, `proxies`, `proxy_bindings`, `credentials`, `sessions` — для join и `among=` | [Интеграция](../integrations.md#read-схема-join-с-таблицами-приложения) |
 | `space.maintenance` | обслуживание | `expire_challenges`, `expire_verifications`, `reindex_search`, `cleanup_proxy_allocations` | обычно вызывает диспетчер |
@@ -88,6 +88,7 @@ Credentials, сессии и другие значения доступов хр
 | `hub.service_definitions` | runtime CRUD: `create`, `ensure`, `get`, `list`, `update`, `enable`, `disable` |
 | `hub.resolve_service(name)` | async resolution runtime definition (`await`) с проверкой enabled и revision-aware кешем |
 | `hub.spaces.create(slug, title)`, `hub.spaces.ensure(slug, title)`, `hub.spaces.get(slug)` | создать пространство (уже есть — `AlreadyExists`), создать при необходимости, найти существующее (`NotFound`) |
+| `hub.spaces.update(slug, title=..., timezone=..., actor=..., reason=None)` | переименовать пространство и сменить часовой пояс IANA; slug не меняется, изменение пишет событие `space.updated` |
 | `hub.space(slug)`, `hub.get_space(slug)` | пространство по slug без обращения к БД; несуществующее — `NotFound` при первой операции (`create=True` — создать); `get_space` возвращает `None` |
 | `hub.list_spaces()`, `hub.spaces_matrix()`, `hub.service_catalog()`, `hub.background_snapshot()` | сводные read-модели по пространствам для админок. У матрицы и фонового снимка `literal_scope=True` трактует `*` как точное имя пространства |
 | `hub.read` | read-схема Core для join и `among=` |
@@ -452,6 +453,20 @@ capacity = await pool.eligible_count(
 `limit` ограничивает отдельно счётчики `free` и `leased`. Если любое значение достигло `limit`,
 результат насыщен и может быть меньше фактического размера парка. `require_quota=True` требует
 `for_operation`, иначе метод бросает `ValidationFailed`.
+
+Журнал воркера и список пулов для админки:
+
+```python
+page = await space.admin.lease_logs(lease_id, min_level=logging.WARNING, after=None, limit=100)
+activity = await space.admin.pool_activity(period=timedelta(days=7))
+```
+
+`space.admin.lease_logs` читает записи `ih_lease_logs` одной аренды и возвращает
+`LeaseLogPage(items, next_after)` из `identity_hub.read.leases`; запись — `LeaseLogItem` с `id`,
+`ts`, `level`, `level_name`, `message` и `fields`. `space.admin.pool_activity` возвращает
+`PoolActivity(generated_at, since, pools)` из `identity_hub.read.overview` с элементами
+`PoolActivityItem`: `pool`, `service`, `active`, `acquired`, `last_acquired_at`. Пул без аренд за
+период в списке не виден.
 
 Подробно — [Аренда](07-leases.md).
 
