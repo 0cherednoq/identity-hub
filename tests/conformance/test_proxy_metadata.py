@@ -112,6 +112,16 @@ async def test_country_priority_reset_and_read_projections(space: SpaceHandle) -
     assert (changed.country, changed.country_source) == ("DE", "proxy_ip")
 
 
+async def test_proxy_overview_filters_by_scheme(space: SpaceHandle) -> None:
+    socks = await space.proxies.create("socks5://gate.example:1080", group="gate")
+    await space.proxies.create("http://gate.example:80", group="gate")
+    overview = await space.admin.proxy_overview(filters=ProxyFilters(scheme="socks5", pool="gate"))
+    assert [card.id for card in overview.items] == [socks.id]
+    assert not (await space.admin.proxy_overview(filters=ProxyFilters(scheme="https"))).items
+    with pytest.raises(ValidationFailed, match="протокол"):
+        await space.admin.proxy_overview(filters=ProxyFilters(scheme="ftp"))
+
+
 async def test_proxy_creation_capacity_defaults(space: SpaceHandle) -> None:
     default = await space.proxies.create("http://gate.example:80", group="gate")
     assert default.max_identities == 3

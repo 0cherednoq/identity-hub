@@ -18,12 +18,8 @@ from identity_hub.geo import (
 )
 from identity_hub.web._auth import Auth, require_principal
 from identity_hub.web._errors import ErrorBody, ErrorResponse, error_specs, validation_response
-from identity_hub.web._geo_models import (
-    GeoInfoResponse,
-    GeoProxyImportResponse,
-    GeoProxyListRequest,
-    GeoUpload,
-)
+from identity_hub.web._geo_models import GeoInfoResponse, GeoUpload
+from identity_hub.web._proxy_models import ProxyImportResponse, ProxyListRequest
 
 _ATTRIBUTION = (
     "Страна определяется по базе DB-IP Lite (https://db-ip.com), лицензия CC BY 4.0 "
@@ -92,7 +88,7 @@ def geo_routes(hub: IdentityHub, auth: Auth, geo: GeoDatabase | None, max_upload
         responses=error_specs(*_POST_ERRORS),
     )
     async def check(
-        request: Request[Any, Any, Any], space: FromPath[str], data: JSONBody[GeoProxyListRequest]
+        request: Request[Any, Any, Any], space: FromPath[str], data: JSONBody[ProxyListRequest]
     ) -> ProxyCheckResult:
         await require_principal(auth, request, "read", space=space)
         handle = await hub.spaces.get(space)
@@ -107,8 +103,8 @@ def geo_routes(hub: IdentityHub, auth: Auth, geo: GeoDatabase | None, max_upload
         responses=error_specs(*_POST_ERRORS),
     )
     async def import_proxies(
-        request: Request[Any, Any, Any], space: FromPath[str], data: JSONBody[GeoProxyListRequest]
-    ) -> GeoProxyImportResponse:
+        request: Request[Any, Any, Any], space: FromPath[str], data: JSONBody[ProxyListRequest]
+    ) -> ProxyImportResponse:
         principal = await require_principal(auth, request, "write", space=space)
         handle = await hub.spaces.get(space)
         result = await handle.proxies.create_many(
@@ -118,7 +114,7 @@ def geo_routes(hub: IdentityHub, auth: Auth, geo: GeoDatabase | None, max_upload
             on_existing="update",
             actor=principal.name,
         )
-        return GeoProxyImportResponse.from_result(result)
+        return ProxyImportResponse.from_result(result)
 
     return Router(
         "/v1",

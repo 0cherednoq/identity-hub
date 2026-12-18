@@ -23,6 +23,7 @@ from identity_hub.web._imports import imports_routes
 from identity_hub.web._leases import leases_routes
 from identity_hub.web._notifications import notifications_routes
 from identity_hub.web._overview import overview_routes
+from identity_hub.web._proxies import proxies_routes
 from identity_hub.web._webhooks import webhooks_routes
 
 _SECTIONS = frozenset(
@@ -37,6 +38,7 @@ _SECTIONS = frozenset(
         "analytics",
         "imports",
         "geo",
+        "proxies",
     }
 )
 
@@ -104,6 +106,8 @@ def create_identity_api(
         routes.append(analytics_routes(hub, auth))
     if "geo" in sections:
         routes.append(geo_routes(hub, auth, geo, max_upload_bytes))
+    if "proxies" in sections:
+        routes.append(proxies_routes(hub, auth))
     return Litestar(
         route_handlers=routes,
         exception_handlers={Exception: error_response},

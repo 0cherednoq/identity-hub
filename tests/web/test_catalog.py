@@ -88,6 +88,19 @@ ADDED_PATHS = {
         "/v1/spaces/{space}/geo/proxies/check",
         "/v1/spaces/{space}/geo/proxies/import",
     },
+    "proxies": {
+        "/v1/spaces/{space}/proxies",
+        "/v1/spaces/{space}/proxies/{id}",
+        "/v1/spaces/{space}/proxies/{id}/enabled",
+        "/v1/spaces/{space}/proxies/{id}/status",
+        "/v1/spaces/{space}/proxies/groups",
+        "/v1/spaces/{space}/proxies/groups/{name}",
+        "/v1/spaces/{space}/proxies/check",
+        "/v1/spaces/{space}/proxies/import",
+        "/v1/spaces/{space}/proxies/delete-down",
+        "/v1/spaces/{space}/services/{service}/proxy-rules",
+        "/v1/spaces/{space}/services/{service}/proxies/replace-down",
+    },
 }
 
 

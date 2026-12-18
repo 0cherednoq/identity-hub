@@ -185,6 +185,17 @@ def create_app(hub: IdentityHub) -> FastAPI:
 | `POST /v1/spaces/{space}/geo/assign` | Страна по базе для прокси пространства | `geo` |
 | `POST /v1/spaces/{space}/geo/proxies/check` | Проверка списка прокси со страной по базе | `geo` |
 | `POST /v1/spaces/{space}/geo/proxies/import` | Запись списка прокси со страной по базе | `geo` |
+| `GET /v1/spaces/{space}/proxies` | Страница прокси с фильтрами и загрузка групп | `proxies` |
+| `GET, PATCH /v1/spaces/{space}/proxies/{id}` | Карточка прокси с паролем и её правка | `proxies` |
+| `POST /v1/spaces/{space}/proxies/{id}/enabled` | Включение или выключение прокси | `proxies` |
+| `POST /v1/spaces/{space}/proxies/{id}/status` | Ручная смена статуса прокси | `proxies` |
+| `GET, POST /v1/spaces/{space}/proxies/groups` | Список и создание групп прокси | `proxies` |
+| `PATCH, DELETE /v1/spaces/{space}/proxies/groups/{name}` | Правка и удаление пустой группы | `proxies` |
+| `POST /v1/spaces/{space}/proxies/check` | Проверка списка прокси без записи | `proxies` |
+| `POST /v1/spaces/{space}/proxies/import` | Запись списка прокси | `proxies` |
+| `POST /v1/spaces/{space}/proxies/delete-down` | Удаление неработающих прокси без аккаунтов | `proxies` |
+| `GET, POST /v1/spaces/{space}/services/{service}/proxy-rules` | Правила прокси сервиса: чтение, расчёт, сохранение | `proxies` |
+| `POST /v1/spaces/{space}/services/{service}/proxies/replace-down` | «Заменить сейчас»: расчёт и выполнение | `proxies` |
 
 По умолчанию включены все разделы. Передайте `include={"catalog"}`, чтобы включить
 только каталог, или `exclude={"catalog"}`, чтобы выключить его. `include=set()`
@@ -479,6 +490,51 @@ UUID перед выполнением. Проверка ожидаемой ре
 `group_by` из `service`, `batch`, `tag`, `proxy_pool`. Для `cohorts` повторяйте
 параметр `offsets` для каждого смещения в днях. `funnel`, `time-to`, `cohorts`,
 `ban-rate` и `utilization` принимают необязательный `service`.
+
+## Прокси
+
+Раздел `proxies` включён по умолчанию. Чтение требует `read`, изменения требуют `write`,
+автор изменений берётся из `Principal.name`. Префикс ниже — `/v1/spaces/{space}`.
+
+- `GET /proxies` принимает фильтры `group`, `status` (`alive`, `quarantined`, `dead`), `kind`,
+  `country`, `scheme` (протокол), `capacity` (`available`, `full`, `unbound`) и `enabled`.
+  Страницы идут от новых к старым: `limit` от 1 до 200, курсор `next_before` передаётся
+  в `before_at` и `before_id`. В ответе `items` без логина и пароля и `groups` с загрузкой
+  каждой группы. У нового прокси `checked_at` равен `null`: его ещё не проверяли.
+- `GET /proxies/{id}` возвращает карточку `proxy`, привязанные аккаунты `bound_identities` и
+  историю привязок `history` (`history_limit`, `history_before_at`, `history_before_id`).
+  Как и пароли аккаунтов, адрес `url` с логином и паролем, `username` и `password` передаются
+  открыто.
+- `PATCH /proxies/{id}` меняет переданные `kind`, `country`, `username`, `password`; `null`
+  очищает значение. Страна из правки получает источник `manual`. Ответ — карточка.
+- `POST /proxies/{id}/enabled` принимает `enabled`. Для выключения нужна `reason`, `unbind: true`
+  отвязывает аккаунты. `POST /proxies/{id}/status` принимает `status`, `reason` и необязательный
+  `pin_for` в секундах или ISO 8601: на этот срок автоматика статус не меняет.
+- `GET /proxies/groups` и `POST /proxies/groups` с `name`, `title`, `access` (список сервисов,
+  `null` для общей группы), `provider_url` и `default_kind`. Ключ `name` постоянный,
+  `PATCH /proxies/groups/{name}` меняет остальные поля. `DELETE` удаляет только пустую группу,
+  иначе 422.
+- `POST /proxies/check` (`read`) и `POST /proxies/import` (`write`) принимают `group`, `items`
+  с `url` и необязательными `kind`, `country`, `country_source` и `max_identities`. Без поля
+  `max_identities` действует прежний общий предел 3, явный `null` создаёт прокси без него.
+  Запись принимает `on_conflict` (`fail` по умолчанию или `skip`) и `on_existing: "update"`:
+  тогда совпавший прокси получает новые пароль, тип и страну. Страна по базе IP здесь не
+  определяется, для этого есть те же ручки в разделе `geo`.
+- `POST /proxies/delete-down` удаляет неработающие прокси без аккаунтов, необязательно только
+  в группе `group`. Ответ содержит `deleted` и `rejected`.
+
+Правила сервиса: `GET /services/{service}/proxy-rules` возвращает `rules`, источник каждого
+блока в `sources`, `revision`, `updated_by` и `updated_at`. Источники `service` и `pool` значат,
+что блок задан в коде: его изменение получает 422. С `impact=true` ответ содержит расчёт
+`impact`: сколько аккаунтов получат и потеряют прокси, сколько будут ждать, скольких прокси
+не хватает. `POST` на тот же адрес принимает `revision`, блоки `rules` и `dry_run`.
+Устаревшая ревизия получает 409 `concurrent_modification`. `dry_run: true` проходит те же
+проверки, ничего не сохраняет и возвращает расчёт. Сохранённые правила общие для сервиса
+во всех пространствах, поэтому сохранение без `dry_run` требует `write` и `spaces=None`.
+
+`POST /services/{service}/proxies/replace-down` с `dry_run: true` показывает, сколько аккаунтов
+с неработающим прокси получат новый (`replaced`) и сколько останутся (`kept`), и сами пары
+`changes`. Без `dry_run` команда выполняет тот же расчёт и записывает его, необязательная `reason` попадает в события.
 
 ## Страна прокси по базе IP
 

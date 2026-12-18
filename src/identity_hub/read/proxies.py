@@ -9,7 +9,7 @@ from uuid import UUID
 
 from identity_hub._space import SpaceBase
 from identity_hub.errors import NotFound, ValidationFailed
-from identity_hub.proxy_metadata import normalize_country, validate_kind
+from identity_hub.proxy_metadata import SCHEMES, normalize_country, validate_kind
 from identity_hub.store.base import (
     ProxyBindingHistoryRow,
     ProxyBoundIdentityRow,
@@ -28,6 +28,7 @@ class ProxyFilters:
     enabled: bool | None = None  # None — все; False — только выключенные оператором
     kind: str | None = None
     country: str | None = None
+    scheme: str | None = None  # протокол: http, socks5 и другие из `SCHEMES`
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,6 +186,8 @@ def _validate(limit: int, filters: ProxyFilters) -> None:
         raise ValidationFailed("неизвестный фильтр capacity")
     if filters.status not in (None, "alive", "quarantined", "dead", "unknown"):
         raise ValidationFailed("неизвестный статус прокси")
+    if filters.scheme is not None and filters.scheme not in SCHEMES:
+        raise ValidationFailed("неизвестный протокол прокси")
 
 
 class ProxyReadMixin(SpaceBase):
@@ -209,6 +212,7 @@ class ProxyReadMixin(SpaceBase):
                 enabled=filters.enabled,
                 kind=filters.kind,
                 country=country,
+                scheme=filters.scheme,
             )
             pools = await tx.proxy_pool_capacities()
         visible = rows[:limit]

@@ -621,8 +621,11 @@ await space.proxies.recheck_group("residential", check, actor="admin")          
 await space.proxies.override(proxy_id, "alive", reason="заменили", actor="admin")       # вручную
 ```
 
-Обзор: `await space.admin.proxy_overview()` — статусы, загрузка, ёмкость пулов;
+Обзор: `await space.admin.proxy_overview()` — статусы, загрузка, ёмкость пулов; `ProxyFilters`
+отбирает по группе, статусу, типу, стране, протоколу (`scheme`), занятости и включению.
 `await space.admin.proxy_detail(proxy_id)` — привязанные аккаунты и история.
+Те же список, карточка, правка, группы, импорт, правила и «Заменить сейчас» доступны по HTTP:
+раздел `proxies` в [HTTP API](web-api.md#прокси).
 
 Для своих списков — read-схема: `hub.read.proxies` (с `bound_count`) и `hub.read.proxy_bindings`
 для join аккаунтов с прокси одним запросом, см. [интеграции](../integrations.md#read-схема-join-с-таблицами-приложения).

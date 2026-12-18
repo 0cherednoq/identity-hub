@@ -2459,6 +2459,7 @@ class MemoryTx(StoreTx):
         enabled: bool | None = None,
         kind: str | None = None,
         country: str | None = None,
+        scheme: str | None = None,
     ) -> list[ProxyReadRow]:
         result = []
         for proxy in self.state.proxies.values():
@@ -2481,6 +2482,8 @@ class MemoryTx(StoreTx):
             if kind is not None and proxy.kind != kind:
                 continue
             if country is not None and proxy.country != country:
+                continue
+            if scheme is not None and proxy.scheme != scheme:
                 continue
             if (
                 capacity == "available"

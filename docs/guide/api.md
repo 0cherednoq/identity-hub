@@ -587,7 +587,7 @@ await space.proxies.recheck_due(checker)
 
 `update` изменяет эти три поля, а также `max_identities`; для очистки поля
 передайте `None`. При изменении адреса прежняя страна сбрасывается. `list` и `ProxyFilters`
-фильтруют по `kind` и `country`. Для неограниченного прокси `max_identities`,
+фильтруют по `kind` и `country`, `ProxyFilters` также по протоколу `scheme`. Для неограниченного прокси `max_identities`,
 `available_capacity` и `capacity_utilization` равны `None`. Ёмкость группы также
 неограниченна, если в ней есть хотя бы один такой прокси.
 
