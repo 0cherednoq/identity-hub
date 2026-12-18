@@ -204,10 +204,14 @@ async def issue(
     reuse = current is not None and (current.issuable or policy.on_proxy_down is None)
     # Срок замены истёк: ищем другой подходящий прокси, а без подходящих остаёмся на прежнем.
     fallback = None
+    rule = pool._proxy_rules.rules.replacement
     if (
         reuse
         and current is not None
-        and replacement_due(current, pool._proxy_rules.rules.replacement, await tx.now())
+        and not current.issuable
+        and rule is not None
+        and rule.after_hours is not None
+        and replacement_due(current, rule, await tx.now())
     ):
         reuse, fallback = False, current
     # Opt-in строгой группы переносит прежнюю legacy-пару через резерв, не присваивая ей новый режим.
