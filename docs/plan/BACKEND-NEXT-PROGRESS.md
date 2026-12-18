@@ -57,7 +57,7 @@
 | BN4.9 | Ручки: прокси, группы, импорт, правила, расчёт, замена | BN4.6, BN4.7, BN2.2 | todo |  |  |
 | BN5.1 | Журнал изменений: миграция, правила записи, `patch`, `increment`, `lease.data` | BN1.6 | done | 1f09a19 |  |
 | BN5.2 | История профиля и импорта, чтение, очистка, `init-history` | BN5.1, BN3.1 | done | b1f9f0f |  |
-| BN5.3 | Гонки и замер цены записи | BN5.2 | todo |  |  |
+| BN5.3 | Гонки и замер цены записи | BN5.2 | done | 52f551f |  |
 | BN5.4 | Итоги по полям с группировкой | BN1.7 | done | 780fc78 |  |
 | BN5.5 | Почасовые приросты и остатки | BN5.1 | todo |  |  |
 | BN5.6 | Ручки: история, итоги, ряды для графиков | BN5.4, BN5.5, BN2.2 | todo |  |  |
@@ -71,7 +71,7 @@
 | BN7.4 | `upgrade.md`, `CHANGELOG.md`, руководства | BN7.3 | todo |  |  |
 | BN7.5 | Слияние в `master`, `2.0.0b1`, затем `2.0.0` | BN7.4 | todo |  |  |
 
-**Итого:** 40 / 50 done
+**Итого:** 41 / 50 done
 
 ## Журнал сессий
 2026-12-17 · BN0.1 · done · ветка next от 1.0.0a13, документы фич в репозитории · дальше BN0.2
@@ -115,3 +115,4 @@
 2026-12-18 · BN4.6 · done · after_hours при выдаче, replace_down с dry_run одной функцией, impact в get/save_rules, delete_down, гонка на PG
 2026-12-18 · BN4.7 · done · AccountStatus working/needs_login/paused/banned/retired в списке, карточке, фильтре и числах; действия по статусу; after_unbind с отдыхом
 2026-12-18 · BN6.4 · done · spaces.update и событие space.updated, admin.lease_logs, admin.pool_activity, HTTP
+2026-12-18 · BN5.3 · done · CF-R06, CF-R08, все гонки трижды зелёные; журнал +1,8–3,4 мс к записи, +23% к импорту (perf.md)
