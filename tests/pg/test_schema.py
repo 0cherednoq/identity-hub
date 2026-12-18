@@ -24,6 +24,7 @@ EXPECTED_TABLES = {
     "ih_stats_rollup", "ih_stats_metric_batches",
     "ih_state_snapshots", "ih_state_snapshot_coverage",
     "ih_field_hours", "ih_field_hour_coverage", "ih_field_samples", "ih_field_sample_coverage",
+    "ih_service_views",
 }  # fmt: skip
 
 EXPECTED_INDEXES = {

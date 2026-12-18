@@ -6087,6 +6087,74 @@
         "title": "RevokeLeaseResponse",
         "type": "object"
       },
+      "SavedViewResponse": {
+        "properties": {
+          "revision": {
+            "type": "integer"
+          },
+          "updated_at": {
+            "oneOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updated_by": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "revision",
+          "updated_at",
+          "updated_by"
+        ],
+        "title": "SavedViewResponse",
+        "type": "object"
+      },
+      "SeriesWidget": {
+        "properties": {
+          "days": {
+            "default": 30,
+            "maximum": 366.0,
+            "minimum": 1.0,
+            "type": "integer"
+          },
+          "field": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "mode": {
+            "default": "increase",
+            "enum": [
+              "increase",
+              "balance"
+            ],
+            "type": "string"
+          },
+          "type": {
+            "const": "series",
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "type"
+        ],
+        "title": "SeriesWidget",
+        "type": "object"
+      },
       "ServiceCapabilitiesResponse": {
         "properties": {
           "authenticator": {
@@ -6594,6 +6662,99 @@
         "title": "ServiceVerificationResponse",
         "type": "object"
       },
+      "ServiceViewResponse": {
+        "properties": {
+          "card": {
+            "items": {
+              "$ref": "#/components/schemas/ViewCardBlock"
+            },
+            "type": "array"
+          },
+          "columns": {
+            "items": {
+              "$ref": "#/components/schemas/ViewColumn"
+            },
+            "type": "array"
+          },
+          "fields": {
+            "items": {
+              "$ref": "#/components/schemas/CatalogFieldResponse"
+            },
+            "type": "array"
+          },
+          "filters": {
+            "items": {
+              "$ref": "#/components/schemas/ViewFilterTab"
+            },
+            "type": "array"
+          },
+          "personal": {
+            "$ref": "#/components/schemas/SavedViewResponse"
+          },
+          "service": {
+            "type": "string"
+          },
+          "shared": {
+            "$ref": "#/components/schemas/SavedViewResponse"
+          },
+          "sort": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ViewSort"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sources": {
+            "additionalProperties": {
+              "enum": [
+                "personal",
+                "shared",
+                "code",
+                "auto"
+              ],
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "warnings": {
+            "items": {
+              "$ref": "#/components/schemas/ViewWarningResponse"
+            },
+            "type": "array"
+          },
+          "widgets": {
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/TotalWidget"
+                },
+                {
+                  "$ref": "#/components/schemas/SeriesWidget"
+                }
+              ]
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "card",
+          "columns",
+          "fields",
+          "filters",
+          "personal",
+          "service",
+          "shared",
+          "sort",
+          "sources",
+          "warnings",
+          "widgets"
+        ],
+        "title": "ServiceViewResponse",
+        "type": "object"
+      },
       "SessionValueResponse": {
         "properties": {
           "expires_at": {
@@ -6917,6 +7078,36 @@
         "title": "TimeToResponse",
         "type": "object"
       },
+      "TotalWidget": {
+        "properties": {
+          "aggregate": {
+            "enum": [
+              "count",
+              "sum",
+              "avg",
+              "min",
+              "max"
+            ],
+            "type": "string"
+          },
+          "field": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": {
+            "const": "total",
+            "type": "string"
+          }
+        },
+        "required": [
+          "aggregate",
+          "field",
+          "type"
+        ],
+        "title": "TotalWidget",
+        "type": "object"
+      },
       "UpdateSpaceRequest": {
         "properties": {
           "reason": {
@@ -6992,6 +7183,74 @@
         "title": "UtilizationResponse",
         "type": "object"
       },
+      "ViewCardBlock": {
+        "properties": {
+          "fields": {
+            "items": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {}
+              ]
+            },
+            "maxItems": 200,
+            "type": "array"
+          },
+          "title": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "fields",
+          "title"
+        ],
+        "title": "ViewCardBlock",
+        "type": "object"
+      },
+      "ViewColumn": {
+        "properties": {
+          "display": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "field": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "total": {
+            "oneOf": [
+              {
+                "enum": [
+                  "count",
+                  "sum",
+                  "avg",
+                  "min",
+                  "max"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "field"
+        ],
+        "title": "ViewColumn",
+        "type": "object"
+      },
       "ViewDefaultsResponse": {
         "properties": {
           "blocks": {
@@ -7012,6 +7271,183 @@
           "columns"
         ],
         "title": "ViewDefaultsResponse",
+        "type": "object"
+      },
+      "ViewFilterTab": {
+        "properties": {
+          "blocks": {
+            "items": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {}
+              ]
+            },
+            "maxItems": 100,
+            "type": "array"
+          },
+          "tab": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "blocks"
+        ],
+        "title": "ViewFilterTab",
+        "type": "object"
+      },
+      "ViewSaveRequest": {
+        "properties": {
+          "card": {
+            "oneOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ViewCardBlock"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "columns": {
+            "oneOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ViewColumn"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "filters": {
+            "oneOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ViewFilterTab"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "revision": {
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "sort": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ViewSort"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "widgets": {
+            "oneOf": [
+              {
+                "items": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/TotalWidget"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SeriesWidget"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "title": "ViewSaveRequest",
+        "type": "object"
+      },
+      "ViewSort": {
+        "properties": {
+          "desc": {
+            "default": false,
+            "type": "boolean"
+          },
+          "field": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "field"
+        ],
+        "title": "ViewSort",
+        "type": "object"
+      },
+      "ViewWarningResponse": {
+        "properties": {
+          "aggregate": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "code": {
+            "enum": [
+              "field_missing",
+              "block_missing",
+              "aggregate_forbidden",
+              "history_missing",
+              "sort_forbidden",
+              "field_new"
+            ],
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "part": {
+            "enum": [
+              "columns",
+              "filters",
+              "sort",
+              "card",
+              "widgets"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "aggregate",
+          "code",
+          "key",
+          "part"
+        ],
+        "title": "ViewWarningResponse",
         "type": "object"
       },
       "WebhookCreateRequest": {
@@ -7723,6 +8159,410 @@
           }
         },
         "summary": "Me"
+      }
+    },
+    "/v1/services/{service}/view": {
+      "delete": {
+        "deprecated": false,
+        "operationId": "V1ServicesViewResetView",
+        "parameters": [
+          {
+            "deprecated": false,
+            "in": "path",
+            "name": "service",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "allowEmptyValue": false,
+            "allowReserved": false,
+            "deprecated": false,
+            "in": "query",
+            "name": "scope",
+            "required": false,
+            "schema": {
+              "default": "personal",
+              "enum": [
+                "personal",
+                "shared"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "allowEmptyValue": false,
+            "allowReserved": false,
+            "deprecated": false,
+            "in": "query",
+            "name": "part",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "columns",
+                    "filters",
+                    "sort",
+                    "card",
+                    "widgets"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "allowEmptyValue": false,
+            "allowReserved": false,
+            "deprecated": false,
+            "in": "query",
+            "name": "revision",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceViewResponse"
+                }
+              }
+            },
+            "description": "Request fulfilled, document follows",
+            "headers": {}
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Некорректный запрос"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Требуется вход"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Доступ запрещён"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Объект не найден"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Конфликт"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Ошибка проверки данных"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Внутренняя ошибка"
+          }
+        },
+        "summary": "ResetView",
+        "tags": [
+          "views"
+        ]
+      },
+      "get": {
+        "deprecated": false,
+        "operationId": "V1ServicesViewServiceView",
+        "parameters": [
+          {
+            "deprecated": false,
+            "in": "path",
+            "name": "service",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceViewResponse"
+                }
+              }
+            },
+            "description": "Request fulfilled, document follows",
+            "headers": {}
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "Validation Exception",
+                  "properties": {
+                    "detail": {
+                      "type": "string"
+                    },
+                    "extra": {
+                      "additionalProperties": {},
+                      "type": [
+                        "null",
+                        "object",
+                        "array"
+                      ]
+                    },
+                    "status_code": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "detail",
+                    "status_code"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Bad request syntax or unsupported method"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Требуется вход"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Доступ запрещён"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Объект не найден"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Конфликт"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Внутренняя ошибка"
+          }
+        },
+        "summary": "ServiceView",
+        "tags": [
+          "views"
+        ]
+      },
+      "put": {
+        "deprecated": false,
+        "operationId": "V1ServicesViewSaveView",
+        "parameters": [
+          {
+            "deprecated": false,
+            "in": "path",
+            "name": "service",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "allowEmptyValue": false,
+            "allowReserved": false,
+            "deprecated": false,
+            "in": "query",
+            "name": "scope",
+            "required": false,
+            "schema": {
+              "default": "personal",
+              "enum": [
+                "personal",
+                "shared"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ViewSaveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceViewResponse"
+                }
+              }
+            },
+            "description": "Request fulfilled, document follows",
+            "headers": {}
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Некорректный запрос"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Требуется вход"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Доступ запрещён"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Объект не найден"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Конфликт"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Ошибка проверки данных"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Внутренняя ошибка"
+          }
+        },
+        "summary": "SaveView",
+        "tags": [
+          "views"
+        ]
       }
     },
     "/v1/spaces": {

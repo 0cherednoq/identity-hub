@@ -107,6 +107,7 @@ Credentials, сессии и другие значения доступов хр
 | `hub.register_service(service)`, `hub.service(name)`, `hub.services` | static и уже materialized runtime-сервисы; `service()` не выполняет I/O |
 | `hub.register_service_template(template)` | pre-start регистрация Python-шаблона; registry фиксируется после `start()` |
 | `hub.service_definitions` | runtime CRUD: `create`, `ensure`, `get`, `list`, `update`, `enable`, `disable` |
+| `hub.views` | вид списка аккаунтов сервиса, общий и личный: `get`, `save`, `reset`, `resolve` (D-386) |
 | `hub.resolve_service(name)` | async resolution runtime definition (`await`) с проверкой enabled и revision-aware кешем |
 | `hub.spaces.create(slug, title)`, `hub.spaces.ensure(slug, title)`, `hub.spaces.get(slug)` | создать пространство (уже есть — `AlreadyExists`), создать при необходимости, найти существующее (`NotFound`) |
 | `hub.spaces.update(slug, title=..., timezone=..., actor=..., reason=None)` | переименовать пространство и сменить часовой пояс IANA; slug не меняется, изменение пишет событие `space.updated` |
@@ -287,6 +288,29 @@ JSON. Неизвестный ввод завершается `ValidationFailed`;
 фильтрами и исходным видом для сервиса. Метод `account_projection` возвращает
 `AccountProjectionPage` с выбранными колонками и обязательными `id`, `revision`.
 Колонка `access` запрашивает сводки доступов одной пачкой для всей страницы.
+
+### Сохранённый вид списка
+
+Вид сервиса общий для всех пространств и состоит из частей `columns`, `filters`, `sort`, `card`,
+`widgets` (`ViewPart`). Части описываются моделями `ViewConfig`, `ViewColumn`, `ViewFilterTab`,
+`ViewSort`, `ViewCardBlock`, `TotalWidget` и `SeriesWidget`.
+
+- `hub.views.get(service, owner=None)` возвращает `SavedServiceView` как есть: `owner=None` —
+  общий вид, строка — личный вид пользователя. Несохранённый вид имеет ревизию 0.
+- `hub.views.save(service, view, revision=..., actor=..., owner=None)` записывает переданные
+  части поверх сохранённых. Неизвестное поле, блок фильтров или агрегат, которого нет в
+  `DataField.aggregate`, дают `ValidationFailed` с именем; устаревшая ревизия —
+  `ConcurrentModification`.
+- `hub.views.reset(service, part=None, actor=..., owner=None, revision=None)` удаляет часть
+  (`None` — все части), её снова даёт следующий источник.
+- `hub.views.resolve(service, owner=None, code=None)` возвращает `ServiceView`: каждая часть
+  берётся из первого источника, где она задана: личный, общий, `code` (вид в коде), автоматический
+  (`ViewSource`). Части не смешиваются. Старый вид читается всегда: исчезнувшие поля и блоки,
+  запрещённые агрегаты и графики без истории убираются из итога и попадают в `warnings`
+  (`ViewWarning`, коды `ViewWarningCode`), поля списка вне сохранённых колонок отмечены
+  `field_new`.
+
+Тип `ServiceViews` — класс `hub.views`.
 
 Метод `selection_snapshot` фиксирует идентификаторы и ревизии выбранных аккаунтов.
 При `require_complete` со значением `True` превышение лимита вызывает `ValidationFailed`.

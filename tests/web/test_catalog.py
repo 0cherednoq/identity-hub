@@ -107,6 +107,7 @@ ADDED_PATHS = {
         "/v1/spaces/{space}/services/{service}/fields/{key}/series",
         "/v1/spaces/{space}/fields/rebuild-hours",
     },
+    "views": {"/v1/services/{service}/view"},
 }
 
 

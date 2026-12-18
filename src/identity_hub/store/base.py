@@ -109,6 +109,7 @@ __all__ = [
     "RuntimeServiceRow",
     "SearchFilter",
     "ServiceRow",
+    "ServiceViewRow",
     "SpaceRef",
     "Store",
     "StoreTx",
@@ -834,6 +835,18 @@ class ProxyGroupRow:
     default_kind: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceViewRow:
+    """Сохранённый вид сервиса, общий для всех пространств. owner=None — общий вид."""
+
+    service: str
+    owner: str | None
+    config: dict[str, Any]
+    revision: int
+    updated_by: str
+    updated_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -2852,6 +2865,16 @@ class Store(ABC):
         actor: str,
         reason: str | None,
     ) -> RuntimeServiceRow: ...
+
+    @abstractmethod
+    async def get_service_view(self, service: str, owner: str | None) -> ServiceViewRow | None:
+        """Сохранённый вид сервиса: общий при owner=None, иначе личный."""
+
+    @abstractmethod
+    async def put_service_view(
+        self, service: str, owner: str | None, config: dict[str, Any], *, expected_revision: int, actor: str
+    ) -> ServiceViewRow:
+        """Записать вид целиком. Ревизия 0 означает отсутствие записи; иначе `ConcurrentModification`."""
 
     @abstractmethod
     async def ensure_space(

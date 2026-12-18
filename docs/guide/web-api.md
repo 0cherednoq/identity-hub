@@ -200,6 +200,7 @@ def create_app(hub: IdentityHub) -> FastAPI:
 | `GET /v1/spaces/{space}/accounts/{id}/fields/{key}/history` | Страница истории поля аккаунта | `fields` |
 | `GET /v1/spaces/{space}/services/{service}/fields/{key}/series` | Ряд прироста или остатка поля | `fields` |
 | `POST /v1/spaces/{space}/fields/rebuild-hours` | Ручной пересчёт приростов за период | `fields` |
+| `GET, PUT, DELETE /v1/services/{service}/view` | Вид списка аккаунтов: итоговый, запись и сброс части | `views` |
 
 По умолчанию включены все разделы. Передайте `include={"catalog"}`, чтобы включить
 только каталог, или `exclude={"catalog"}`, чтобы выключить его. `include=set()`
@@ -592,6 +593,48 @@ UUID перед выполнением. Проверка ожидаемой ре
 `POST /services/{service}/proxies/replace-down` с `dry_run: true` показывает, сколько аккаунтов
 с неработающим прокси получат новый (`replaced`) и сколько останутся (`kept`), и сами пары
 `changes`. Без `dry_run` команда выполняет тот же расчёт и записывает его, необязательная `reason` попадает в события.
+
+## Вид списка
+
+`GET /v1/services/{service}/view` возвращает итоговый вид текущего пользователя: части
+`columns`, `filters`, `sort`, `card`, `widgets`, источник каждой части в `sources` (`personal`,
+`shared`, `code`, `auto`), предупреждения `warnings`, записи каталога для полей вида в `fields`
+(подпись, тип, агрегаты) и ревизии сохранённых видов `shared` и `personal`. Владелец личного
+вида — `Principal.name`. Вид общий для сервиса во всех пространствах, поэтому адрес не содержит
+пространства.
+
+Каждая часть берётся из первого источника, где она задана: личный вид, общий вид, вид в коде,
+автоматический. Вид в коде передаётся параметром `create_identity_api(views={"farm": {...}})`;
+неверная форма даёт `ValueError` при создании приложения. Автоматический вид строится из
+описания сервиса, как `view-options`: колонки и блоки по умолчанию, блок карточки на каждый
+источник полей, итог каждого поля с `sum`, новые аккаунты сверху.
+
+```json
+{
+  "columns": [{"field": "external_ref"}, {"field": "profile.country", "display": "flag"}],
+  "filters": [{"tab": "Состояние", "blocks": ["auth", "standing"]}],
+  "sort": {"field": "created_at", "desc": true},
+  "card": [{"title": "Кошелёк", "fields": ["data.wallet.coins"]}],
+  "widgets": [
+    {"type": "total", "field": "data.wallet.coins", "aggregate": "sum"},
+    {"type": "series", "field": "data.wallet.coins", "mode": "increase", "days": 30}
+  ]
+}
+```
+
+Предупреждения: `field_missing` — поля больше нет, `block_missing` — блока фильтров больше нет,
+`aggregate_forbidden` — агрегат запрещён (итог не считается), `history_missing` — у поля
+графика нет истории, `sort_forbidden` — по полю нельзя сортировать, `field_new` — поле списка, которого нет
+в сохранённых колонках. Записи с первыми пятью предупреждениями убраны из итога, остальной вид
+работает.
+
+`PUT /v1/services/{service}/view?scope=personal|shared` принимает `revision` и одну или несколько
+частей; незаданные части остаются сохранёнными. Неизвестное поле, блок или агрегат получает 422
+с именем, устаревшая ревизия — 409 `concurrent_modification`. `DELETE` на тот же адрес с
+`scope` и необязательными `part` и `revision` сбрасывает часть (без `part` — весь вид). Оба
+запроса возвращают итоговый вид. По умолчанию `scope=personal`: личный вид — настройка
+пользователя, ему хватает права `read`. Общий вид требует `write` и доступа ко всем
+пространствам (`spaces=None`), как сохранение правил прокси.
 
 ## Страна прокси по базе IP
 

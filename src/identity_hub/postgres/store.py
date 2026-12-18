@@ -159,6 +159,7 @@ from identity_hub.postgres.models import (
     RegionStateRecord,
     ServiceProxyPolicyRecord,
     ServiceRecord,
+    ServiceViewRecord,
     SessionRecord,
     SpaceRecord,
     StateSnapshotCoverageRecord,
@@ -261,6 +262,7 @@ from identity_hub.store.base import (
     SearchFilter,
     ServiceProxyPolicyRow,
     ServiceRow,
+    ServiceViewRow,
     SessionAccessRow,
     SessionHistoryRow,
     SessionMetadataRow,
@@ -310,6 +312,7 @@ PROXIES = cast(Table, ProxyRecord.__table__)
 BINDINGS = cast(Table, BindingRecord.__table__)
 PROXY_GROUPS = cast(Table, ProxyGroupRecord.__table__)
 SERVICE_PROXY_POLICIES = cast(Table, ServiceProxyPolicyRecord.__table__)
+SERVICE_VIEWS = cast(Table, ServiceViewRecord.__table__)
 PROXY_ALLOCATIONS = cast(Table, ProxyAllocationRecord.__table__)
 CHALLENGES = cast(Table, ChallengeRecord.__table__)
 VERIFICATIONS = cast(Table, VerificationRecord.__table__)
@@ -7299,6 +7302,12 @@ def _blocked_by_earlier_delivery(d: Any, ep: Any) -> Any:
     )
 
 
+def _service_view_row(row: Any) -> ServiceViewRow:
+    return ServiceViewRow(
+        row["service"], row["owner"], row["config"], row["revision"], row["updated_by"], row["updated_at"]
+    )
+
+
 def _webhook_endpoint_row(row: Any, space_slug: str) -> WebhookEndpointRow:
     return WebhookEndpointRow(
         id=row["id"],
@@ -7869,6 +7878,44 @@ class PgStore(Store):
                 )
             ).scalar_one_or_none()
         return self._runtime_service_row(record) if record is not None else None
+
+    async def get_service_view(self, service: str, owner: str | None) -> ServiceViewRow | None:
+        table = SERVICE_VIEWS
+        stmt = select(table).where(table.c.service == service, table.c.owner.is_not_distinct_from(owner))
+        async with self.sessionmaker() as session:
+            row = (await _execute(session, stmt, execution_options=self.options)).mappings().one_or_none()
+        return _service_view_row(row) if row is not None else None
+
+    async def put_service_view(
+        self, service: str, owner: str | None, config: dict[str, Any], *, expected_revision: int, actor: str
+    ) -> ServiceViewRow:
+        table = SERVICE_VIEWS
+        values = dict(config=config, revision=expected_revision + 1, updated_by=actor, updated_at=func.now())
+        async with self._own() as session:
+            exists = select(ServiceRecord.name).where(ServiceRecord.name == service)
+            if (await _execute(session, exists, execution_options=self.options)).scalar_one_or_none() is None:
+                raise NotFound("service", service)
+            if expected_revision == 0:
+                stmt: Any = (
+                    insert(table)
+                    .values(id=new_id(), service=service, owner=owner, **values)
+                    .on_conflict_do_nothing()
+                )
+            else:
+                stmt = (
+                    update(table)
+                    .where(
+                        table.c.service == service,
+                        table.c.owner.is_not_distinct_from(owner),
+                        table.c.revision == expected_revision,
+                    )
+                    .values(**values)
+                )
+            result = await _execute(session, stmt.returning(table), execution_options=self.options)
+            row = result.mappings().one_or_none()
+        if row is None:
+            raise ConcurrentModification("service_view", service if owner is None else f"{service}:{owner}")
+        return _service_view_row(row)
 
     async def list_service_definitions(
         self, *, template: str | None = None, enabled: bool | None = None
