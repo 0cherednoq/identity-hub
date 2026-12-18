@@ -14,6 +14,7 @@ from identity_hub.proxy_metadata import SCHEMES, normalize_country
 if TYPE_CHECKING:
     from identity_hub._space import SpaceBase
     from identity_hub.proxy_assignment import ProxyBindingPolicy
+    from identity_hub.proxy_replacement import ProxyRulesImpact
     from identity_hub.service import ProxyDownPolicy, ProxyPolicy
     from identity_hub.store.base import ServiceProxyPolicyRow, StoreTx
 
@@ -139,7 +140,10 @@ _DEFAULTS = ProxyRules(
 
 @dataclass(frozen=True, slots=True)
 class ProxyRuleSnapshot:
-    """Итоговые правила, источники блоков и ревизия сохранённых настроек."""
+    """Итоговые правила, источники блоков и ревизия сохранённых настроек.
+
+    `impact` заполняется только в режиме расчёта (`get_rules(impact=True)`, `save_rules(dry_run=True)`).
+    """
 
     rules: ProxyRules
     sources: dict[ProxyRuleBlock, ProxyRuleSource]
@@ -149,6 +153,7 @@ class ProxyRuleSnapshot:
     max_identities: int | None
     on_proxy_down: ProxyDownPolicy | None
     binding: ProxyBindingPolicy | None
+    impact: ProxyRulesImpact | None = None
 
 
 @dataclass(frozen=True, slots=True)

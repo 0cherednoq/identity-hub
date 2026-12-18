@@ -237,6 +237,7 @@ from identity_hub.store.base import (
     ProxyBindingHistoryRow,
     ProxyBindingRow,
     ProxyBoundIdentityRow,
+    ProxyDownBindingRow,
     ProxyGroupRow,
     ProxyPoolCapacityRow,
     ProxyReadRow,
@@ -268,6 +269,8 @@ from identity_hub.store.facets import REGION_COLUMNS, FacetFilters
 __all__ = ["NOTIFY_CHANNEL", "PgStore", "PgTx"]
 
 _CURSOR_TX_END = 2**63 - 1
+# Свободные места прокси без общего предела в сумме свободных мест группы.
+_UNLIMITED_SLOTS = 1_000_000_000
 
 IDENTITIES = cast(Table, IdentityRecord.__table__)
 IMPORT_RUNS = cast(Table, ImportRunRecord.__table__)
@@ -3635,47 +3638,13 @@ class PgTx(StoreTx):
         managed = group is not None and group.capacity_accounting == "allocations"
         if claim and managed:
             raise ValidationFailed("managed proxy requires allocator")
+        if claim and selection is not None and selection.service_limit is not None:
+            if proxy_id is None:
+                raise ValidationFailed("claim с лимитом сервиса требует proxy_id")
+            await self.proxy_lock_rows([proxy_id])
         load = PROXIES.c.bound_count + PROXIES.c.reserved_count + PROXIES.c.draining_count
-        alive = [
-            PROXIES.c.space_id == self.space.id,
-            PROXIES.c.pool == pool,
-            PROXIES.c.status == ProxyStatus.ALIVE,
-            PROXIES.c.enabled.is_(True),
-            or_(PROXIES.c.resting_until.is_(None), PROXIES.c.resting_until <= func.now()),
-        ]
-        # В bindings прежний max_identities политики заменяет предел прокси. Новый лимит
-        # сервиса считается поверх обоих ограничений.
-        if max_identities is None or (selection is not None and selection.service_limit is not None):
-            alive.append(or_(PROXIES.c.max_identities.is_(None), load < PROXIES.c.max_identities))
-        if max_identities is not None:
-            alive.append(load < max_identities)
-        if selection is not None:
-            for column, values in (
-                (PROXIES.c.kind, selection.kinds),
-                (PROXIES.c.country, selection.countries),
-                (PROXIES.c.scheme, selection.schemes),
-            ):
-                if values:
-                    alive.append(column.in_(values))
-            if selection.service_limit is not None:
-                if claim:
-                    if proxy_id is None:
-                        raise ValidationFailed("claim с лимитом сервиса требует proxy_id")
-                    await self.proxy_lock_rows([proxy_id])
-                occupied = PROXY_ALLOCATIONS if managed else BINDINGS
-                proxy_key = occupied.c.active_proxy_id if managed else occupied.c.proxy_id
-                service_load = (
-                    select(func.count(func.distinct(occupied.c.identity_id)))
-                    .select_from(occupied.join(IDENTITIES, IDENTITIES.c.id == occupied.c.identity_id))
-                    .where(
-                        proxy_key == PROXIES.c.id,
-                        occupied.c.space_id == self.space.id,
-                        IDENTITIES.c.service == selection.service,
-                    )
-                    .correlate(PROXIES)
-                    .scalar_subquery()
-                )
-                alive.append(service_load < selection.service_limit)
+        alive = [free > 0 for free in self._proxy_free_terms(pool, max_identities, selection, managed, load)]
+        alive.extend(self._proxy_choice_conditions(pool, selection))
         if proxy_id is not None:
             alive.append(PROXIES.c.id == proxy_id)
         candidates = list(
@@ -3710,6 +3679,100 @@ class PgTx(StoreTx):
             if row is not None:
                 return _proxy_row(row)
         return None
+
+    async def proxy_free_slots(
+        self, pool: str, max_identities: int | None, *, selection: ProxySelection | None = None
+    ) -> int | None:
+        group = await self.proxy_group(pool)
+        managed = group is not None and group.capacity_accounting == "allocations"
+        load = PROXIES.c.bound_count + PROXIES.c.reserved_count + PROXIES.c.draining_count
+        terms = self._proxy_free_terms(pool, max_identities, selection, managed, load)
+        free = func.least(*terms) if len(terms) > 1 else terms[0]
+        row = (
+            await self.execute(
+                select(
+                    func.coalesce(func.sum(free), 0).label("free"),
+                    func.coalesce(func.bool_or(free >= _UNLIMITED_SLOTS), False).label("unlimited"),
+                ).where(*(term > 0 for term in terms), *self._proxy_choice_conditions(pool, selection))
+            )
+        ).one()
+        return None if row.unlimited else int(row.free)
+
+    def _proxy_choice_conditions(self, pool: str, selection: ProxySelection | None) -> list[Any]:
+        """Условия выбора прокси без ёмкости: группа, здоровье, включён, не отдыхает, фильтры."""
+        conditions: list[Any] = [
+            PROXIES.c.space_id == self.space.id,
+            PROXIES.c.pool == pool,
+            PROXIES.c.status == ProxyStatus.ALIVE,
+            PROXIES.c.enabled.is_(True),
+            or_(PROXIES.c.resting_until.is_(None), PROXIES.c.resting_until <= func.now()),
+        ]
+        if selection is not None:
+            for column, values in (
+                (PROXIES.c.kind, selection.kinds),
+                (PROXIES.c.country, selection.countries),
+                (PROXIES.c.scheme, selection.schemes),
+            ):
+                if values:
+                    conditions.append(column.in_(values))
+        return conditions
+
+    def _proxy_free_terms(
+        self,
+        pool: str,
+        max_identities: int | None,
+        selection: ProxySelection | None,
+        managed: bool,
+        load: ColumnElement[int],
+    ) -> list[ColumnElement[int]]:
+        """Свободные места по каждому действующему пределу; NULL у прокси без общего предела."""
+        service_limit = selection.service_limit if selection is not None else None
+        terms: list[ColumnElement[int]] = []
+        # В bindings прежний max_identities политики заменяет предел прокси. Новый лимит
+        # сервиса считается поверх обоих ограничений.
+        if max_identities is None or service_limit is not None:
+            terms.append(func.coalesce(PROXIES.c.max_identities - load, _UNLIMITED_SLOTS))
+        if max_identities is not None:
+            terms.append(literal(max_identities) - load)
+        if selection is not None and service_limit is not None:
+            occupied = PROXY_ALLOCATIONS if managed else BINDINGS
+            proxy_key = occupied.c.active_proxy_id if managed else occupied.c.proxy_id
+            service_load = (
+                select(func.count(func.distinct(occupied.c.identity_id)))
+                .select_from(occupied.join(IDENTITIES, IDENTITIES.c.id == occupied.c.identity_id))
+                .where(
+                    proxy_key == PROXIES.c.id,
+                    occupied.c.space_id == self.space.id,
+                    IDENTITIES.c.service == selection.service,
+                )
+                .correlate(PROXIES)
+                .scalar_subquery()
+            )
+            terms.append(literal(service_limit) - service_load)
+        return terms
+
+    async def proxy_down_bindings(self, service: str) -> list[ProxyDownBindingRow]:
+        stmt = (
+            select(
+                BINDINGS.c.identity_id,
+                BINDINGS.c.proxy_id,
+                PROXIES.c.down_since,
+                BINDINGS.c.allocation_id,
+            )
+            .select_from(
+                BINDINGS.join(PROXIES, PROXIES.c.id == BINDINGS.c.proxy_id).join(
+                    IDENTITIES, IDENTITIES.c.id == BINDINGS.c.identity_id
+                )
+            )
+            .where(
+                BINDINGS.c.space_id == self.space.id,
+                IDENTITIES.c.service == service,
+                PROXIES.c.enabled.is_(True),
+                PROXIES.c.status != ProxyStatus.ALIVE,
+            )
+            .order_by(BINDINGS.c.identity_id)
+        )
+        return [ProxyDownBindingRow(**row) for row in (await self.execute(stmt)).mappings()]
 
     async def bind_proxy(self, identity_id: UUID, proxy_id: UUID, previous: UUID | None) -> None:
         await require_legacy(self, proxy_id)

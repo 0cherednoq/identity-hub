@@ -863,6 +863,16 @@ class ProxyBindingRow:
 
 
 @dataclass(frozen=True, slots=True)
+class ProxyDownBindingRow:
+    """Пара аккаунта с неработающим прокси: `down_since` прокси и поколение строгой пары."""
+
+    identity_id: UUID
+    proxy_id: UUID
+    down_since: datetime | None
+    allocation_id: UUID | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ProxyBoundIdentityRow:
     identity_id: UUID
     service: str
@@ -2104,6 +2114,16 @@ class StoreTx(ABC):
         `claim=True` — атомарно занять единицу ёмкости (`bound_count + 1`, D-117) для sticky-привязки.
         Для claim с лимитом сервиса нужен выбранный `proxy_id`: счёт пересчитывается под его блокировкой.
         """
+
+    @abstractmethod
+    async def proxy_free_slots(
+        self, pool: str, max_identities: int | None, *, selection: ProxySelection | None = None
+    ) -> int | None:
+        """Сумма свободных мест у прокси, которые сейчас вернул бы `choose_proxy`. `None` — без предела."""
+
+    @abstractmethod
+    async def proxy_down_bindings(self, service: str) -> list[ProxyDownBindingRow]:
+        """Пары аккаунтов сервиса с включённым неработающим прокси, по `identity_id`."""
 
     @abstractmethod
     async def bind_proxy(self, identity_id: UUID, proxy_id: UUID, previous: UUID | None) -> None:

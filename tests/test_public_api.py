@@ -463,3 +463,14 @@ def test_service_proxy_rules_api_is_public_and_documented() -> None:
     assert callable(Proxies.get_rules) and callable(Proxies.save_rules)
     guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
     assert all(f"`{name}`" in guide for name in (*names, "proxies.get_rules", "proxies.save_rules"))
+
+
+def test_proxy_replacement_api_is_public_and_documented() -> None:
+    from identity_hub.api.proxies import Proxies
+
+    names = {"ProxyReplacement", "ProxyReplacementChange", "ProxyRulesImpact"}
+    assert names <= set(identity_hub.__all__)
+    assert callable(Proxies.replace_down) and callable(Proxies.delete_down)
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert all(f"`{name}`" in guide for name in names)
+    assert "`proxies.replace_down(" in guide and "`proxies.delete_down(" in guide

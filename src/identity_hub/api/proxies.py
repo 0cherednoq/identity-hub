@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from identity_hub.hub import SpaceHandle
     from identity_hub.pool import Pool
     from identity_hub.proxies import ProxyChecker, ProxyHealthPolicy
+    from identity_hub.proxy_replacement import ProxyReplacement
     from identity_hub.store.base import StoreTx
 
 __all__ = [
@@ -62,6 +63,14 @@ __all__ = [
 ]
 
 MAX_PROXY_PAGE = 200
+
+
+class _RolledBack(Exception):
+    """Откат транзакции расчёта с готовым результатом."""
+
+    def __init__(self, value: Any) -> None:
+        super().__init__("dry run")
+        self.value = value
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,17 +310,34 @@ class Proxies(Namespace):
 
     __slots__ = ()
 
-    async def get_rules(self, service: str, *, pool: Pool | None = None) -> ProxyRuleSnapshot:
-        """Прочитать актуальные правила сервиса и источники блоков для указанного пула."""
+    async def get_rules(
+        self, service: str, *, pool: Pool | None = None, impact: bool = False
+    ) -> ProxyRuleSnapshot:
+        """Прочитать актуальные правила сервиса и источники блоков для указанного пула.
+
+        `impact=True` добавляет расчёт последствий действующих правил (`ProxyRulesImpact`).
+        """
         declared, override = await self._rules_context(service, pool)
         async with self._space._tx(own=True) as tx:
             saved = SavedProxyRules.from_row(await tx.get_service_proxy_policy(service))
-        return self._effective_rules(declared, override, saved)
+        result = self._effective_rules(declared, override, saved)
+        return await self._with_impact(service, override, result) if impact else result
 
     async def save_rules(
-        self, service: str, rules: ProxyRules, *, revision: int, actor: str, pool: Pool | None = None
+        self,
+        service: str,
+        rules: ProxyRules,
+        *,
+        revision: int,
+        actor: str,
+        pool: Pool | None = None,
+        dry_run: bool = False,
     ) -> ProxyRuleSnapshot:
-        """Сохранить переданные блоки сервиса целиком с проверкой ревизии и приоритета кода."""
+        """Сохранить переданные блоки сервиса целиком с проверкой ревизии и приоритета кода.
+
+        `dry_run=True` проходит те же проверки, ничего не сохраняет и возвращает правила, которые
+        стали бы действовать, с расчётом последствий (`impact`).
+        """
         if type(revision) is not int or revision < 0:
             raise ValidationFailed("revision должна быть целым числом от 0")
         if not isinstance(actor, str) or not actor.strip():
@@ -324,31 +350,85 @@ class Proxies(Namespace):
         declared, override = await self._rules_context(service, pool)
         clock = self._space.hub.clock
         started = clock.monotonic()
-        async with self._space._tx(own=True) as tx:
-            current = SavedProxyRules.from_row(await tx.get_service_proxy_policy(service))
-            if current.revision != revision:
-                raise ConcurrentModification("service_proxy_policy", service, revision, current.revision)
-            effective = self._effective_rules(declared, override, current)
-            for block in RULE_BLOCKS:
-                source = effective.sources[block]
-                if block in patch and source in ("service", "pool"):
-                    raise ValidationFailed(f"блок правил прокси {block} задан в коде ({source})")
-            settings = current.rules.model_dump(mode="json", exclude_none=True) | patch
-            row = await tx.put_service_proxy_policy(
-                service, settings, expected_revision=revision, actor=actor
-            )
-            saved = SavedProxyRules.from_row(row)
-            result = self._effective_rules(declared, override, saved)
-            if (
-                result.binding is not None
-                and result.rules.assignment is not None
-                and (result.rules.assignment.mode == "unbound")
-            ):
-                raise ValidationFailed("режим без привязки несовместим с ProxyBindingPolicy")
+        try:
+            async with self._space._tx(own=True) as tx:
+                current = SavedProxyRules.from_row(await tx.get_service_proxy_policy(service))
+                if current.revision != revision:
+                    raise ConcurrentModification("service_proxy_policy", service, revision, current.revision)
+                effective = self._effective_rules(declared, override, current)
+                for block in RULE_BLOCKS:
+                    source = effective.sources[block]
+                    if block in patch and source in ("service", "pool"):
+                        raise ValidationFailed(f"блок правил прокси {block} задан в коде ({source})")
+                settings = current.rules.model_dump(mode="json", exclude_none=True) | patch
+                row = await tx.put_service_proxy_policy(
+                    service, settings, expected_revision=revision, actor=actor
+                )
+                saved = SavedProxyRules.from_row(row)
+                result = self._effective_rules(declared, override, saved)
+                if (
+                    result.binding is not None
+                    and result.rules.assignment is not None
+                    and (result.rules.assignment.mode == "unbound")
+                ):
+                    raise ValidationFailed("режим без привязки несовместим с ProxyBindingPolicy")
+                if dry_run:
+                    raise _RolledBack(result)
+        except _RolledBack as rolled_back:
+            return await self._with_impact(service, override, rolled_back.value)
         cache = self._space.hub._proxy_rules_cache
         cached = cache.get(service)
         if cached is None or cached[1].revision <= saved.revision:
             cache[service] = (started, saved)
+        return result
+
+    async def _with_impact(
+        self, service: str, override: ProxyPolicy | None, snapshot: ProxyRuleSnapshot
+    ) -> ProxyRuleSnapshot:
+        from identity_hub.proxy_replacement import rules_impact
+
+        pool = await self._rules_pool(service, override, snapshot)
+        return replace(snapshot, impact=await rules_impact(self._space, pool))
+
+    async def _rules_pool(
+        self, service: str, override: ProxyPolicy | None, snapshot: ProxyRuleSnapshot
+    ) -> Pool:
+        """Пул-снимок с заданными правилами: тот же выбор прокси, что у выдачи."""
+        from identity_hub.pool import Pool
+
+        resolved = await self._space.hub._resolve_service(service, include_disabled=True)
+        pool: Pool = Pool(self._space, "identity-hub:proxy-rules", resolved, proxy_policy=override)
+        pool._set_proxy_rules(snapshot)
+        return pool
+
+    async def replace_down(
+        self, service: str, *, actor: str, reason: str = "замена неработающих прокси", dry_run: bool = False
+    ) -> ProxyReplacement:
+        """Заменить неработающие прокси аккаунтов сервиса сейчас, не дожидаясь срока из правил.
+
+        Рабочие пары не меняются. Аккаунты с включённым неработающим прокси по очереди (раньше
+        сломавшиеся первыми) получают свободный подходящий прокси, как при выдаче; мест не
+        хватило — остальные остаются на прежних, команду можно повторить. Аккаунт в аренде
+        получает новую пару сразу, а аренда дорабатывает на прежнем прокси. Срок в правилах не
+        меняется. `dry_run=True` выполняет ту же функцию и откатывает транзакцию: расчёт
+        показывает ровно то, что сделала бы команда. Событие `proxy.binding.changed` на каждую пару.
+        """
+        from identity_hub.proxy_replacement import replace_down
+
+        actor, reason = require_actor_and_reason(actor, reason, "замена неработающих прокси")
+        declared, _ = await self._rules_context(service, None)
+        try:
+            async with self._space._tx(own=True) as tx:
+                saved = SavedProxyRules.from_row(await tx.get_service_proxy_policy(service))
+                pool = await self._rules_pool(service, None, self._effective_rules(declared, None, saved))
+                result = await replace_down(
+                    self._space, tx, pool, actor=actor, reason=reason, dry_run=dry_run
+                )
+                if dry_run:
+                    raise _RolledBack(result)
+        except _RolledBack as rolled_back:
+            planned: ProxyReplacement = rolled_back.value
+            return planned
         return result
 
     async def _rules_context(
@@ -793,6 +873,26 @@ class Proxies(Namespace):
         return ProxyDeleteManyResult(
             result.applied, result.rejected, sum(unbound[proxy_id] for proxy_id in result.applied)
         )
+
+    async def delete_down(self, *, actor: str, group: str | None = None) -> ProxyDeleteManyResult:
+        """Удалить неработающие прокси (`quarantined`, `dead`) без аккаунтов, до 1000 за вызов.
+
+        Прокси с парой, резервом или арендой не удаляется. Остальные удаляются как `delete_many`
+        без `unbind`: прокси, получивший аккаунт в ходе команды, попадает в `rejected`.
+        """
+        ids: list[UUID] = []
+        for status in (ProxyStatus.QUARANTINED, ProxyStatus.DEAD):
+            before: tuple[datetime, UUID] | None = None
+            while len(ids) < MAX_BATCH:
+                async with self._space._tx(own=True) as tx:
+                    rows = await tx.proxy_read_page(
+                        limit=MAX_PROXY_PAGE, before=before, pool=group, status=status, capacity=None
+                    )
+                ids.extend(row.id for row in rows if row.occupied_count == 0 and row.in_lease_count == 0)
+                if len(rows) < MAX_PROXY_PAGE:
+                    break
+                before = (rows[-1].created_at, rows[-1].id)
+        return await self.delete_many(ids[:MAX_BATCH], actor=actor)
 
     # ------------------------------------------------------------------ здоровье и привязка
 

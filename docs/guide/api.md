@@ -494,6 +494,18 @@ await space.proxies.recheck_due(checker)
 заменяет переданные блоки
 целиком. Устаревшая ревизия даёт `ConcurrentModification`, блок из кода — `ValidationFailed`.
 Указанный `pool` добавляет его переопределения к проверке и итоговому снимку.
+`get_rules(..., impact=True)` и `save_rules(..., dry_run=True)` заполняют `ProxyRuleSnapshot.impact`
+(`ProxyRulesImpact`: `gain`, `lose`, `waiting`, `missing_proxies`, `free_slots`); `dry_run` ничего
+не сохраняет.
+
+`proxies.replace_down(service, *, actor, reason=..., dry_run=False)` переводит аккаунты сервиса
+с включённых неработающих прокси на свободные подходящие и возвращает `ProxyReplacement`
+(`affected`, `replaced`, `kept`, `free_slots`, `after_hours`, `oldest_down_since`, `changes` из
+`ProxyReplacementChange`, `dry_run`). Расчёт и выполнение — одна функция: `dry_run` откатывает её
+транзакцию. `proxies.delete_down(*, actor, group=None)` удаляет до 1000 прокси `quarantined` и
+`dead` без пар, резервов и аренд и возвращает `ProxyDeleteManyResult`.
+Срок `ProxyReplacementRule.after_hours` применяется при выдаче: после него аккаунт получает
+другой подходящий прокси, без подходящих — прежний.
 
 `ProxyRules` содержит блоки `ProxyRuleBlock` и принимает `ProxyAssignmentRule`, список
 групп, `ProxyFilters`, `ProxyAccountStatusRules`, `ProxyReplacementRule` и `ProxyAfterUnbindRule`.
