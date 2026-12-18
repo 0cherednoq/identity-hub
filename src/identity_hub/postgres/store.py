@@ -14,7 +14,7 @@ import logging
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import fields, replace
+from dataclasses import asdict, fields, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, cast
@@ -68,6 +68,7 @@ from identity_hub.domain.field_aggregate import (
     enum_group_choices,
     measure_result,
 )
+from identity_hub.domain.field_changes import FieldChange
 from identity_hub.domain.fields import FieldInfo, FieldKind
 from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEGACY_FINGERPRINT_VERSION
 from identity_hub.domain.profile_query import (
@@ -127,6 +128,7 @@ from identity_hub.postgres.models import (
     CredentialsRecord,
     EventCursorRecord,
     EventRecord,
+    FieldChangeRecord,
     IdentityDataRecord,
     IdentityLinkRecord,
     IdentityRecord,
@@ -190,6 +192,7 @@ from identity_hub.store.base import (
     DoctorIssue,
     EventReadFilter,
     EventReadRow,
+    FieldChangeRow,
     IdempotencyClaim,
     IdempotencyRequest,
     IdentityRow,
@@ -274,6 +277,7 @@ CREDENTIALS = cast(Table, CredentialsRecord.__table__)
 SESSIONS = cast(Table, SessionRecord.__table__)
 LINKS = cast(Table, IdentityLinkRecord.__table__)
 DATA = cast(Table, IdentityDataRecord.__table__)
+FIELD_CHANGES = cast(Table, FieldChangeRecord.__table__)
 LEASES = cast(Table, LeaseRecord.__table__)
 HISTORY = cast(Table, LeaseHistoryRecord.__table__)
 LEASE_LOGS = cast(Table, LeaseLogRecord.__table__)
@@ -1435,18 +1439,33 @@ class PgTx(StoreTx):
         result = await self.execute(
             delete(IDENTITIES).where(IDENTITIES.c.id == identity_id, IDENTITIES.c.space_id == self.space.id)
         )
-        return bool(result.rowcount)  # type: ignore[attr-defined]
-
-    async def load_data(self, identity_id: UUID, namespace: str) -> DataRow | None:
-        row = (
+        deleted = bool(result.rowcount)  # type: ignore[attr-defined]
+        if deleted:
+            change = FIELD_CHANGES.c
             await self.execute(
-                select(DATA.c.data, DATA.c.schema_version, DATA.c.version, DATA.c.updated_at).where(
-                    DATA.c.identity_id == identity_id,
-                    DATA.c.namespace == namespace,
-                    DATA.c.space_id == self.space.id,
+                delete(FIELD_CHANGES).where(
+                    change.space_id == self.space.id,
+                    change.identity_id == identity_id,
+                    change.old_text.is_not(None) | change.new_text.is_not(None),
                 )
             )
-        ).one_or_none()
+        return deleted
+
+    async def load_data(self, identity_id: UUID, namespace: str) -> DataRow | None:
+        return await self._read_data(identity_id, namespace, lock=False)
+
+    async def lock_data(self, identity_id: UUID, namespace: str) -> DataRow | None:
+        return await self._read_data(identity_id, namespace, lock=True)
+
+    async def _read_data(self, identity_id: UUID, namespace: str, *, lock: bool) -> DataRow | None:
+        stmt = select(DATA.c.data, DATA.c.schema_version, DATA.c.version, DATA.c.updated_at).where(
+            DATA.c.identity_id == identity_id,
+            DATA.c.namespace == namespace,
+            DATA.c.space_id == self.space.id,
+        )
+        if lock:
+            stmt = stmt.with_for_update(key_share=True)
+        row = (await self.execute(stmt)).one_or_none()
         return DataRow(row.data, row.schema_version, row.version, row.updated_at) if row else None
 
     async def save_data(
@@ -1491,6 +1510,39 @@ class PgTx(StoreTx):
             )
         version: int | None = (await self.execute(stmt)).scalar_one_or_none()
         return version
+
+    async def insert_field_changes(
+        self, identity_id: UUID, service: str, changes: Sequence[FieldChange]
+    ) -> None:
+        if changes:
+            await self.execute(
+                insert(FIELD_CHANGES).values(
+                    [
+                        dict(asdict(change), space_id=self.space.id, identity_id=identity_id, service=service)
+                        for change in changes
+                    ]
+                )
+            )
+
+    async def fields_with_history(self, identity_id: UUID, fields: Sequence[str]) -> set[str]:
+        change = FIELD_CHANGES.c
+        rows = await self.execute(
+            select(change.field)
+            .where(
+                change.space_id == self.space.id, change.identity_id == identity_id, change.field.in_(fields)
+            )
+            .distinct()
+        )
+        return set(rows.scalars())
+
+    async def list_field_changes(self, identity_id: UUID, field: str) -> list[FieldChangeRow]:
+        change = FIELD_CHANGES.c
+        rows = await self.execute(
+            select(FIELD_CHANGES)
+            .where(change.space_id == self.space.id, change.identity_id == identity_id, change.field == field)
+            .order_by(change.changed_at.desc(), change.id.desc())
+        )
+        return [FieldChangeRow(**row) for row in rows.mappings()]
 
     # --------------------------------------------------------- связи
 

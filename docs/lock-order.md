@@ -21,8 +21,9 @@
 3. `ih_region_states`, `ih_verifications`, `ih_credentials`, `ih_sessions`.
 4. `ih_proxies` по ID, затем `ih_proxy_allocations`, `ih_bindings`.
 5. `ih_leases`, `ih_lease_history`.
-6. `ih_provider_operations`.
-7. `ih_events`, `ih_webhook_deliveries`, `ih_notifications`.
+6. `ih_identity_data`, затем `ih_field_changes`. Отсутствующий документ защищает блокировка identity.
+7. `ih_provider_operations`.
+8. `ih_events`, `ih_webhook_deliveries`, `ih_notifications`.
 
 Диспетчер и обслуживание блокируют только строки своих очередей (`SKIP LOCKED`) и никогда не
 блокируют аккаунт на время доставки или сетевого вызова.

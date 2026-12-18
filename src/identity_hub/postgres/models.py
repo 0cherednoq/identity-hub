@@ -10,6 +10,7 @@ Row-Level Security фильтровал по одной колонке без jo
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any
 from uuid import UUID, uuid4
@@ -27,6 +28,7 @@ from sqlalchemy import (
     Integer,
     Interval,
     MetaData,
+    Numeric,
     SmallInteger,
     String,
     Text,
@@ -60,6 +62,7 @@ __all__ = [
     "CredentialsRecord",
     "EventCursorRecord",
     "EventRecord",
+    "FieldChangeRecord",
     "IdentityDataRecord",
     "IdentityHubBase",
     "IdentityLinkRecord",
@@ -564,6 +567,41 @@ class IdentityDataRecord(IdentityHubBase):
     __table_args__ = (
         _identity_fk(),
         Index("ix_ih_identity_data_namespace", "space_id", "namespace"),
+    )
+
+
+class FieldChangeRecord(IdentityHubBase):
+    """Журнал изменений поля. Числовые строки переживают удаление аккаунта."""
+
+    __tablename__ = "ih_field_changes"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    space_id: Mapped[UUID]
+    service: Mapped[str] = mapped_column(String(64))
+    identity_id: Mapped[UUID]
+    field: Mapped[str] = mapped_column(String)
+    changed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.statement_timestamp()
+    )
+    kind: Mapped[str] = mapped_column(String(16))
+    old_num: Mapped[Decimal | None] = mapped_column(Numeric)
+    new_num: Mapped[Decimal | None] = mapped_column(Numeric)
+    delta: Mapped[Decimal | None] = mapped_column(Numeric)
+    old_text: Mapped[str | None] = mapped_column(Text)
+    new_text: Mapped[str | None] = mapped_column(Text)
+    actor: Mapped[str] = mapped_column(String)
+    lease_id: Mapped[UUID | None]
+    reason: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (
+        CheckConstraint("kind IN ('initial', 'change', 'correction', 'removed')", name="kind_valid"),
+        CheckConstraint(
+            "(old_num IS NULL AND new_num IS NULL AND delta IS NULL) "
+            "OR (old_text IS NULL AND new_text IS NULL)",
+            name="value_type",
+        ),
+        Index("ix_ih_field_changes_identity_field", "identity_id", "field", changed_at.desc(), id.desc()),
+        Index("ix_ih_field_changes_space_service_field", "space_id", "service", "field", "changed_at"),
     )
 
 
