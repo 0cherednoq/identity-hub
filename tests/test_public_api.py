@@ -357,6 +357,14 @@ def test_data_patch_is_public_and_documented() -> None:
     assert "`space.data.patch`" in guide
 
 
+def test_data_increment_is_public_and_documented() -> None:
+    from identity_hub.api.data import IdentityData
+
+    assert callable(IdentityData.increment)
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert "`space.data.increment`" in guide
+
+
 def test_import_problem_is_public_and_documented() -> None:
     from identity_hub.importing import ImportProblem
 

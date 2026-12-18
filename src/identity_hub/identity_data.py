@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
@@ -14,8 +15,16 @@ from pydantic_core import PydanticUndefined, to_jsonable_python
 
 from identity_hub._space import SpaceBase
 from identity_hub.domain.data import validate_json_payload, validate_model
-from identity_hub.domain.field_changes import FieldChange, field_change
+from identity_hub.domain.field_changes import (
+    NUMERIC_KINDS,
+    FieldChange,
+    decimal_add,
+    field_change,
+    numeric_value,
+)
 from identity_hub.domain.fields import DataNamespace, FieldInfo, check_namespace, field_annotation
+from identity_hub.domain.idempotency import DATA_FAMILY, fingerprint
+from identity_hub.domain.idempotency import namespace as key_namespace
 from identity_hub.domain.payloads import model_from_payload, model_payload, payload_input
 from identity_hub.errors import (
     ConcurrentModification,
@@ -25,7 +34,7 @@ from identity_hub.errors import (
     ValidationFailed,
 )
 from identity_hub.service import Service
-from identity_hub.store.base import DataRow, StoreTx
+from identity_hub.store.base import DataRow, IdempotencyRequest, StoreTx
 
 __all__ = ["DataRecord", "IdentityDataMixin"]
 
@@ -124,15 +133,61 @@ class IdentityDataMixin(SpaceBase):
         schema_version: int | None = None,
         correction: bool = False,
         reason: str | None = None,
+        increment: bool = False,
+        idempotency_key: str | None = None,
     ) -> int:
         check_namespace(namespace)
         if not actor.strip():
             raise ValidationFailed("actor: требуется имя автора")
-        async with self._tx() as tx:
+        async with self._tx(checked=idempotency_key is None) as tx:
+            if idempotency_key is not None:
+                assert isinstance(value, Mapping)
+                if not idempotency_key or len(idempotency_key) > 256:
+                    raise ValidationFailed("idempotency_key: от 1 до 256 символов")
+                scope = key_namespace(tx.space.id, DATA_FAMILY)
+                claim = await tx.claim_idempotency_key(
+                    IdempotencyRequest(
+                        namespace=scope,
+                        key=idempotency_key,
+                        operation="increment",
+                        fingerprint=fingerprint(
+                            "increment",
+                            {
+                                "identity_id": identity_id,
+                                "namespace": namespace,
+                                "actor": actor,
+                                "deltas": {name: _decimal_key(delta) for name, delta in value.items()},
+                            },
+                        ),
+                        ttl=self.hub.retention.operation_keys,
+                        owner_identity_id=identity_id,
+                        allow_legacy=False,
+                    )
+                )
+                await self._check_expected(tx)
+                if not claim.claimed:
+                    version = (claim.result or {}).get("version")
+                    if (
+                        claim.result_type != DATA_FAMILY
+                        or claim.result_version != 1
+                        or type(version) is not int
+                    ):
+                        raise ConcurrentModification("idempotency_key", "increment")
+                    return version
             await tx.lock_identities([identity_id])
             identity = await self._identity(tx, identity_id)
             service = await self._data_service(identity.service)
             declared = _declaration(service, namespace)
+            fields = (
+                tuple(
+                    field
+                    for field in service.fields.values()
+                    if field.source == "data" and field.namespace == namespace
+                )
+                if service is not None
+                else ()
+            )
+            baselines: dict[str, Decimal] = {}
             row = await tx.lock_data(identity_id, namespace)
             current_version = row.version if row is not None else None
             replacing = isinstance(value, BaseModel)
@@ -155,20 +210,14 @@ class IdentityDataMixin(SpaceBase):
                         f"identity_data {namespace}: ожидалась версия схемы {schema_version}"
                     )
                 raw = payload_input(declared.model, row.data) if row is not None else {}
+                if increment:
+                    value, baselines = _increment_patch(declared.model, fields, raw, value)
                 merged = _merge_patch(declared.model, raw, value)
                 model = validate_model(declared.model, merged, f"identity_data.{namespace}")
 
             data = model_payload(model)
             validate_json_payload(data, f"identity_data.{namespace}")
-            historical = (
-                tuple(
-                    field
-                    for field in service.fields.values()
-                    if field.source == "data" and field.namespace == namespace and field.history
-                )
-                if service is not None
-                else ()
-            )
+            historical = tuple(field for field in fields if field.history)
             changes: list[FieldChange] = []
             if declared is not None and historical:
                 changes = await _calculate_changes(
@@ -182,13 +231,51 @@ class IdentityDataMixin(SpaceBase):
                     actor=actor,
                     correction=correction,
                     reason=reason,
+                    baselines=baselines,
                 )
             version = await tx.save_data(identity_id, namespace, data, schema_version, current_version)
             if version is None:
                 raise ConcurrentModification("identity_data", f"{identity_id}/{namespace}", expected_version)
             if changes:
                 await tx.insert_field_changes(identity_id, identity.service, changes)
+            if idempotency_key is not None:
+                await tx.complete_idempotency_key(
+                    key_namespace(tx.space.id, DATA_FAMILY),
+                    idempotency_key,
+                    "succeeded",
+                    result_type=DATA_FAMILY,
+                    result_version=1,
+                    result={"version": version},
+                )
             return version
+
+    async def _increment_data(
+        self,
+        identity_id: UUID,
+        namespace: str,
+        deltas: Mapping[str, int | float | Decimal],
+        *,
+        actor: str,
+        idempotency_key: str | None = None,
+    ) -> int:
+        if not deltas:
+            raise ValidationFailed("increment: требуется хотя бы одно поле")
+        values: dict[str, Decimal] = {}
+        for name, delta in deltas.items():
+            if not isinstance(delta, int | float | Decimal) or isinstance(delta, bool):
+                raise ValidationFailed(f"increment: {name}: требуется число")
+            number = numeric_value(delta)
+            assert number is not None
+            values[name] = number
+        return await self._write_data(
+            identity_id,
+            namespace,
+            values,
+            expected_version=None,
+            actor=actor,
+            increment=True,
+            idempotency_key=idempotency_key,
+        )
 
     async def _data_schema_version(
         self, service: str, namespace: str, model: type[BaseModel], version: int | None
@@ -279,6 +366,48 @@ def _default_value(model: type[BaseModel], path: tuple[str, ...], previous: Mapp
     return None
 
 
+def _decimal_key(value: Decimal) -> str:
+    """Каноническая запись прибавки без округления и незначащих нулей."""
+    if not value:
+        return "0"
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _increment_patch(
+    model: type[BaseModel],
+    fields: tuple[FieldInfo, ...],
+    current: Mapping[str, Any],
+    deltas: Mapping[str, Decimal],
+) -> tuple[dict[str, Any], dict[str, Decimal]]:
+    """Подготовить изменение по путям каталога и начальные остатки для журнала."""
+    by_name = {".".join(field.path): field for field in fields if field.kind in NUMERIC_KINDS}
+    patch: dict[str, Any] = {}
+    baselines: dict[str, Decimal] = {}
+    for name, delta in deltas.items():
+        field = by_name.get(name)
+        if field is None:
+            raise ValidationFailed(f"increment: {name}: требуется объявленное числовое поле")
+        before = _at_path(current, field.path)
+        if before is None:
+            before = _default_value(model, field.path, current)
+        baseline = numeric_value(before)
+        if baseline is None:
+            raise ValidationFailed(f"increment: {name}: начальное значение неизвестно")
+        baselines[field.key] = baseline
+        new_value = decimal_add(baseline, delta)
+        value: Decimal | int | float = new_value
+        if field.kind == "integer" and new_value == new_value.to_integral_value():
+            value = int(new_value)
+        elif field.kind == "number":
+            value = float(new_value)
+        node = patch
+        for part in field.path[:-1]:
+            node = node.setdefault(part, {})
+        node[field.path[-1]] = value
+    return patch, baselines
+
+
 async def _calculate_changes(
     tx: StoreTx,
     identity_id: UUID,
@@ -291,20 +420,37 @@ async def _calculate_changes(
     actor: str,
     correction: bool,
     reason: str | None,
+    baselines: Mapping[str, Decimal],
 ) -> list[FieldChange]:
     existing = await tx.fields_with_history(identity_id, [field.key for field in fields])
     changes = []
     for field in fields:
         before, after = _at_path(old, field.path), _at_path(new, field.path)
+        has_history = field.key in existing
+        if field.key in baselines:
+            baseline = baselines[field.key]
+            if after is None:
+                raise ValidationFailed(f"increment: {field.key}: результат неизвестен")
+            if not has_history or before is None:
+                changes.append(
+                    FieldChange(
+                        field=field.key,
+                        kind="initial",
+                        new_num=baseline,
+                        actor=actor,
+                    )
+                )
+            before = baseline
+            has_history = True
         change = field_change(
             field,
             before,
             after,
             explicit=_explicit(explicit, field.path),
-            has_history=field.key in existing,
+            has_history=has_history,
             default=(
                 _default_value(model, field.path, old)
-                if before is not None and after is not None and before != after and field.key not in existing
+                if before is not None and after is not None and before != after and not has_history
                 else None
             ),
             actor=actor,

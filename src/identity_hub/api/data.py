@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
@@ -79,4 +80,18 @@ class IdentityData(Namespace):
             expected_version=expected_version,
             correction=correction,
             reason=reason,
+        )
+
+    async def increment(
+        self,
+        identity_id: UUID,
+        namespace: str,
+        deltas: Mapping[str, int | float | Decimal],
+        *,
+        actor: str,
+        idempotency_key: str | None = None,
+    ) -> int:
+        """Прибавить числа к полям объявленного документа и вернуть новую версию."""
+        return await self._space._increment_data(
+            identity_id, namespace, deltas, actor=actor, idempotency_key=idempotency_key
         )

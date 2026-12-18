@@ -23,6 +23,7 @@ from pydantic import SecretBytes, SecretStr
 from identity_hub.domain.fingerprint import sha256
 
 __all__ = [
+    "DATA_FAMILY",
     "FINGERPRINT_VERSION",
     "LEASE_FAMILY",
     "LEGACY_FINGERPRINT_VERSION",
@@ -48,6 +49,9 @@ LEASE_FAMILY: Final = "lease"
 
 SECRETS_FAMILY: Final = "secrets"
 """Семейство команд `secrets.replace_credentials` / `replace_session` с `idempotency_key` (D-208)."""
+
+DATA_FAMILY: Final = "data"
+"""Семейство команд `data.increment` с ключом идемпотентности."""
 
 
 def namespace(space_id: UUID, family: str) -> str:

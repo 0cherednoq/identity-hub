@@ -1,11 +1,12 @@
 """Запись объявленных документов и атомарность истории на обоих хранилищах."""
 
+from decimal import Decimal
 from uuid import UUID
 
 import pytest
 from tests.fixtures.data_journal import BALANCE, COINS, NAMESPACE, Details, Wallet, create_wallet
 
-from identity_hub import ConcurrentModification, SpaceHandle, ValidationFailed
+from identity_hub import ConcurrentModification, IdempotencyConflict, SpaceHandle, ValidationFailed
 
 pytestmark = pytest.mark.conformance
 
@@ -110,3 +111,69 @@ async def test_patch_rollback(space: SpaceHandle, wallet_id: UUID, monkeypatch: 
     assert result is not None and result.version == 1 and result.value.coins == 3
     async with space._tx() as tx:
         assert [r.new_num for r in await tx.list_field_changes(wallet_id, COINS)] == [3]
+
+
+async def test_increment_multiple_fields(space: SpaceHandle, wallet_id: UUID) -> None:
+    version = await space.data.increment(
+        wallet_id,
+        NAMESPACE,
+        {"coins": 5, "balance": Decimal("0.025"), "details.level": 1, "count": 3},
+        actor="worker",
+        idempotency_key="one",
+    )
+    assert version == 1
+    assert (
+        await space.data.increment(
+            wallet_id,
+            NAMESPACE,
+            {"coins": Decimal("5.0"), "balance": Decimal("0.0250"), "details.level": 1, "count": 3},
+            actor="worker",
+            idempotency_key="one",
+        )
+        == version
+    )
+    with pytest.raises(IdempotencyConflict):
+        await space.data.increment(wallet_id, NAMESPACE, {"coins": 7}, actor="worker", idempotency_key="one")
+    await space.data.increment(
+        wallet_id, NAMESPACE, {"coins": -2, "balance": Decimal("-0.005")}, actor="worker"
+    )
+    record = await space.data.load(wallet_id, NAMESPACE, Wallet)
+    assert record is not None and record.version == 2
+    assert record.value.coins == 3 and record.value.balance == Decimal("0.020")
+    assert record.value.details.level == 1 and record.value.count == 3
+    async with space._tx() as tx:
+        for field, baseline, deltas in (
+            (COINS, 0, [-2, 5]),
+            (BALANCE, Decimal("0"), [Decimal("-0.005"), Decimal("0.025")]),
+        ):
+            rows = await tx.list_field_changes(wallet_id, field)
+            assert [row.kind for row in rows] == ["change", "change", "initial"]
+            assert [row.delta for row in rows[:-1]] == deltas
+            assert rows[-1].new_num == baseline
+    for invalid in (
+        {"coins": -4, "balance": 1},
+        {"coins": Decimal("0.1")},
+        {"optional": 1},
+        {"details.label": 1},
+        {"unknown": 1},
+    ):
+        with pytest.raises(ValidationFailed):
+            await space.data.increment(wallet_id, NAMESPACE, invalid, actor="worker", idempotency_key="retry")
+        assert await space.data.load(wallet_id, NAMESPACE, Wallet) == record
+    assert (
+        await space.data.increment(
+            wallet_id, NAMESPACE, {"coins": -3}, actor="worker", idempotency_key="retry"
+        )
+        == 3
+    )
+
+
+async def test_increment_baseline_existing_document(space: SpaceHandle, wallet_id: UUID) -> None:
+    await space.data.save(wallet_id, NAMESPACE, Wallet(), expected_version=None)
+    await space.data.increment(wallet_id, NAMESPACE, {"coins": 2}, actor="worker")
+    async with space._tx() as tx:
+        rows = await tx.list_field_changes(wallet_id, COINS)
+        assert [(row.kind, row.new_num, row.delta) for row in rows] == [
+            ("change", 2, 2),
+            ("initial", 0, None),
+        ]
