@@ -8,6 +8,14 @@
 
 ### Added
 
+- BN5.6: HTTP-раздел `fields`. `POST /v1/spaces/{space}/services/{service}/accounts/aggregate`
+  считает меры по аккаунтам, отобранным теми же `q` и `filters`, что у `accounts/query`.
+  `GET /v1/spaces/{space}/accounts/{id}/fields/{key}/history` отдаёт страницу истории поля с
+  курсором и периодом, `GET /v1/spaces/{space}/services/{service}/fields/{key}/series` — ряд
+  прироста или остатка с `null` для точек без данных, `POST /v1/spaces/{space}/fields/rebuild-hours`
+  пересчитывает приросты за период (право `write`). Ключ поля в адресе пишется как в каталоге,
+  с точками. Команда аккаунта `patch_data` правит поля `Service.data` из карточки как
+  `correction`; для числового поля с историей нужна `reason`.
 - BN6.4: чего не хватало экранам админки. `hub.spaces.update(slug, title=..., timezone=...,
   actor=...)` переименовывает пространство и меняет часовой пояс IANA; slug не меняется,
   изменение пишет новое событие `space.updated` (группа `space`). `space.admin.lease_logs`

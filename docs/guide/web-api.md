@@ -196,6 +196,10 @@ def create_app(hub: IdentityHub) -> FastAPI:
 | `POST /v1/spaces/{space}/proxies/delete-down` | Удаление неработающих прокси без аккаунтов | `proxies` |
 | `GET, POST /v1/spaces/{space}/services/{service}/proxy-rules` | Правила прокси сервиса: чтение, расчёт, сохранение | `proxies` |
 | `POST /v1/spaces/{space}/services/{service}/proxies/replace-down` | «Заменить сейчас»: расчёт и выполнение | `proxies` |
+| `POST /v1/spaces/{space}/services/{service}/accounts/aggregate` | Итоги полей по отобранным аккаунтам | `fields` |
+| `GET /v1/spaces/{space}/accounts/{id}/fields/{key}/history` | Страница истории поля аккаунта | `fields` |
+| `GET /v1/spaces/{space}/services/{service}/fields/{key}/series` | Ряд прироста или остатка поля | `fields` |
+| `POST /v1/spaces/{space}/fields/rebuild-hours` | Ручной пересчёт приростов за период | `fields` |
 
 По умолчанию включены все разделы. Передайте `include={"catalog"}`, чтобы включить
 только каталог, или `exclude={"catalog"}`, чтобы выключить его. `include=set()`
@@ -321,10 +325,18 @@ def create_app(hub: IdentityHub) -> FastAPI:
 | `replace_credentials` | `credentials`, необязательный `reset_auth` |
 | `replace_session` | `session`, необязательные `slot`, `expires_at`, `mode`, `expected_session_revision` |
 | `delete` | Необязательный `revoke` для отзыва живой аренды |
+| `patch_data` | `namespace`, `changes`, `reason`, необязательная `expected_version` |
 
 Длительности `for_` и `pin_for` принимают секунды или строки ISO 8601.
 Для `until` и `expires_at` указывайте часовой пояс. Параметры `update_labels`
 и `update_profile` сливаются с текущими значениями, `null` в значении удаляет ключ.
+
+`patch_data` правит поля документа `Service.data` из карточки через `space.data.patch`:
+`changes` меняет только переданные поля, в том числе внутри вложенных моделей. Правка
+записывается в журнал как ручная (`correction`) с причиной `reason`. Для числового поля
+с историей `reason` обязательна, иначе 422. Версию документа из `data.<неймспейс>.version`
+карточки передавайте в `params.expected_version`: при устаревшей версии ответ 409
+`concurrent_modification`. Поле `revision` для этой команды не принимается.
 
 ## Действия с выбранными
 
@@ -490,6 +502,51 @@ UUID перед выполнением. Проверка ожидаемой ре
 `group_by` из `service`, `batch`, `tag`, `proxy_pool`. Для `cohorts` повторяйте
 параметр `offsets` для каждого смещения в днях. `funnel`, `time-to`, `cohorts`,
 `ban-rate` и `utilization` принимают необязательный `service`.
+
+## Поля: итоги, история и ряды
+
+Раздел `fields` включён по умолчанию. Чтение требует `read`, пересчёт требует `write`.
+Префикс ниже — `/v1/spaces/{space}`. Ключ поля в адресе пишется как в каталоге, например
+`data.farm.wallet.coins`: точки входят в ключ и не делят путь.
+
+`POST /services/{service}/accounts/aggregate` считает меры по всем аккаунтам сервиса, которые
+отбирают `q` и `filters`. Условия разбираются той же функцией, что у `accounts/query` и
+`accounts/facets`, поэтому итог относится к тем же аккаунтам, что и `total` списка, а не к
+странице.
+
+```json
+{
+  "measures": [{"field": "data.farm.wallet.coins", "action": "sum"}],
+  "group_by": "standing",
+  "q": "tag:daily",
+  "filters": {"lifecycle": ["ready"]}
+}
+```
+
+`action` принимает `sum`, `avg`, `min`, `max` и `count`, правила те же, что у
+`space.fields.aggregate` ([итоги по полям](02-services.md#итоги-по-полям)). Ответ содержит
+`total` и `groups`. У каждой группы есть `key`, `accounts`, `other` и `measures` в порядке
+запроса: `value`, `with_value` и `invalid`. Числовые итоги приходят строкой, чтобы не терять
+точность. Без `group_by` список `groups` пуст.
+
+`GET /accounts/{id}/fields/{key}/history` возвращает `items` от новых записей к старым и
+`next_cursor`. Передайте его в `cursor`, чтобы получить следующую страницу. `limit` от 1 до 500,
+по умолчанию 100. `start` и `end` с часовым поясом ограничивают время: `start <= changed_at < end`.
+У записи есть `changed_at`, `kind` (`initial`, `change`, `correction`, `removed`), `old`, `new`,
+`delta`, `actor`, `lease_id` и `reason`. Числа приходят строкой. Поле без истории даёт 422,
+аккаунт другого пространства 404.
+
+`GET /services/{service}/fields/{key}/series` принимает `start` и `end` с часовым поясом,
+`mode` (`increase` по умолчанию или `balance`) и `bucket` (`hour` по умолчанию или `day`).
+Ответ содержит до 1000 точек `points` от старых к новым. У точки есть `start`, `value`,
+`increase`, `decrease`, `changes` для прироста и `accounts`, `standings`, `taken_at` для
+остатка. Если за интервал нет пересчитанного часа или среза, `value` равно `null`, а не нулю.
+Сутки считаются в часовом поясе пространства, смысл режимов описан у
+[`space.fields.series`](03-accounts.md#приросты-и-остатки).
+
+`POST /fields/rebuild-hours` принимает `start`, `end` с часовым поясом и `force` (по умолчанию
+`false`) и пересчитывает приросты полей пространства за период из журнала. Ответ содержит
+число строк итогов `rows`. Период старше срока хранения журнала без `force: true` даёт 422.
 
 ## Прокси
 

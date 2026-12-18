@@ -11,6 +11,7 @@ from uuid import UUID
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, ValidationError
 
 from identity_hub import BatchResult, Lifecycle, Override, SpaceHandle
+from identity_hub.domain.field_changes import NUMERIC_KINDS, is_explicit
 from identity_hub.errors import ValidationFailed
 from identity_hub.web._account_list_models import AccountConditions
 from identity_hub.web._errors import ErrorBody
@@ -39,6 +40,7 @@ type Action = Literal[
     "replace_credentials",
     "replace_session",
     "delete",
+    "patch_data",
 ]
 
 
@@ -119,6 +121,37 @@ class _Delete(_Params):
     revoke: bool = False
 
 
+class _DataPatch(_Params):
+    """Ручная правка полей документа `Service.data` из карточки: пишется как `correction`."""
+
+    namespace: str
+    changes: dict[str, Any]
+    reason: str | None = None
+    expected_version: Revision | None = None
+
+    async def apply(self, handle: SpaceHandle, identity_id: UUID, *, actor: str) -> None:
+        if self.reason is None or not self.reason.strip():
+            service = (await handle.identities.get(identity_id)).service
+            for field in (await handle.fields.catalog(service)).values():
+                if (
+                    field.source == "data"
+                    and field.namespace == self.namespace
+                    and field.history
+                    and field.kind in NUMERIC_KINDS
+                    and is_explicit(self.changes, field.path)
+                ):
+                    raise ValidationFailed(f"{field.key}: правка числового поля с историей требует reason")
+        await handle.data.patch(
+            identity_id,
+            self.namespace,
+            self.changes,
+            actor=actor,
+            expected_version=self.expected_version,
+            correction=True,
+            reason=self.reason,
+        )
+
+
 _ACTION_PARAMS: dict[Action, type[_Params]] = {
     "add_tags": _Tags,
     "remove_tags": _Tags,
@@ -141,6 +174,7 @@ _ACTION_PARAMS: dict[Action, type[_Params]] = {
     "replace_credentials": _Credentials,
     "replace_session": _Session,
     "delete": _Delete,
+    "patch_data": _DataPatch,
 }
 
 
@@ -152,6 +186,8 @@ class AccountCommandRequest(BaseModel):
     revision: Revision | None = None
 
     def to_command(self) -> AccountCommand:
+        if self.action == "patch_data" and self.revision is not None:
+            raise ValidationFailed("patch_data: вместо revision передайте params.expected_version")
         return AccountCommand(self.action, _parse_params(self.action, self.params))
 
 
@@ -216,6 +252,9 @@ class AccountCommand:
         }
         if isinstance(self.params, _Override):
             await identities.override(identity_id, self.params.to_override(actor), expected_revision=revision)
+            return
+        if isinstance(self.params, _DataPatch):
+            await self.params.apply(handle, identity_id, actor=actor)
             return
         method = methods.get(self.action) or getattr(identities, self.action)
         await method(identity_id, **dict(self.params), actor=actor, expected_revision=revision)

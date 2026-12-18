@@ -18,6 +18,7 @@ from identity_hub.web._auth import Auth, require_principal
 from identity_hub.web._catalog import catalog_routes
 from identity_hub.web._errors import error_response, error_specs, schema_response
 from identity_hub.web._events import events_routes
+from identity_hub.web._fields import fields_routes
 from identity_hub.web._geo import geo_routes
 from identity_hub.web._imports import imports_routes
 from identity_hub.web._leases import leases_routes
@@ -39,6 +40,7 @@ _SECTIONS = frozenset(
         "imports",
         "geo",
         "proxies",
+        "fields",
     }
 )
 
@@ -108,6 +110,8 @@ def create_identity_api(
         routes.append(geo_routes(hub, auth, geo, max_upload_bytes))
     if "proxies" in sections:
         routes.append(proxies_routes(hub, auth))
+    if "fields" in sections:
+        routes.append(fields_routes(hub, auth))
     return Litestar(
         route_handlers=routes,
         exception_handlers={Exception: error_response},

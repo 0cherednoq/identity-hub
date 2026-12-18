@@ -307,7 +307,8 @@
               "unpin",
               "replace_credentials",
               "replace_session",
-              "delete"
+              "delete",
+              "patch_data"
             ],
             "type": "string"
           },
@@ -565,6 +566,53 @@
           "defaults"
         ],
         "title": "AccountViewOptionsResponse",
+        "type": "object"
+      },
+      "AggregateGroupResponse": {
+        "properties": {
+          "accounts": {
+            "type": "integer"
+          },
+          "key": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "measures": {
+            "items": {
+              "$ref": "#/components/schemas/MeasureResultResponse"
+            },
+            "type": "array"
+          },
+          "other": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "accounts",
+          "key",
+          "measures",
+          "other"
+        ],
+        "title": "AggregateGroupResponse",
         "type": "object"
       },
       "AnalyticsPointResponse": {
@@ -915,7 +963,8 @@
               "unpin",
               "replace_credentials",
               "replace_session",
-              "delete"
+              "delete",
+              "patch_data"
             ],
             "type": "string"
           },
@@ -1472,6 +1521,303 @@
           "states"
         ],
         "title": "FactorCountResponse",
+        "type": "object"
+      },
+      "FieldAggregateRequest": {
+        "properties": {
+          "filters": {
+            "additionalProperties": {},
+            "type": "object"
+          },
+          "group_by": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "measures": {
+            "items": {
+              "$ref": "#/components/schemas/MeasureRequest"
+            },
+            "type": "array"
+          },
+          "q": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "required": [
+          "measures"
+        ],
+        "title": "FieldAggregateRequest",
+        "type": "object"
+      },
+      "FieldAggregateResponse": {
+        "properties": {
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/AggregateGroupResponse"
+            },
+            "type": "array"
+          },
+          "total": {
+            "$ref": "#/components/schemas/AggregateGroupResponse"
+          }
+        },
+        "required": [
+          "groups",
+          "total"
+        ],
+        "title": "FieldAggregateResponse",
+        "type": "object"
+      },
+      "FieldBalanceResponse": {
+        "properties": {
+          "accounts": {
+            "type": "integer"
+          },
+          "maximum": {
+            "type": "string"
+          },
+          "minimum": {
+            "type": "string"
+          },
+          "standing": {
+            "type": "string"
+          },
+          "total": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "accounts",
+          "maximum",
+          "minimum",
+          "standing",
+          "total"
+        ],
+        "title": "FieldBalanceResponse",
+        "type": "object"
+      },
+      "FieldHistoryEntryResponse": {
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "changed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "delta": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "enum": [
+              "initial",
+              "change",
+              "correction",
+              "removed"
+            ],
+            "type": "string"
+          },
+          "lease_id": {
+            "oneOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "new": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "old": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "actor",
+          "changed_at",
+          "delta",
+          "kind",
+          "lease_id",
+          "new",
+          "old",
+          "reason"
+        ],
+        "title": "FieldHistoryEntryResponse",
+        "type": "object"
+      },
+      "FieldHistoryResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/FieldHistoryEntryResponse"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "FieldHistoryResponse",
+        "type": "object"
+      },
+      "FieldSeriesPointResponse": {
+        "properties": {
+          "accounts": {
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "changes": {
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "decrease": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "increase": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "standings": {
+            "items": {
+              "$ref": "#/components/schemas/FieldBalanceResponse"
+            },
+            "type": "array"
+          },
+          "start": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "taken_at": {
+            "oneOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "value": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "accounts",
+          "changes",
+          "decrease",
+          "increase",
+          "standings",
+          "start",
+          "taken_at",
+          "value"
+        ],
+        "title": "FieldSeriesPointResponse",
+        "type": "object"
+      },
+      "FieldSeriesResponse": {
+        "properties": {
+          "points": {
+            "items": {
+              "$ref": "#/components/schemas/FieldSeriesPointResponse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "points"
+        ],
+        "title": "FieldSeriesResponse",
         "type": "object"
       },
       "FilterBlockResponse": {
@@ -3259,6 +3605,67 @@
           "spaces"
         ],
         "title": "MeResponse",
+        "type": "object"
+      },
+      "MeasureRequest": {
+        "properties": {
+          "action": {
+            "enum": [
+              "sum",
+              "avg",
+              "min",
+              "max",
+              "count"
+            ],
+            "type": "string"
+          },
+          "field": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "field"
+        ],
+        "title": "MeasureRequest",
+        "type": "object"
+      },
+      "MeasureResultResponse": {
+        "properties": {
+          "invalid": {
+            "type": "integer"
+          },
+          "value": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "with_value": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "invalid",
+          "value",
+          "with_value"
+        ],
+        "title": "MeasureResultResponse",
         "type": "object"
       },
       "NotificationChannelResponse": {
@@ -5592,6 +5999,40 @@
           "rate"
         ],
         "title": "RateItemResponse",
+        "type": "object"
+      },
+      "RebuildHoursRequest": {
+        "properties": {
+          "end": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "force": {
+            "default": false,
+            "type": "boolean"
+          },
+          "start": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "end",
+          "start"
+        ],
+        "title": "RebuildHoursRequest",
+        "type": "object"
+      },
+      "RebuildHoursResponse": {
+        "properties": {
+          "rows": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rows"
+        ],
+        "title": "RebuildHoursResponse",
         "type": "object"
       },
       "RequirementCountResponse": {
@@ -8290,6 +8731,195 @@
         ]
       }
     },
+    "/v1/spaces/{space}/accounts/{id}/fields/{key}/history": {
+      "get": {
+        "deprecated": false,
+        "operationId": "V1SpacesAccountsIdFieldsKeyHistoryHistory",
+        "parameters": [
+          {
+            "deprecated": false,
+            "in": "path",
+            "name": "space",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "allowEmptyValue": false,
+            "allowReserved": false,
+            "deprecated": false,
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "allowEmptyValue": false,
+            "allowReserved": false,
+            "deprecated": false,
+            "in": "query",
+            "name": "end",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "allowEmptyValue": false,
+            "allowReserved": false,
+            "deprecated": false,
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "type": "integer"
+            }
+          },
+          {
+            "allowEmptyValue": false,
+            "allowReserved": false,
+            "deprecated": false,
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FieldHistoryResponse"
+                }
+              }
+            },
+            "description": "Request fulfilled, document follows",
+            "headers": {
+              "Cache-Control": {
+                "deprecated": false,
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Некорректный запрос"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Требуется вход"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Доступ запрещён"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Объект не найден"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Ошибка проверки данных"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Внутренняя ошибка"
+          }
+        },
+        "summary": "History",
+        "tags": [
+          "fields"
+        ]
+      }
+    },
     "/v1/spaces/{space}/analytics/ban-rate": {
       "get": {
         "deprecated": false,
@@ -9855,6 +10485,110 @@
         "summary": "EventDetail",
         "tags": [
           "events"
+        ]
+      }
+    },
+    "/v1/spaces/{space}/fields/rebuild-hours": {
+      "post": {
+        "deprecated": false,
+        "operationId": "V1SpacesFieldsRebuildHoursRebuildHours",
+        "parameters": [
+          {
+            "deprecated": false,
+            "in": "path",
+            "name": "space",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RebuildHoursRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RebuildHoursResponse"
+                }
+              }
+            },
+            "description": "Request fulfilled, document follows",
+            "headers": {}
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Некорректный запрос"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Требуется вход"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Доступ запрещён"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Объект не найден"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Ошибка проверки данных"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Внутренняя ошибка"
+          }
+        },
+        "summary": "RebuildHours",
+        "tags": [
+          "fields"
         ]
       }
     },
@@ -15690,6 +16424,127 @@
         ]
       }
     },
+    "/v1/spaces/{space}/services/{service}/accounts/aggregate": {
+      "post": {
+        "deprecated": false,
+        "operationId": "V1SpacesServicesAccountsAggregateAggregate",
+        "parameters": [
+          {
+            "deprecated": false,
+            "in": "path",
+            "name": "space",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "in": "path",
+            "name": "service",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FieldAggregateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FieldAggregateResponse"
+                }
+              }
+            },
+            "description": "Request fulfilled, document follows",
+            "headers": {
+              "Cache-Control": {
+                "deprecated": false,
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Некорректный запрос"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Требуется вход"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Доступ запрещён"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Объект не найден"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Ошибка проверки данных"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Внутренняя ошибка"
+          }
+        },
+        "summary": "Aggregate",
+        "tags": [
+          "fields"
+        ]
+      }
+    },
     "/v1/spaces/{space}/services/{service}/fields": {
       "get": {
         "deprecated": false,
@@ -15793,6 +16648,182 @@
         "summary": "Fields",
         "tags": [
           "catalog"
+        ]
+      }
+    },
+    "/v1/spaces/{space}/services/{service}/fields/{key}/series": {
+      "get": {
+        "deprecated": false,
+        "operationId": "V1SpacesServicesFieldsKeySeriesSeries",
+        "parameters": [
+          {
+            "deprecated": false,
+            "in": "path",
+            "name": "space",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "in": "path",
+            "name": "service",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "deprecated": false,
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "allowEmptyValue": false,
+            "allowReserved": false,
+            "deprecated": false,
+            "in": "query",
+            "name": "start",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "allowEmptyValue": false,
+            "allowReserved": false,
+            "deprecated": false,
+            "in": "query",
+            "name": "end",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "allowEmptyValue": false,
+            "allowReserved": false,
+            "deprecated": false,
+            "in": "query",
+            "name": "mode",
+            "required": false,
+            "schema": {
+              "default": "increase",
+              "enum": [
+                "increase",
+                "balance"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "allowEmptyValue": false,
+            "allowReserved": false,
+            "deprecated": false,
+            "in": "query",
+            "name": "bucket",
+            "required": false,
+            "schema": {
+              "default": "hour",
+              "enum": [
+                "hour",
+                "day"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FieldSeriesResponse"
+                }
+              }
+            },
+            "description": "Request fulfilled, document follows",
+            "headers": {
+              "Cache-Control": {
+                "deprecated": false,
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Некорректный запрос"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Требуется вход"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Доступ запрещён"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Объект не найден"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Ошибка проверки данных"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Внутренняя ошибка"
+          }
+        },
+        "summary": "Series",
+        "tags": [
+          "fields"
         ]
       }
     },
