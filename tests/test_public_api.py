@@ -439,6 +439,16 @@ def test_proxy_import_check_is_public_and_documented() -> None:
     assert all(f"`{name}`" in guide for name in (*names, "proxies.check", 'on_existing="update"'))
 
 
+def test_geo_module_is_public_and_documented() -> None:
+    import identity_hub.geo as geo
+
+    guide = (ROOT / "docs/guide/09-proxies.md").read_text(encoding="utf-8")
+    assert all(f"`{name}" in guide for name in geo.__all__)
+    assert {"country", "country_source"} <= set(identity_hub.ProxyCheckItem.__dataclass_fields__)
+    api = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert all(f"`{name}`" in api for name in ("identity_hub.geo", "GeoDatabase", "country_source"))
+
+
 def test_proxy_check_time_is_public_and_documented() -> None:
     assert hasattr(identity_hub.Proxy, "checked_at")
     guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")

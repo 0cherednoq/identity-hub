@@ -1,5 +1,6 @@
 """Сборка HTTP API для проекта, который управляет хабом."""
 
+import os
 from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
@@ -10,12 +11,14 @@ from litestar.openapi.plugins import JsonRenderPlugin
 from litestar.types import ControllerRouterHandler
 
 from identity_hub import IdentityHub
+from identity_hub.geo import GeoDatabase
 from identity_hub.web._accounts import accounts_routes
 from identity_hub.web._analytics import analytics_routes
 from identity_hub.web._auth import Auth, require_principal
 from identity_hub.web._catalog import catalog_routes
 from identity_hub.web._errors import error_response, error_specs, schema_response
 from identity_hub.web._events import events_routes
+from identity_hub.web._geo import geo_routes
 from identity_hub.web._imports import imports_routes
 from identity_hub.web._leases import leases_routes
 from identity_hub.web._notifications import notifications_routes
@@ -33,6 +36,7 @@ _SECTIONS = frozenset(
         "accounts",
         "analytics",
         "imports",
+        "geo",
     }
 )
 
@@ -52,8 +56,13 @@ def create_identity_api(
     exclude: Collection[str] | None = None,
     openapi: bool = True,
     max_upload_bytes: int = 100 * 1024 * 1024,
+    geo: GeoDatabase | str | os.PathLike[str] | None = None,
 ) -> Litestar:
-    """Создать HTTP API. За запуск и закрытие hub отвечает проект."""
+    """Создать HTTP API. За запуск и закрытие hub отвечает проект.
+
+    `geo` — каталог базы стран или готовая `GeoDatabase` (нужен `identity-hub[geo]`).
+    Без него раздел `geo` отвечает «не настроено», а страна прокси не определяется.
+    """
     if include is not None and exclude is not None:
         raise ValueError("Задайте только один из параметров include и exclude")
     specified = frozenset((include if include is not None else exclude) or ())
@@ -62,6 +71,8 @@ def create_identity_api(
     sections = specified if include is not None else _SECTIONS - specified
     if max_upload_bytes <= 0:
         raise ValueError("max_upload_bytes должен быть положительным")
+    if geo is not None and not isinstance(geo, GeoDatabase):
+        geo = GeoDatabase(geo)
 
     @get("/v1/me", responses=error_specs(401, 403, 500))
     async def me(request: Request[Any, Any, Any]) -> MeResponse:
@@ -91,6 +102,8 @@ def create_identity_api(
         routes.append(overview_routes(hub, auth))
     if "analytics" in sections:
         routes.append(analytics_routes(hub, auth))
+    if "geo" in sections:
+        routes.append(geo_routes(hub, auth, geo, max_upload_bytes))
     return Litestar(
         route_handlers=routes,
         exception_handlers={Exception: error_response},

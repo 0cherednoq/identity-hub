@@ -76,6 +76,7 @@ def error_specs(*statuses: int) -> dict[int, ResponseSpec]:
         413: "Тело запроса превышает допустимый размер",
         422: "Ошибка проверки данных",
         500: "Внутренняя ошибка",
+        502: "Внешний источник недоступен",
     }
     return {status: ResponseSpec(ErrorResponse, description=descriptions[status]) for status in statuses}
 

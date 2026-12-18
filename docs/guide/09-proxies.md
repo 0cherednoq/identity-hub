@@ -167,6 +167,54 @@ page = await space.proxies.list(group="mobile-de", kind="mobile", country="DE", 
 страны считается ручным. Менее точное значение пропускается. Смена схемы, хоста или порта
 очищает страну и источник. При той же правке можно передать страну для нового адреса.
 
+### Страна по базе IP
+
+Страну по адресу прокси можно определить по скачанной базе стран без запросов в сеть.
+Модуль `identity_hub.geo` живёт вне ядра и ставится дополнением `identity-hub[geo]`
+(зависимость `maxminddb`). Ядро библиотеки его не импортирует, это проверяет import-linter.
+
+```python
+from identity_hub.geo import GeoDatabase, assign_countries, with_countries
+
+geo = GeoDatabase("/var/lib/project/geo")    # файл country.mmdb в этом каталоге
+await geo.download()                         # только явной командой: DB-IP Lite, страны
+geo.country("8.8.8.8")                       # "US"; домен, частный адрес, нет базы -> None
+geo.info()                                   # название, дата сборки, размер, stale
+
+items = with_countries(["socks5://u:p@5.1.2.3:1080"], geo)
+check = await space.proxies.check(items, group="residential-de")    # item.country, item.country_source
+await space.proxies.create_many(items, group="residential-de", on_existing="update")
+await assign_countries(space, geo, actor="operator")
+```
+
+- `GeoDatabase.country(address)` — единственный интерфейс «адрес → код страны или `None`».
+  Его же описывает протокол `CountryLookup`, вместо базы можно передать свою реализацию.
+  Домены, частные и служебные адреса дают `None`, адреса IPv6 поддерживаются.
+- Файл читается в память один раз и не держится открытым. Замена файла, в том числе ручная,
+  подхватывается без перезапуска.
+- `download()` скачивает DB-IP Lite за текущий месяц или за прошлый. `install(data)` принимает
+  свой файл `.mmdb` или `.mmdb.gz`. Новый файл пишется рядом, проверяется (открывается, в нём
+  страны, известные адреса находятся) и только потом заменяет прежний. Неверный файл —
+  `ValidationFailed`, ошибка скачивания — `GeoDownloadFailed`, прежний файл не тронут.
+  Загрузчик принимает функцию получения байтов `fetch`, в тестах её подменяют.
+- `info().stale` — базе больше двух месяцев. Без файла `info().available` ложно, а страна
+  «не определено»: проверка и запись прокси работают как обычно.
+- `with_countries(items, lookup)` дополняет строки страной по адресу с источником `proxy_ip`.
+  Заданная в записи страна остаётся. Одна и та же функция готовит строки для
+  `proxies.check` и `proxies.create_many`, поэтому записывается то, что показала проверка.
+  `ProxyCheckItem.country` и `ProxyCheckItem.country_source` показывают страну строки
+  в том виде, в каком её получит запись.
+- `assign_countries(space, lookup, actor=...)` проходит по прокси без страны и с источником
+  `proxy_ip` и пишет страну через `proxies.update` с источником `proxy_ip`. Ручная страна
+  и страна по адресу выхода не перезаписываются. Если по новой базе страна не найдена,
+  прежнее значение остаётся, прокси считается в `unknown`.
+- Данные DB-IP Lite выходят по лицензии CC BY 4.0: рядом со страной нужна ссылка на
+  [DB-IP](https://db-ip.com). Константы `DBIP_PAGE`, `DBIP_LICENSE` и `DBIP_LICENSE_URL`
+  помогают её показать, `DBIP_URL` — шаблон адреса скачивания.
+- `info()` возвращает `GeoInfo`, `assign_countries` — `CountryAssignment`. Функция
+  `proxy_countries(items, lookup)` возвращает пары «страна, источник» без изменения строк.
+  `Fetch` — тип функции загрузки: URL на входе, байты файла на выходе.
+
 Пачка из своей таблицы — структурными записями, со своим `id` и сопоставлением результата:
 
 ```python

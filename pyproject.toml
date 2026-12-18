@@ -36,6 +36,7 @@ telegram = ["httpx>=0.27"]
 structlog = ["structlog>=24.1"]
 webhooks = ["httpx>=0.27"]
 litestar = ["litestar>=2.24,<3"]
+geo = ["maxminddb>=2.6"]
 testing = ["pytest>=8.2", "pytest-asyncio>=0.24"]
 
 [project.scripts]
@@ -56,6 +57,7 @@ dev = [
     "pytest-timeout>=2.4.0",
     "import-linter>=2.1",
     "fastapi>=0.115",
+    "mmdb-writer>=0.2",
 ]
 
 [build-system]
@@ -185,3 +187,14 @@ type = "forbidden"
 source_modules = ["identity_hub.web"]
 forbidden_modules = ["identity_hub.postgres", "sqlalchemy"]
 allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "База стран и maxminddb вне ядра"
+type = "forbidden"
+source_modules = ["identity_hub"]
+forbidden_modules = ["maxminddb", "identity_hub.geo"]
+ignore_imports = [
+    "identity_hub.geo -> maxminddb",
+    "identity_hub.web.** -> identity_hub.geo",
+]
+unmatched_ignore_imports_alerting = "none"

@@ -258,7 +258,10 @@ class ProxyCreated:
 
 @dataclass(frozen=True, slots=True)
 class ProxyCheckItem:
-    """Исход проверки строки. Индексы `index` и `duplicate_of` отсчитываются от нуля."""
+    """Исход проверки строки. Индексы `index` и `duplicate_of` отсчитываются от нуля.
+
+    `country` и `country_source` — страна строки входа в том виде, в каком её получит запись.
+    """
 
     index: int
     match: Literal["new", "existing", "duplicate", "error"]
@@ -266,6 +269,8 @@ class ProxyCheckItem:
     group: str | None = None
     duplicate_of: int | None = None
     error: str | None = None
+    country: str | None = None
+    country_source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -676,15 +681,22 @@ class Proxies(Namespace):
                 outcomes.append(ProxyCheckItem(index, "error", error=str(exc)))
                 continue
             previous = first.setdefault(row.fingerprint, index)
-            if previous == index:
-                outcomes.append(ProxyCheckItem(index, "new"))
-            else:
-                outcomes.append(ProxyCheckItem(index, "duplicate", duplicate_of=previous))
+            outcomes.append(
+                ProxyCheckItem(
+                    index,
+                    "new" if previous == index else "duplicate",
+                    duplicate_of=None if previous == index else previous,
+                    country=row.country,
+                    country_source=row.country_source,
+                )
+            )
         if first:
             matches = await self._space._find_proxy_matches(list(first))
             for fingerprint, (proxy_id, existing_group) in matches.items():
                 index = first[fingerprint]
-                outcomes[index] = ProxyCheckItem(index, "existing", id=proxy_id, group=existing_group)
+                outcomes[index] = replace(
+                    outcomes[index], match="existing", id=proxy_id, group=existing_group
+                )
         return ProxyCheckResult(outcomes)
 
     def _prepare(self, item: str | ProxyCreate, group: str, max_identities: int | None) -> NewProxy:
