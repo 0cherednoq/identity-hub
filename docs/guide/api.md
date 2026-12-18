@@ -265,6 +265,10 @@ JSON. Неизвестный ввод завершается `ValidationFailed`;
 и возвращает `AccountFacets` с полями `total`, `blocks` и `timed_out`. Блок `proxy_country` включает
 страны прокси пространства, выбранные коды и `none`, в том числе со счётчиком 0.
 Тип `AccountFacets` импортируется из `identity_hub`.
+Единый статус аккаунта `AccountStatus` (`working`, `needs_login`, `paused`, `banned`, `retired`)
+доступен как `AccountListItem.account_status`, `IdentityCard.account_status`, колонка и фильтр
+`account_status` (`AccountSearchOptions.account_status`) и блок чисел `account_status`. Поле
+`account_status` есть и в HTTP-карточке аккаунта.
 Семантика выбора и тайм-аута описана в [руководстве по аккаунтам](03-accounts.md#числа-по-блокам-фильтров).
 
 Метод `account_view_options` в `space.admin` возвращает `AccountViewOptions` с колонками,
@@ -505,6 +509,23 @@ await space.proxies.recheck_due(checker)
 заменяет переданные блоки
 целиком. Устаревшая ревизия даёт `ConcurrentModification`, блок из кода — `ValidationFailed`.
 Указанный `pool` добавляет его переопределения к проверке и итоговому снимку.
+`get_rules(..., impact=True)` и `save_rules(..., dry_run=True)` заполняют `ProxyRuleSnapshot.impact`
+(`ProxyRulesImpact`: `gain`, `lose`, `waiting`, `missing_proxies`, `free_slots`); `dry_run` ничего
+не сохраняет.
+
+`proxies.replace_down(service, *, actor, reason=..., dry_run=False)` переводит аккаунты сервиса
+с включённых неработающих прокси на свободные подходящие и возвращает `ProxyReplacement`
+(`affected`, `replaced`, `kept`, `free_slots`, `after_hours`, `oldest_down_since`, `changes` из
+`ProxyReplacementChange`, `dry_run`). Расчёт и выполнение — одна функция: `dry_run` откатывает её
+транзакцию. `proxies.delete_down(*, actor, group=None)` удаляет до 1000 прокси `quarantined` и
+`dead` без пар, резервов и аренд и возвращает `ProxyDeleteManyResult`.
+Срок `ProxyReplacementRule.after_hours` применяется при выдаче: после него аккаунт получает
+другой подходящий прокси, без подходящих — прежний.
+`ProxyAccountStatusRules` задаёт `bind`, `hold` или `unbind` для каждого `AccountStatus` и
+превращается в `ProxyRuleSnapshot.binding` вместе с `ProxyPolicy.binding` из кода.
+`ProxyAfterUnbindRule` после снятия пары по этим правилам возвращает прокси в группу, даёт ему
+отдых (`resting_until`) или выключает его. Действия по статусу на группе без строгого учёта мест
+`save_rules` отклоняет с подсказкой о `configure_group`.
 
 `ProxyRules` содержит блоки `ProxyRuleBlock` и принимает `ProxyAssignmentRule`, список
 групп, `ProxyFilters`, `ProxyAccountStatusRules`, `ProxyReplacementRule` и `ProxyAfterUnbindRule`.

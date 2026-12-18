@@ -131,6 +131,8 @@ page = await space.identities.search("service:telegram standing:banned farm:eu-1
   указанной страны. Каждый код должен состоять из двух заглавных латинских букв. Неверный формат
   даёт `ValidationFailed`. В HTTP-запросах `accounts/query` и `accounts/facets` передавайте массив
   `filters.proxy_country`, например `["DE", "none"]`.
+- `account_status` выбирает по «или» единый статус аккаунта (раздел «Статус аккаунта» ниже).
+  Неизвестный код даёт `ValidationFailed`. В HTTP — массив `filters.account_status`.
 - `credentials_rejected` проверяет наличие записи credentials, для которой текущее состояние
   доступа — «отклонено». Отключённые, отозванные и просроченные записи исключаются.
 - `verified` выбирает давность последней успешной проверки по всем неотозванным credentials
@@ -159,7 +161,8 @@ facets = await space.admin.account_facets(
 (`options.proxy`) применяется ко всем блокам.
 
 Допустимые блоки — `lifecycle`, `standing`, `auth`, `availability`, `proxy`, `leased`,
-`has_override`, `proxy_country`. У `proxy` есть `none` и состояния из `ProxyStatus`,
+`has_override`, `proxy_country`, `account_status`. У `proxy` есть `none` и состояния из `ProxyStatus`,
+у `account_status` — пять кодов `AccountStatus`,
 у `leased` и `has_override` — `yes` и `no`. Блок `proxy_country` возвращает страны прокси
 пространства, в том числе неназначенных, выбранные коды и `none`, включая значения с нулём.
 В `view-options` этот блок доступен сервисам с политикой прокси. Пустой список
@@ -476,6 +479,28 @@ for item in await space.identities.tags(service=TELEGRAM):     # по убыва
 **Теги или метки?** Теги — для отбора в пулы (`pools.define(..., tags=["parser"])` требует все
 теги). Метки — для атрибутов со значением: поставщик, партия, ферма
 (`pools.define(..., labels={"farm": "eu-1"})`).
+
+## Статус аккаунта
+
+Библиотека сводит четыре региона в один статус `AccountStatus`. Его показывают список
+(`AccountListItem.account_status`, колонка `account_status`), карточка
+(`IdentityCard.account_status`, поле `account_status` в HTTP), фильтр
+`AccountSearchOptions.account_status` и блок чисел `account_status`. Все они считают статус одной
+функцией, поэтому число в блоке совпадает с выборкой по фильтру. Тот же статус используют правила
+прокси сервиса (блок `account_status`, [Прокси](09-proxies.md)).
+
+Условия проверяются по порядку, первое совпавшее даёт статус:
+
+| Код | Подпись | Условие |
+|---|---|---|
+| `retired` | Выведен из работы | `lifecycle` — `retired` |
+| `banned` | Заблокирован | `standing` — `frozen`, `appealing`, `banned` или `deleted` |
+| `needs_login` | Нужно войти | `auth` не `authenticated` |
+| `paused` | Пауза | `lifecycle` — `provisioning` или `availability` не `available` |
+| `working` | Работает | остальные |
+
+Статус считается по сохранённым значениям регионов, время не учитывается. Охлаждение с истёкшим
+сроком показывается как «Пауза», пока библиотека не снимет его при следующем обращении.
 
 ## Состояние
 

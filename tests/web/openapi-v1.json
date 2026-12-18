@@ -3,6 +3,9 @@
     "schemas": {
       "AccountCardResponse": {
         "properties": {
+          "account_status": {
+            "type": "string"
+          },
           "admin_url": {
             "oneOf": [
               {
@@ -238,6 +241,7 @@
           }
         },
         "required": [
+          "account_status",
           "admin_url",
           "attributes",
           "auth",

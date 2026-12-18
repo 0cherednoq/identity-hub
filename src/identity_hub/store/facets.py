@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 from identity_hub.domain.query import REGION_KEYS
-from identity_hub.enums import ProxyStatus
+from identity_hub.enums import AccountStatus, ProxyStatus
 from identity_hub.errors import ValidationFailed
 from identity_hub.store.base import SearchFilter
 
@@ -63,6 +63,10 @@ _BLOCKS = {
         fields=("has_override",),
     ),
     "proxy_country": _Block({}, fields=("proxy_country",)),
+    "account_status": _Block(
+        {status.value: SearchFilter(account_status=frozenset({status.value})) for status in AccountStatus},
+        fields=("account_status",),
+    ),
 }
 
 

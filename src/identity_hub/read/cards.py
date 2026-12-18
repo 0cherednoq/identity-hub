@@ -12,10 +12,12 @@ from typing import Any
 from uuid import UUID
 
 from identity_hub._space import SpaceBase
+from identity_hub.domain.account_status import account_status
 from identity_hub.domain.credentials import is_expired
 from identity_hub.domain.data import build_search_text
 from identity_hub.domain.payloads import restore_binary
 from identity_hub.domain.regions import RegionState
+from identity_hub.enums import AccountStatus
 from identity_hub.errors import NotFound, ValidationFailed
 from identity_hub.links import Links
 from identity_hub.store.base import IdentityRow, LeaseHistoryRow, QuotaWindow
@@ -189,6 +191,12 @@ class IdentityCard:
     # Все живые аренды аккаунта, старейшая первой (D-354). `lease` — первая из них: у сервиса
     # с одним держателем это единственная аренда, как раньше.
     leases: tuple[LeaseInfo, ...] = ()
+
+    @property
+    def account_status(self) -> AccountStatus:
+        """Единый статус аккаунта, как в списке и фильтрах."""
+        item = self.identity
+        return account_status(item.lifecycle, item.standing, item.auth_state, item.availability)
 
 
 @dataclass(frozen=True, slots=True)

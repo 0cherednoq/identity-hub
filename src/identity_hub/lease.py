@@ -1419,7 +1419,11 @@ async def acquire(
                 strict = len(groups) == 1 and managed_proxy_group(primary)
                 if policy is not None and policy.binding is not None:
                     if not await has_managed_group(tx, groups, primary):
-                        raise ValidationFailed("proxy binding policy requires allocations accounting")
+                        raise ValidationFailed(
+                            "proxy binding policy requires allocations accounting: переключите группу "
+                            "space.proxies.configure_group(..., capacity_accounting='allocations') "
+                            "после окончания аренд"
+                        )
                     strict = True
                 key_claim = None
                 if idempotency_key is not None:

@@ -186,6 +186,59 @@ async def test_proxy_country_filter_and_counts(api_client, account_backend):
                 assert response.status_code == 422, response.text
 
 
+async def test_account_status_column_filter_counts_and_card(api_client, account_backend):
+    async with IdentityHub(**account_backend, services=[SERVICE]) as hub:
+        space = await hub.spaces.ensure("main")
+        await space.identities.create_many(
+            [
+                IdentityCreate(
+                    service=SERVICE,
+                    external_ref=ref,
+                    lifecycle=lifecycle,
+                    profile={"score": 1},
+                    attributes={"group": "A"},
+                )
+                for ref, lifecycle in (("new", "ready"), ("old", "retired"))
+            ],
+            actor="тест",
+        )
+        retired = await space.identities.get_by_ref("farm", "old")
+        app = create_identity_api(hub=hub, auth=auth, include={"accounts"})
+        async with api_client(app) as client:
+            client.headers["x-user"] = "reader"
+            view = (await client.get(f"{PATH}/services/farm/view-options")).json()
+            columns = {column["key"]: column for column in view["columns"]}
+            assert columns["account_status"]["kind"] == "enum" and columns["account_status"]["filterable"]
+            assert {"key": "account_status", "has_counts": True} in view["blocks"]
+
+            conditions = {"service": "farm", "filters": {"account_status": ["retired"]}}
+            response = await client.post(
+                f"{PATH}/accounts/query", json={**conditions, "columns": ["account_status"]}
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["rows"] == [
+                {"id": str(retired.id), "revision": retired.revision, "account_status": "retired"}
+            ]
+            response = await client.post(
+                f"{PATH}/accounts/facets", json={**conditions, "blocks": ["account_status"]}
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["blocks"]["account_status"] == {
+                "working": 0,
+                "needs_login": 1,
+                "paused": 0,
+                "banned": 0,
+                "retired": 1,
+            }
+            response = await client.get(f"{PATH}/accounts/{retired.id}")
+            assert response.status_code == 200, response.text
+            assert response.json()["account_status"] == "retired"
+            response = await client.post(
+                f"{PATH}/accounts/query", json={"filters": {"account_status": ["ready"]}}
+            )
+            assert response.status_code == 422, response.text
+
+
 async def test_account_list_permissions_and_invalid_input(api_client):
     async with IdentityHub(store=MemoryStore(), services=[SERVICE]) as hub:
         await hub.spaces.ensure("main")

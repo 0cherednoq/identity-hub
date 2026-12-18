@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from identity_hub.domain.idempotency import LEASE_FAMILY, fingerprint
@@ -29,6 +30,9 @@ from identity_hub.store.base import (
     ProxySelection,
     StoreTx,
 )
+
+if TYPE_CHECKING:
+    from identity_hub.proxy_rules import ProxyReplacementRule
 
 _SUBJECT_FINGERPRINT = "allocation_policy_fingerprint"
 
@@ -84,11 +88,23 @@ async def has_managed_group(tx: StoreTx, groups: tuple[str, ...], primary: Proxy
     return False
 
 
-def _accessible(group: ProxyGroupRow | None, service: str) -> bool:
+def replacement_due(proxy: ProxyRow, rule: ProxyReplacementRule | None, now: datetime) -> bool:
+    """Срок замены неработающего включённого прокси истёк. «Не заменять» (`None`) не истекает."""
+    return (
+        rule is not None
+        and rule.after_hours is not None
+        and proxy.enabled
+        and proxy.status != "alive"
+        and proxy.down_since is not None
+        and now >= proxy.down_since + timedelta(hours=rule.after_hours)
+    )
+
+
+def accessible(group: ProxyGroupRow | None, service: str) -> bool:
     return group is None or group.access is None or service in group.access
 
 
-def _selection(pool: Pool[Any, Any]) -> ProxySelection | None:
+def selection_for(pool: Pool[Any, Any]) -> ProxySelection | None:
     rules = pool._proxy_rules.rules
     assert rules.assignment is not None and rules.filters is not None
     filters, limit = rules.filters, rules.assignment.service_limit
@@ -124,7 +140,7 @@ def request_base(pool: Pool[Any, Any], primary: ProxyGroupRow | None) -> dict[st
         "primary_group": _group(primary, policy.group) if policy else None,
     }
     rules = pool._proxy_rules.rules
-    selection = _selection(pool)
+    selection = selection_for(pool)
     if selection is not None or (rules.groups is not None and len(rules.groups) > 1):
         assert rules.filters is not None
         request["selection"] = {
@@ -186,6 +202,18 @@ async def issue(
     ):
         raise ProxyCandidateBlocked
     reuse = current is not None and (current.issuable or policy.on_proxy_down is None)
+    # Срок замены истёк: ищем другой подходящий прокси, а без подходящих остаёмся на прежнем.
+    fallback = None
+    rule = pool._proxy_rules.rules.replacement
+    if (
+        reuse
+        and current is not None
+        and not current.issuable
+        and rule is not None
+        and rule.after_hours is not None
+        and replacement_due(current, rule, await tx.now())
+    ):
+        reuse, fallback = False, current
     # Opt-in строгой группы переносит прежнюю legacy-пару через резерв, не присваивая ей новый режим.
     if (
         reuse
@@ -194,11 +222,11 @@ async def issue(
         and managed(primary)
         and not managed(current_group)
         and current.pool not in groups
-        and _accessible(primary, service)
+        and accessible(primary, service)
     ):
         reuse = False
     chosen = current if reuse else None
-    selection = _selection(pool)
+    selection = selection_for(pool)
     if reuse and current_group is not None and managed(current_group):
         assert current is not None
         return await _reserve_in_group(tx, pool, candidate, lease_id, primary, current_group, current=current)
@@ -215,7 +243,7 @@ async def issue(
                     break
         for name in groups:
             actual = await tx.proxy_group(name)
-            if not _accessible(actual, service):
+            if not accessible(actual, service):
                 continue
             if actual is not None and managed(actual):
                 try:
@@ -228,6 +256,12 @@ async def issue(
                 chosen = await choose_candidate(tx, name, policy.max_identities, selection)
                 if chosen is not None:
                     break
+    if chosen is None and fallback is not None:
+        reuse, chosen = True, fallback
+        if current_group is not None and managed(current_group):
+            return await _reserve_in_group(
+                tx, pool, candidate, lease_id, primary, current_group, current=fallback
+            )
     if chosen is None:
         raise LeaseUnavailable("no available proxy", reason=LeaseUnavailableReason.NO_PROXY)
     group = chosen.pool

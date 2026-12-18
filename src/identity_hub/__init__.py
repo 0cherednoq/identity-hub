@@ -57,6 +57,7 @@ from identity_hub.domain.field_changes import FieldHistoryEntry
 from identity_hub.domain.fields import DataField, DataNamespace, FieldCatalog, FieldInfo
 from identity_hub.domain.verification import VerificationMode, VerificationSpec, VerificationTier
 from identity_hub.enums import (
+    AccountStatus,
     AuthState,
     Availability,
     ChangeSource,
@@ -170,6 +171,7 @@ from identity_hub.protocols import (
 )
 from identity_hub.proxies import ProxyHealthPolicy
 from identity_hub.proxy_assignment import AllOf, AnyOf, ProxyAssignment, ProxyBindingPolicy, RegionIn
+from identity_hub.proxy_replacement import ProxyReplacement, ProxyReplacementChange, ProxyRulesImpact
 from identity_hub.proxy_rules import (
     ProxyAccountStatusRules,
     ProxyAfterUnbindRule,
@@ -227,6 +229,7 @@ __all__ = [
     "AccountFacets",
     "AccountProjectionPage",
     "AccountSource",
+    "AccountStatus",
     "AccountViewOptions",
     "AggregateGroup",
     "AllOf",
@@ -362,11 +365,14 @@ __all__ = [
     "ProxyGroup",
     "ProxyHealthPolicy",
     "ProxyPolicy",
+    "ProxyReplacement",
+    "ProxyReplacementChange",
     "ProxyReplacementRule",
     "ProxyRuleBlock",
     "ProxyRuleSnapshot",
     "ProxyRuleSource",
     "ProxyRules",
+    "ProxyRulesImpact",
     "ProxyStatus",
     "ProxyUrl",
     "Quota",
