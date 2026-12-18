@@ -126,6 +126,11 @@ def _split_proxy_url(url: str) -> tuple[str, str | None, int | None, str | None,
         return None
 
 
+def _url_host(host: str) -> str:
+    """Адрес IPv6 в URL пишется в квадратных скобках."""
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
+
+
 def _region_state(row: ProxyRow) -> RegionState:
     return RegionState(
         state=row.status,
@@ -213,7 +218,7 @@ class ProxiesMixin(SpaceBase):
         else:
             if not (scheme and host and port):
                 raise ValidationFailed("прокси: нужен url или scheme/host/port")
-            parsed = parse_proxy_url(f"{scheme}://{host}:{port}")
+            parsed = parse_proxy_url(f"{scheme}://{_url_host(host)}:{port}")
             parsed = replace(parsed, username=username, password=password)
         if not pool or len(pool) > 128:
             raise ValidationFailed("пул прокси: от 1 до 128 символов")
@@ -372,7 +377,7 @@ class ProxiesMixin(SpaceBase):
             if secret.password:
                 auth += ":" + quote(secret.password.get_secret_value(), safe="")
             auth += "@"
-        return f"{row.scheme}://{auth}{row.host}:{row.port}"
+        return f"{row.scheme}://{auth}{_url_host(row.host)}:{row.port}"
 
     @staticmethod
     async def _proxy(tx: StoreTx, proxy_id: UUID) -> ProxyRow:

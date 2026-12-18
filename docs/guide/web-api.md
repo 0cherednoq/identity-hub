@@ -176,6 +176,12 @@ def create_app(hub: IdentityHub) -> FastAPI:
 | `GET /v1/spaces/{space}/analytics/ban-rate` | Доля банов | `analytics` |
 | `GET /v1/spaces/{space}/analytics/utilization` | Загрузка парка и тепловая карта | `analytics` |
 | `GET /v1/spaces/{space}/analytics/proxy-quality` | Качество прокси | `analytics` |
+| `GET /v1/geo` | Сведения о базе стран и ссылка на DB-IP | `geo` |
+| `POST /v1/geo/download` | Скачивание DB-IP Lite и замена базы | `geo` |
+| `POST /v1/geo/upload` | Загрузка своего файла базы | `geo` |
+| `POST /v1/spaces/{space}/geo/assign` | Страна по базе для прокси пространства | `geo` |
+| `POST /v1/spaces/{space}/geo/proxies/check` | Проверка списка прокси со страной по базе | `geo` |
+| `POST /v1/spaces/{space}/geo/proxies/import` | Запись списка прокси со страной по базе | `geo` |
 
 По умолчанию включены все разделы. Передайте `include={"catalog"}`, чтобы включить
 только каталог, или `exclude={"catalog"}`, чтобы выключить его. `include=set()`
@@ -451,3 +457,52 @@ UUID перед выполнением. Проверка ожидаемой ре
 `group_by` из `service`, `batch`, `tag`, `proxy_pool`. Для `cohorts` повторяйте
 параметр `offsets` для каждого смещения в днях. `funnel`, `time-to`, `cohorts`,
 `ban-rate` и `utilization` принимают необязательный `service`.
+
+## Страна прокси по базе IP
+
+Страна прокси определяется по файлу базы стран в формате MMDB без запросов в сеть.
+Для этого нужно дополнение `geo`: оно ставит `maxminddb`. Дополнение `litestar` его
+не включает, потому что без базы HTTP API работает полностью.
+
+```bash
+pip install "identity-hub[litestar,geo]"
+```
+
+Передайте каталог для файла базы. В контейнере это должен быть постоянный том.
+
+```python
+identity_api = create_identity_api(hub=hub, auth=auth, geo="/var/lib/project/geo")
+```
+
+Параметр `geo` принимает путь или готовый `identity_hub.geo.GeoDatabase`. Без него раздел
+`geo` отвечает «не настроено», проверка и запись прокси проходят без страны,
+а скачивание, загрузка и `assign` возвращают 409 `operation_not_allowed`.
+
+- `GET /v1/geo` (`read`) возвращает `configured`, `available`, название базы `name`,
+  дату сборки `built_at`, время замены файла `updated_at`, размер `size` в байтах и
+  `stale`. Признак `stale` означает, что базе больше двух месяцев. В поле `source` лежит
+  ссылка на [DB-IP](https://db-ip.com) и лицензия CC BY 4.0: лицензия требует показать
+  ссылку рядом со страной.
+- `POST /v1/geo/download` скачивает DB-IP Lite (страны) за текущий месяц, а если его ещё
+  нет, за прошлый. В сеть ходит только эта ручка. Адреса прокси никуда не отправляются.
+- `POST /v1/geo/upload` принимает поле `file` в `multipart/form-data`: файл `.mmdb` или
+  `.mmdb.gz`. Так базу обновляют на сервере без интернета. Можно и просто положить файл
+  `country.mmdb` в каталог: замена подхватится без перезапуска.
+- Скачанный и загруженный файл сначала проверяется: он открывается, в нём есть страны,
+  несколько известных адресов находятся. Только потом он заменяет прежний. Неверный файл
+  получает 422, ошибка скачивания 502 `geo_download_failed`, прежний файл остаётся.
+  Обе ручки меняют базу для всех пространств, поэтому требуют `write` и `spaces=None`.
+- `POST /v1/spaces/{space}/geo/proxies/check` (`read`) и `.../geo/proxies/import` (`write`)
+  принимают `group`, необязательный `max_identities` и `items`. Каждая строка содержит `url`
+  и необязательные `kind`, `country`, `country_source`. Если страна в строке не задана,
+  она берётся из базы по адресу прокси с источником `proxy_ip`. Обе ручки берут страну
+  из одной функции, поэтому записывается то, что показала проверка. Страна, которую
+  человек задал сам, имеет источник `manual`. Проверка возвращает `items` из
+  `space.proxies.check` с полями `country` и `country_source`. Запись вызывает
+  `create_many(on_existing="update")` и возвращает числа `created`, `updated`, `skipped`
+  и `items`.
+- `POST /v1/spaces/{space}/geo/assign` (`write`) определяет страну прокси пространства без
+  страны и с источником `proxy_ip`. Ручная страна и страна по адресу выхода не меняются.
+  Ответ содержит `checked`, `updated` и `unknown`.
+
+Домены, частные и служебные адреса дают «не определено». Адреса IPv6 поддерживаются.

@@ -77,6 +77,14 @@ ADDED_PATHS = {
         "/v1/spaces/{space}/analytics/utilization",
         "/v1/spaces/{space}/analytics/proxy-quality",
     },
+    "geo": {
+        "/v1/geo",
+        "/v1/geo/download",
+        "/v1/geo/upload",
+        "/v1/spaces/{space}/geo/assign",
+        "/v1/spaces/{space}/geo/proxies/check",
+        "/v1/spaces/{space}/geo/proxies/import",
+    },
 }
 
 
