@@ -206,7 +206,9 @@ from identity_hub.store.base import (
     LeaseCounters,
     LeaseFence,
     LeaseHistoryRow,
+    LeaseLogRow,
     LeaseOptions,
+    LeasePoolRow,
     LeaseReadRow,
     LeaseRenewal,
     LeaseRow,
@@ -5176,6 +5178,37 @@ class PgTx(StoreTx):
         if rows:
             await self.execute(insert(LEASE_LOGS).values([{**r, "space_id": self.space.id} for r in rows]))
 
+    async def lease_log_page(
+        self,
+        lease_id: UUID,
+        *,
+        limit: int,
+        after: int | None,
+        min_level: int | None,
+        since: datetime | None,
+        until: datetime | None,
+    ) -> list[LeaseLogRow]:
+        # индекс ix_ih_lease_logs_lease (lease_id, id) даёт и отбор, и порядок
+        stmt = select(
+            LEASE_LOGS.c.id,
+            LEASE_LOGS.c.lease_id,
+            LEASE_LOGS.c.identity_id,
+            LEASE_LOGS.c.ts,
+            LEASE_LOGS.c.level,
+            LEASE_LOGS.c.message,
+            LEASE_LOGS.c.fields,
+        ).where(LEASE_LOGS.c.lease_id == lease_id, LEASE_LOGS.c.space_id == self.space.id)
+        if after is not None:
+            stmt = stmt.where(LEASE_LOGS.c.id > after)
+        if min_level is not None:
+            stmt = stmt.where(LEASE_LOGS.c.level >= min_level)
+        if since is not None:
+            stmt = stmt.where(LEASE_LOGS.c.ts >= since)
+        if until is not None:
+            stmt = stmt.where(LEASE_LOGS.c.ts < until)
+        rows = (await self.execute(stmt.order_by(LEASE_LOGS.c.id).limit(limit))).mappings()
+        return [LeaseLogRow(**{**row, "fields": dict(row["fields"] or {})}) for row in rows]
+
     # --------------------------------------------------------- read-модели
 
     async def regions_for(self, ids: Sequence[UUID]) -> dict[UUID, list[tuple[str, str, RegionState]]]:
@@ -5717,6 +5750,59 @@ class PgTx(StoreTx):
             )
         ).mappings()
         return [self._lease_read_row(row) for row in rows]
+
+    async def lease_pool_rows(self, since: datetime) -> list[LeasePoolRow]:
+        stmt = (
+            select(
+                HISTORY.c.pool,
+                IDENTITIES.c.service,
+                func.count().filter(HISTORY.c.released_at.is_(None)).label("active"),
+                func.count().filter(HISTORY.c.acquired_at >= since).label("acquired"),
+                func.max(HISTORY.c.acquired_at).label("last_acquired_at"),
+            )
+            .select_from(
+                HISTORY.join(
+                    IDENTITIES,
+                    and_(
+                        IDENTITIES.c.id == HISTORY.c.identity_id,
+                        IDENTITIES.c.space_id == HISTORY.c.space_id,
+                    ),
+                )
+            )
+            .where(
+                HISTORY.c.space_id == self.space.id,
+                or_(
+                    HISTORY.c.acquired_at >= since,
+                    HISTORY.c.released_at.is_(None),
+                    HISTORY.c.released_at >= since,
+                ),
+            )
+            .group_by(HISTORY.c.pool, IDENTITIES.c.service)
+            .order_by(HISTORY.c.pool.collate("C"), IDENTITIES.c.service.collate("C"))
+        )
+        rows = (await self.execute(stmt)).mappings()
+        return [LeasePoolRow(**row) for row in rows]
+
+    async def update_space(self, *, title: str | None, timezone: str | None) -> tuple[SpaceRef, SpaceRef]:
+        columns = (SPACES.c.id, SPACES.c.slug, SPACES.c.title, SPACES.c.timezone)
+        locked = (
+            await self.execute(select(*columns).where(SPACES.c.id == self.space.id).with_for_update())
+        ).one_or_none()
+        if locked is None:
+            raise NotFound("space", self.space.slug)
+        before = SpaceRef(locked.id, locked.slug, locked.title, locked.timezone)
+        after = replace(
+            before,
+            title=before.title if title is None else title,
+            timezone=before.timezone if timezone is None else timezone,
+        )
+        if after != before:
+            await self.execute(
+                update(SPACES)
+                .where(SPACES.c.id == self.space.id)
+                .values(title=after.title, timezone=after.timezone)
+            )
+        return before, after
 
     async def identities_page(self, service: str, after: UUID | None, limit: int) -> list[IdentityRow]:
         stmt = select(IDENTITIES).where(

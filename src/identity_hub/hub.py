@@ -107,6 +107,9 @@ if TYPE_CHECKING:
 
 __all__ = ["IdentityHub", "Retention", "SpaceBase", "SpaceHandle", "Spaces"]
 
+# длина `ih_spaces.title`
+_MAX_SPACE_TITLE = 200
+
 
 @dataclass(frozen=True)
 class Retention:
@@ -590,6 +593,59 @@ class Spaces:
         if self._hub._spaces.get(slug) is not None or await self._hub._store.get_space(slug) is not None:
             raise AlreadyExists("space", slug)
         return await self.ensure(slug, title)
+
+    async def update(
+        self,
+        slug: str,
+        *,
+        title: str | None = None,
+        timezone: str | None = None,
+        actor: str,
+        reason: str | None = None,
+    ) -> SpaceHandle:
+        """Переименовать пространство и сменить его часовой пояс; `None` — оставить как есть.
+
+        Slug не меняется. Пояс — имя IANA (`Europe/Moscow`). Изменение пишет событие
+        `space.updated` с автором; без изменений событие не пишется. Нет пространства — `NotFound`.
+        """
+        if not isinstance(actor, str) or not actor.strip():
+            raise ValidationFailed("spaces.update требует автора")
+        if reason is not None and (not isinstance(reason, str) or not reason.strip()):
+            raise ValidationFailed("reason: непустая строка или None")
+        if title is not None:
+            if not isinstance(title, str) or not title.strip():
+                raise ValidationFailed("title: непустая строка")
+            title = title.strip()
+            if len(title) > _MAX_SPACE_TITLE:
+                raise ValidationFailed(f"title: не длиннее {_MAX_SPACE_TITLE} символов")
+        if timezone is not None:
+            try:
+                ZoneInfo(timezone)
+            except (ZoneInfoNotFoundError, ValueError, TypeError) as exc:
+                raise ValidationFailed(f"unknown IANA timezone: {timezone}") from exc
+        space = self._hub.space(slug)
+        async with space._tx(own=True) as tx:
+            before, after = await tx.update_space(title=title, timezone=timezone)
+            changed = [
+                name for name in ("title", "timezone") if getattr(before, name) != getattr(after, name)
+            ]
+            if changed:
+                await space._emit(
+                    tx,
+                    EventDraft(
+                        "space.updated",
+                        actor=actor.strip(),
+                        data={
+                            "changed_fields": changed,
+                            "title": after.title,
+                            "timezone": after.timezone,
+                            "previous": {name: getattr(before, name) for name in changed},
+                            **({"reason": reason.strip()} if reason is not None else {}),
+                        },
+                    ),
+                )
+        self._hub._spaces[slug] = after
+        return self._hub.space(slug, after.title, space_id=after.id)
 
 
 class SpaceHandle(

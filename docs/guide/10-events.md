@@ -85,6 +85,7 @@ for worker in hub.workers:                       # dispatch, maintenance, reconc
 | Секреты | `identity.credentials.updated`, `session.updated` | Аудит |
 | Прокси | `proxy.status.changed`, `proxy.binding.changed`, `proxy.binding.policy_reconciled`, `proxy.group.configured`, `proxy.reservation.*`, `proxy.allocation.*`, `proxy.pool.exhausted`, `proxy.checker.failed`, `proxy.disabled`, `proxy.enabled`, `proxy.updated`, `proxy.deleted` | Мониторинг прокси, аудит |
 | Пулы | `pool.capacity.low/empty/ok`, `identity.quota.exhausted`, `worker.leases_lost` | Нехватка и восстановление ёмкости, проблемы воркеров |
+| Пространство | `space.updated` | Аудит смены названия и часового пояса |
 
 События аренд и операций (`lease.*`, `operation.*`) и `dispatcher.event.skipped` — журнальные: они видны в
 `space.admin.event_page(filters=EventFilters(include_journal=True))`, но подписчикам и вебхукам не
@@ -125,6 +126,10 @@ for worker in hub.workers:                       # dispatch, maintenance, reconc
 
 События `service.definition.*` глобальны для реестра: у них `space="__global__"`.
 Они содержат только имена изменённых полей; значение `config` в журнал не записывается.
+
+`space.updated` пишет `hub.spaces.update`: `changed_fields` — изменённые поля (`title`,
+`timezone`), `title` и `timezone` — значения после правки, `previous` — прежние значения
+изменённых полей, `reason` — причина, если её передали.
 
 <!-- event-data:start -->
 | Тип | Ключи `data` |
@@ -194,6 +199,7 @@ for worker in hub.workers:                       # dispatch, maintenance, reconc
 | `service.definition.disabled` | `changed_fields`, `name`, `reason`, `revision`, `template` |
 | `service.definition.enabled` | `changed_fields`, `name`, `revision`, `template` |
 | `service.definition.updated` | `changed_fields`, `name`, `revision`, `template` |
+| `space.updated` | `changed_fields`, `previous`, `reason`, `timezone`, `title` |
 | `webhook.endpoint.disabled` | `endpoint_id`, `failure_streak` |
 | `worker.leases_lost` | `count`, `holder` |
 <!-- event-data:end -->

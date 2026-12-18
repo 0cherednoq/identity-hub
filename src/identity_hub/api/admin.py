@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import TYPE_CHECKING, Literal
 
 from identity_hub.api._base import Namespace
@@ -31,8 +32,14 @@ if TYPE_CHECKING:
     from identity_hub.read.deliveries import DeliveryCenter
     from identity_hub.read.events import EventFilters, EventItem, EventPage
     from identity_hub.read.human_queue import HumanQueuePage, QueueKind, QueueUrgency
-    from identity_hub.read.leases import LeaseDashboard, LeaseFilters, LeaseGroup, LeaseHistoryPage
-    from identity_hub.read.overview import PoolCapacity, SpaceOverview
+    from identity_hub.read.leases import (
+        LeaseDashboard,
+        LeaseFilters,
+        LeaseGroup,
+        LeaseHistoryPage,
+        LeaseLogPage,
+    )
+    from identity_hub.read.overview import PoolActivity, PoolCapacity, SpaceOverview
     from identity_hub.read.proxies import ProxyDetail, ProxyFilters, ProxyPage
     from identity_hub.read.search import (
         AccountFacets,
@@ -192,6 +199,25 @@ class Admin(Namespace):
         """Страница истории аренд пространства с фильтрами."""
         return await self._space._lease_history_page(limit=limit, before=before, filters=filters)
 
+    async def lease_logs(
+        self,
+        lease_id: UUID,
+        *,
+        limit: int = 100,
+        after: int | None = None,
+        min_level: int | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> LeaseLogPage:
+        """Журнал воркера по аренде из `ih_lease_logs` по порядку записи (курсор `after`).
+
+        `min_level` — уровень `logging` не ниже; `since` и `until` — полуинтервал по времени записи
+        на воркере. Аренда чужого пространства и аренда без записей дают пустую страницу.
+        """
+        return await self._space._lease_log_page(
+            lease_id, limit=limit, after=after, min_level=min_level, since=since, until=until
+        )
+
     async def lease_stats(self, identity_id: UUID, since: datetime) -> LeaseStats:
         """Статистика аренд identity с момента `since`: число, длительность, загрузка."""
         return await self._space._lease_stats(identity_id, since)
@@ -203,6 +229,13 @@ class Admin(Namespace):
     async def overview(self, *, service: str | None = None) -> SpaceOverview:
         """Текущие счётчики пространства без секретов, опционально по одному сервису."""
         return await self._space._space_overview(service=service)
+
+    async def pool_activity(self, *, period: timedelta = timedelta(days=7)) -> PoolActivity:
+        """Пулы, встреченные в живых арендах и в истории аренд за `period` (по умолчанию 7 дней).
+
+        Пулы объявляет код воркеров; пул без аренд за период в списке не виден.
+        """
+        return await self._space._pool_activity(period=period)
 
     async def pool_capacity(self, pool: Pool) -> PoolCapacity:
         """Ёмкость пула без генерации событий `pool.capacity.*`."""
