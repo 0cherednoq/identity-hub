@@ -20,6 +20,7 @@ from uuid import UUID
 from identity_hub.clock import Clock
 from identity_hub.domain.credentials import is_login_candidate
 from identity_hub.domain.field_aggregate import AggregateSpec, FieldAggregate
+from identity_hub.domain.field_changes import FieldChange
 from identity_hub.domain.profile_query import ProfileCondition, ProfileEquality, ProfileSort
 from identity_hub.domain.regions import RegionState
 from identity_hub.enums import LeaseEndReason
@@ -53,6 +54,7 @@ __all__ = [
     "DoctorIssue",
     "EventReadFilter",
     "EventReadRow",
+    "FieldChangeRow",
     "IdempotencyClaim",
     "IdempotencyRequest",
     "IdentityRow",
@@ -407,6 +409,17 @@ class DataRow:
     schema_version: int
     version: int
     updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FieldChangeRow(FieldChange):
+    """Строка ih_field_changes."""
+
+    id: int
+    space_id: UUID
+    service: str
+    identity_id: UUID
+    changed_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -1610,6 +1623,10 @@ class StoreTx(ABC):
     async def load_data(self, identity_id: UUID, namespace: str) -> DataRow | None: ...
 
     @abstractmethod
+    async def lock_data(self, identity_id: UUID, namespace: str) -> DataRow | None:
+        """Прочитать документ под блокировкой. При отсутствии документа защищает блокировка identity."""
+
+    @abstractmethod
     async def save_data(
         self,
         identity_id: UUID,
@@ -1619,6 +1636,20 @@ class StoreTx(ABC):
         expected_version: int | None,
     ) -> int | None:
         """Новая версия или None при конфликте (expected_version=None — только вставка новой строки)."""
+
+    @abstractmethod
+    async def insert_field_changes(
+        self, identity_id: UUID, service: str, changes: Sequence[FieldChange]
+    ) -> None:
+        """Добавить строки журнала в текущей транзакции и пространстве."""
+
+    @abstractmethod
+    async def fields_with_history(self, identity_id: UUID, fields: Sequence[str]) -> set[str]:
+        """Ключи из переданного набора, для которых уже есть строки журнала."""
+
+    @abstractmethod
+    async def list_field_changes(self, identity_id: UUID, field: str) -> list[FieldChangeRow]:
+        """Строки поля в текущем пространстве, от новых к старым."""
 
     # --------------------------------------------------------- связи (P2.6)
 
@@ -1793,9 +1824,9 @@ class StoreTx(ABC):
     async def check_fence(self, fence: LeaseFence, *, lock: bool = True) -> None:
         """Аренда жива и принадлежит владельцу fence, иначе `LeaseOwnershipLost` (IMP-05, D-212).
 
-        Эксклюзивная: строка `ih_leases` с теми же `lease_id` и `token`, `expires_at > now()` и
-        `fencing_seq == fencing`; разделяемая — открытая история с теми же `lease_id` и `token`.
-        `lock=True` держит строку identity (`FOR NO KEY UPDATE`) до конца транзакции.
+        Строка `ih_leases` с теми же `lease_id` и `token`, живым сроком и
+        `fencing_seq == fencing`. `lock=True` держит строку identity (`FOR NO KEY UPDATE`)
+        до конца транзакции; срок сверяется после получения этой блокировки.
         """
         raise NotImplementedError
 

@@ -93,6 +93,7 @@ from identity_hub.store.base import (
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
+    from identity_hub.api.data import LeaseData
     from identity_hub.auth import SessionAdoptionResult, SessionVerificationResult
     from identity_hub.operation import Operation
     from identity_hub.pool import Pool
@@ -642,6 +643,13 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
                 if not wait:
                     return delay
                 await self.pool.space.hub.clock.sleep(delay.total_seconds())
+
+    @property
+    def data(self) -> LeaseData:
+        """Данные аккаунта с проверкой владения арендой."""
+        from identity_hub.api.data import LeaseData
+
+        return LeaseData(self)
 
     def verification(self, factor: str) -> Verification:
         """Фактор верификации под арендой (FR-10): start/submit/reconcile/…."""

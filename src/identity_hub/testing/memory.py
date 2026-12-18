@@ -34,6 +34,7 @@ from identity_hub.domain.field_aggregate import (
     enum_group_choices,
     measure_result,
 )
+from identity_hub.domain.field_changes import FieldChange
 from identity_hub.domain.fields import FieldInfo
 from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEGACY_FINGERPRINT_VERSION
 from identity_hub.domain.profile_query import (
@@ -97,6 +98,7 @@ from identity_hub.store.base import (
     DoctorIssue,
     EventReadFilter,
     EventReadRow,
+    FieldChangeRow,
     IdempotencyClaim,
     IdempotencyRequest,
     IdentityRow,
@@ -228,6 +230,8 @@ class _MemoryState:
     session_slots: dict[tuple[UUID, str], UUID] = field(default_factory=dict)
     links: dict[tuple[UUID, str], UUID] = field(default_factory=dict)
     data: dict[tuple[UUID, str], DataRow] = field(default_factory=dict)
+    field_changes: dict[int, FieldChangeRow] = field(default_factory=dict)
+    next_field_change_id: int = 1
     # lease_id → строка: у аккаунта столько строк, сколько держателей (D-354)
     leases: dict[UUID, LeaseRow] = field(default_factory=dict)
     history: dict[UUID, LeaseHistoryRow] = field(default_factory=dict)
@@ -1013,6 +1017,13 @@ class MemoryTx(StoreTx):
             del self.state.session_slots[slot_key]
         for data_key in [item for item in self.state.data if item[0] == identity_id]:
             del self.state.data[data_key]
+        for change in list(self.state.field_changes.values()):
+            if (
+                change.identity_id == identity_id
+                and change.space_id == self.space.id
+                and (change.old_text is not None or change.new_text is not None)
+            ):
+                del self.state.field_changes[change.id]
         for throttle_key in [item for item in self.state.throttle_state if item[0] == identity_id]:
             del self.state.throttle_state[throttle_key]
         self.state.login_retries.pop(identity_id, None)
@@ -1030,6 +1041,9 @@ class MemoryTx(StoreTx):
 
     async def load_data(self, identity_id: UUID, namespace: str) -> DataRow | None:
         return self.state.data.get((identity_id, namespace)) if self._own(identity_id) else None
+
+    async def lock_data(self, identity_id: UUID, namespace: str) -> DataRow | None:
+        return await self.load_data(identity_id, namespace)
 
     async def save_data(
         self,
@@ -1053,6 +1067,40 @@ class MemoryTx(StoreTx):
             version = expected_version + 1
         self.state.data[key] = DataRow(deepcopy(data), schema_version, version, self._now)
         return version
+
+    async def insert_field_changes(
+        self, identity_id: UUID, service: str, changes: Sequence[FieldChange]
+    ) -> None:
+        for change in changes:
+            change_id = self.state.next_field_change_id
+            self.state.field_changes[change_id] = FieldChangeRow(
+                **asdict(change),
+                id=change_id,
+                space_id=self.space.id,
+                identity_id=identity_id,
+                service=service,
+                changed_at=self._now,
+            )
+            self.state.next_field_change_id += 1
+
+    async def fields_with_history(self, identity_id: UUID, fields: Sequence[str]) -> set[str]:
+        keys = set(fields)
+        return {
+            row.field
+            for row in self.state.field_changes.values()
+            if row.space_id == self.space.id and row.identity_id == identity_id and row.field in keys
+        }
+
+    async def list_field_changes(self, identity_id: UUID, field: str) -> list[FieldChangeRow]:
+        return sorted(
+            (
+                row
+                for row in self.state.field_changes.values()
+                if row.space_id == self.space.id and row.identity_id == identity_id and row.field == field
+            ),
+            key=lambda row: (row.changed_at, row.id),
+            reverse=True,
+        )
 
     async def delete_link(self, identity_id: UUID, role: str) -> UUID | None:
         if self._own(identity_id) is None:
@@ -1566,7 +1614,7 @@ class MemoryTx(StoreTx):
                 live is not None
                 and live.identity_id == fence.identity_id
                 and live.token == fence.token
-                and live.expires_at > self._now
+                and live.expires_at > self.store.clock.now()
             ):
                 return
         raise LeaseOwnershipLost(
