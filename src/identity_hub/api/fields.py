@@ -10,11 +10,13 @@ from identity_hub.api._base import Namespace
 from identity_hub.api.identities import Page
 from identity_hub.domain.field_aggregate import SYSTEM_GROUP_COLUMNS, AggregateSpec, FieldAggregate, Measure
 from identity_hub.domain.field_changes import FieldHistoryEntry
+from identity_hub.domain.field_series import FieldSeriesPoint, SeriesBucket, SeriesMode
 from identity_hub.domain.fields import FieldCatalog
 from identity_hub.domain.profile_query import NUMERIC_KINDS
 from identity_hub.domain.query import SearchQuery, parse_query
 from identity_hub.errors import ValidationFailed
 from identity_hub.field_history import init_history, read_history
+from identity_hub.field_totals import read_series, rebuild_hours
 from identity_hub.read.search import AccountSearchOptions
 from identity_hub.service import Service
 
@@ -60,6 +62,36 @@ class Fields(Namespace):
         Повтор не создаёт дублей, прерванный запуск продолжается. CLI: `identity-hub fields init-history`.
         """
         return await init_history(self._space, service, batch_size=batch_size, actor=actor)
+
+    async def series(
+        self,
+        service: str,
+        field: str,
+        *,
+        mode: SeriesMode = "increase",
+        start: datetime,
+        end: datetime,
+        bucket: SeriesBucket = "hour",
+    ) -> list[FieldSeriesPoint]:
+        """Ряд числового поля с историей по часам или суткам пространства, от старых точек к новым.
+
+        `mode="increase"`: прирост минус убыль за интервал, сумма пересчитанных часов
+        (`ih_field_hours`); `initial` и `correction` в прирост не входят. `mode="balance"`:
+        остаток всех аккаунтов сервиса по срезам на начало часа (`ih_field_samples`); у часа это
+        срез в его начале, у суток последний срез суток, то есть значение на их конец.
+        Интервал без пересчитанного часа или среза даёт `value=None`, а не ноль. Сутки
+        считаются в часовом поясе пространства. Не больше 1000 точек.
+        """
+        return await read_series(self._space, service, field, mode=mode, start=start, end=end, bucket=bucket)
+
+    async def rebuild_hours(self, *, start: datetime, end: datetime, force: bool = False) -> int:
+        """Пересчитать приросты полей пространства за `[start, end)` из журнала и вернуть число строк.
+
+        Границы расширяются до целых часов, будущие часы не трогаются, повтор даёт тот же
+        результат. Обычно пересчёт идёт сам в фоне диспетчера; ручной нужен после сбоя или
+        правки журнала. Период старше `Retention.field_changes` требует `force=True`.
+        """
+        return await rebuild_hours(self._space, start=start, end=end, force=force)
 
     async def aggregate(
         self,

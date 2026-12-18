@@ -30,6 +30,8 @@ RETENTION = dict.fromkeys(
         "closed_challenges",
         "rollup_hours",
         "rollup_days",
+        "field_hours",
+        "field_samples",
     ),
     KEEP,
 )
@@ -48,6 +50,8 @@ CATEGORIES = frozenset(
         "closed_challenges",
         "rollup_hours",
         "rollup_days",
+        "field_hours",
+        "field_samples",
     }
 )
 N = 5000

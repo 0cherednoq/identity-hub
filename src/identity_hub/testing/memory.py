@@ -35,6 +35,8 @@ from identity_hub.domain.field_aggregate import (
     enum_group_choices,
     measure_result,
 )
+from identity_hub.domain.field_changes import decimal_add
+from identity_hub.domain.field_series import FieldBalance, FieldHourTotals
 from identity_hub.domain.fields import FieldInfo
 from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEGACY_FINGERPRINT_VERSION
 from identity_hub.domain.profile_query import (
@@ -235,6 +237,14 @@ class _MemoryState:
     data: dict[tuple[UUID, str], DataRow] = field(default_factory=dict)
     field_changes: dict[int, FieldChangeRow] = field(default_factory=dict)
     next_field_change_id: int = 1
+    # пересчитанные часы пространства → время пересчёта; итоги только у часов с изменениями
+    field_hour_coverage: dict[tuple[UUID, datetime], datetime] = field(default_factory=dict)
+    field_hours: dict[tuple[UUID, str, str, datetime], FieldHourTotals] = field(default_factory=dict)
+    # срез (пространство, сервис, час) → (время записи, источник, поля среза)
+    field_sample_coverage: dict[tuple[UUID, str, datetime], tuple[datetime, str, frozenset[str]]] = field(
+        default_factory=dict
+    )
+    field_samples: dict[tuple[UUID, str, str, str, datetime], FieldBalance] = field(default_factory=dict)
     # lease_id → строка: у аккаунта столько строк, сколько держателей (D-354)
     leases: dict[UUID, LeaseRow] = field(default_factory=dict)
     history: dict[UUID, LeaseHistoryRow] = field(default_factory=dict)
@@ -1126,6 +1136,114 @@ class MemoryTx(StoreTx):
             reverse=True,
         )
         return rows if limit is None else rows[:limit]
+
+    async def field_hours_bounds(self) -> tuple[datetime | None, datetime | None]:
+        hours = [hour for space_id, hour in self.state.field_hour_coverage if space_id == self.space.id]
+        changes = [
+            row.changed_at for row in self.state.field_changes.values() if row.space_id == self.space.id
+        ]
+        return max(hours, default=None), min(changes, default=None)
+
+    async def rebuild_field_hours(self, start: datetime, end: datetime) -> int:
+        space_id = self.space.id
+        for key in [
+            key for key in self.state.field_hour_coverage if key[0] == space_id and start <= key[1] < end
+        ]:
+            del self.state.field_hour_coverage[key]
+        for hour_key in [
+            hour_key
+            for hour_key in self.state.field_hours
+            if hour_key[0] == space_id and start <= hour_key[3] < end
+        ]:
+            del self.state.field_hours[hour_key]
+        cursor = start
+        while cursor < end:
+            self.state.field_hour_coverage[space_id, cursor] = self._now
+            cursor += timedelta(hours=1)
+        totals: dict[tuple[UUID, str, str, datetime], FieldHourTotals] = {}
+        for row in sorted(self.state.field_changes.values(), key=lambda row: row.id):
+            if (
+                row.space_id != space_id
+                or not start <= row.changed_at < end
+                or row.kind != "change"
+                or row.delta is None
+            ):
+                continue
+            hour = row.changed_at.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+            total_key = (space_id, row.service, row.field, hour)
+            current = totals.get(total_key, FieldHourTotals(Decimal(0), Decimal(0), 0))
+            totals[total_key] = FieldHourTotals(
+                decimal_add(current.increase, row.delta) if row.delta > 0 else current.increase,
+                decimal_add(current.decrease, row.delta.copy_negate()) if row.delta < 0 else current.decrease,
+                current.changes + 1,
+            )
+        self.state.field_hours.update(totals)
+        return len(totals)
+
+    async def read_field_hours(
+        self, service: str, field: str, start: datetime, end: datetime
+    ) -> dict[datetime, FieldHourTotals]:
+        space_id = self.space.id
+        return {
+            hour: self.state.field_hours.get(
+                (space_id, service, field, hour), FieldHourTotals(Decimal(0), Decimal(0), 0)
+            )
+            for covered, hour in sorted(self.state.field_hour_coverage)
+            if covered == space_id and start <= hour < end
+        }
+
+    async def save_field_samples(
+        self,
+        service: str,
+        taken_at: datetime,
+        samples: Mapping[str, Sequence[FieldBalance]],
+        *,
+        source: str,
+    ) -> int:
+        space_id = self.space.id
+        self.state.field_sample_coverage[space_id, service, taken_at] = (
+            self._now,
+            source,
+            frozenset(samples),
+        )
+        for key in [
+            key
+            for key in self.state.field_samples
+            if key[0] == space_id and key[1] == service and key[4] == taken_at
+        ]:
+            del self.state.field_samples[key]
+        written = 0
+        for field_key, balances in samples.items():
+            for balance in balances:
+                self.state.field_samples[space_id, service, field_key, balance.standing, taken_at] = balance
+                written += 1
+        return written
+
+    async def read_field_samples(
+        self, service: str, field: str, start: datetime, end: datetime
+    ) -> dict[datetime, tuple[FieldBalance, ...]]:
+        space_id = self.space.id
+        result: dict[datetime, tuple[FieldBalance, ...]] = {}
+        for (covered, name, taken_at), (_, _, keys) in sorted(self.state.field_sample_coverage.items()):
+            if covered != space_id or name != service or field not in keys or not start <= taken_at < end:
+                continue
+            result[taken_at] = tuple(
+                sorted(
+                    (
+                        balance
+                        for (
+                            row_space,
+                            row_service,
+                            row_field,
+                            _,
+                            at,
+                        ), balance in self.state.field_samples.items()
+                        if (row_space, row_service, row_field, at) == (space_id, service, field, taken_at)
+                    ),
+                    key=lambda balance: balance.standing,
+                )
+            )
+        return result
 
     async def delete_link(self, identity_id: UUID, role: str) -> UUID | None:
         if self._own(identity_id) is None:
@@ -5507,6 +5625,22 @@ class MemoryStore(Store):
                 for rollup_key in rollup_keys:
                     del self._state.rollups[rollup_key]
                 result[name] = len(rollup_keys)
+            if "field_hours" in names:
+                cutoff = now - retention["field_hours"]
+                stale_hours = [key for key in self._state.field_hour_coverage if key[1] < cutoff]
+                for coverage_key in stale_hours:
+                    del self._state.field_hour_coverage[coverage_key]
+                for hour_key in [key for key in self._state.field_hours if key[3] < cutoff]:
+                    del self._state.field_hours[hour_key]
+                result["field_hours"] = len(stale_hours)
+            if "field_samples" in names:
+                cutoff = now - retention["field_samples"]
+                stale_samples = [key for key in self._state.field_sample_coverage if key[2] < cutoff]
+                for sample_coverage in stale_samples:
+                    del self._state.field_sample_coverage[sample_coverage]
+                for sample_key in [key for key in self._state.field_samples if key[4] < cutoff]:
+                    del self._state.field_samples[sample_key]
+                result["field_samples"] = len(stale_samples)
             if "field_changes" in names:
                 cutoff = now - retention["field_changes"]
                 latest: dict[tuple[UUID, UUID, str], tuple[datetime, int]] = {}

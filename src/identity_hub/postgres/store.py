@@ -40,6 +40,7 @@ from sqlalchemy import (
     false,
     func,
     literal,
+    literal_column,
     or_,
     select,
     text,
@@ -71,6 +72,7 @@ from identity_hub.domain.field_aggregate import (
     enum_group_choices,
     measure_result,
 )
+from identity_hub.domain.field_series import FieldBalance, FieldHourTotals
 from identity_hub.domain.fields import FieldInfo, FieldKind
 from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEGACY_FINGERPRINT_VERSION
 from identity_hub.domain.profile_query import (
@@ -132,6 +134,10 @@ from identity_hub.postgres.models import (
     EventCursorRecord,
     EventRecord,
     FieldChangeRecord,
+    FieldHourCoverageRecord,
+    FieldHourRecord,
+    FieldSampleCoverageRecord,
+    FieldSampleRecord,
     IdentityDataRecord,
     IdentityLinkRecord,
     IdentityRecord,
@@ -286,6 +292,10 @@ SESSIONS = cast(Table, SessionRecord.__table__)
 LINKS = cast(Table, IdentityLinkRecord.__table__)
 DATA = cast(Table, IdentityDataRecord.__table__)
 FIELD_CHANGES = cast(Table, FieldChangeRecord.__table__)
+FIELD_HOURS = cast(Table, FieldHourRecord.__table__)
+FIELD_HOUR_COVERAGE = cast(Table, FieldHourCoverageRecord.__table__)
+FIELD_SAMPLES = cast(Table, FieldSampleRecord.__table__)
+FIELD_SAMPLE_COVERAGE = cast(Table, FieldSampleCoverageRecord.__table__)
 LEASES = cast(Table, LeaseRecord.__table__)
 HISTORY = cast(Table, LeaseHistoryRecord.__table__)
 LEASE_LOGS = cast(Table, LeaseLogRecord.__table__)
@@ -432,6 +442,29 @@ def _in_chunks(rows: list[dict[str, Any]]) -> Iterator[list[dict[str, Any]]]:
     size = max(1, MAX_BIND_PARAMS // per_row)
     for start in range(0, len(rows), size):
         yield rows[start : start + size]
+
+
+def _field_change_pairs(space_id: UUID) -> Any:
+    """CTE пар (сервис, поле) журнала пространства: обход индекса скачками, без чтения всех строк."""
+    change = FIELD_CHANGES.c
+    order = (change.service, change.field)
+    pairs = (
+        select(*order)
+        .where(change.space_id == space_id)
+        .order_by(*order)
+        .limit(1)
+        .cte("pairs", recursive=True)
+    )
+    following = (
+        select(*order)
+        .where(change.space_id == space_id, tuple_(*order) > tuple_(pairs.c.service, pairs.c.field))
+        .order_by(*order)
+        .limit(1)
+        .lateral("following")
+    )
+    return pairs.union_all(
+        select(following.c.service, following.c.field).select_from(pairs.join(following, true()))
+    )
 
 
 def _any_of(column: Any, values: Iterable[Any]) -> Any:
@@ -1605,6 +1638,221 @@ class PgTx(StoreTx):
             stmt = stmt.limit(limit)
         rows = await self.execute(stmt)
         return [FieldChangeRow(**row) for row in rows.mappings()]
+
+    # --------------------------------------------------------- часы и срезы полей
+
+    async def field_hours_bounds(self) -> tuple[datetime | None, datetime | None]:
+        space_id = self.space.id
+        coverage, change = FIELD_HOUR_COVERAGE.c, FIELD_CHANGES.c
+        pairs = _field_change_pairs(space_id)
+        # первая строка каждого поля берётся по индексу (space_id, service, field, changed_at)
+        first_of_pair = (
+            select(func.min(change.changed_at))
+            .where(
+                change.space_id == space_id, change.service == pairs.c.service, change.field == pairs.c.field
+            )
+            .scalar_subquery()
+        )
+        row = (
+            (
+                await self.execute(
+                    select(
+                        select(func.max(coverage.hour))
+                        .where(coverage.space_id == space_id)
+                        .scalar_subquery()
+                        .label("last_hour"),
+                        select(func.min(first_of_pair))
+                        .select_from(pairs)
+                        .scalar_subquery()
+                        .label("first_change"),
+                    )
+                )
+            )
+            .mappings()
+            .one()
+        )
+        return row["last_hour"], row["first_change"]
+
+    async def rebuild_field_hours(self, start: datetime, end: datetime) -> int:
+        space_id = self.space.id
+        # пересчёты одного пространства идут по очереди: иначе вставки покрытия столкнутся
+        lock = literal(f"identity_hub:field_hours:{space_id}")
+        await self.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(lock, 0))))
+        coverage = FIELD_HOUR_COVERAGE.c
+        # строки итогов уходят каскадом вместе с покрытием часов
+        await self.execute(
+            delete(FIELD_HOUR_COVERAGE).where(
+                coverage.space_id == space_id, coverage.hour >= start, coverage.hour < end
+            )
+        )
+        hours: list[dict[str, Any]] = []
+        cursor = start
+        while cursor < end:
+            hours.append({"space_id": space_id, "hour": cursor})
+            cursor += timedelta(hours=1)
+        for chunk in _in_chunks(hours):
+            await self.execute(insert(FIELD_HOUR_COVERAGE).values(chunk))
+        change = FIELD_CHANGES.c
+        pairs = _field_change_pairs(space_id)
+        moves = (
+            select(
+                pairs.c.service,
+                pairs.c.field,
+                func.date_trunc(literal_column("'hour'"), change.changed_at, literal_column("'UTC'")).label(
+                    "hour"
+                ),
+                change.delta,
+            )
+            .select_from(
+                pairs.join(
+                    FIELD_CHANGES,
+                    and_(
+                        change.space_id == space_id,
+                        change.service == pairs.c.service,
+                        change.field == pairs.c.field,
+                    ),
+                )
+            )
+            .where(
+                change.changed_at >= start,
+                change.changed_at < end,
+                change.kind == "change",
+                change.delta.is_not(None),
+            )
+            .subquery()
+        )
+        totals = select(
+            literal(space_id, PGUUID()).label("space_id"),
+            moves.c.service,
+            moves.c.field,
+            moves.c.hour,
+            func.coalesce(func.sum(moves.c.delta).filter(moves.c.delta > 0), 0).label("increase"),
+            func.coalesce(func.sum(-moves.c.delta).filter(moves.c.delta < 0), 0).label("decrease"),
+            func.count().label("changes"),
+        ).group_by(moves.c.service, moves.c.field, moves.c.hour)
+        result: Any = await self.execute(
+            insert(FIELD_HOURS).from_select(
+                ["space_id", "service", "field", "hour", "increase", "decrease", "changes"], totals
+            )
+        )
+        return int(result.rowcount or 0)
+
+    async def read_field_hours(
+        self, service: str, field: str, start: datetime, end: datetime
+    ) -> dict[datetime, FieldHourTotals]:
+        coverage, hours = FIELD_HOUR_COVERAGE.c, FIELD_HOURS.c
+        rows = await self.execute(
+            select(coverage.hour, hours.increase, hours.decrease, hours.changes)
+            .select_from(
+                FIELD_HOUR_COVERAGE.outerjoin(
+                    FIELD_HOURS,
+                    and_(
+                        hours.space_id == coverage.space_id,
+                        hours.service == service,
+                        hours.field == field,
+                        hours.hour == coverage.hour,
+                    ),
+                )
+            )
+            .where(coverage.space_id == self.space.id, coverage.hour >= start, coverage.hour < end)
+            .order_by(coverage.hour)
+        )
+        return {
+            row.hour: (
+                FieldHourTotals(row.increase, row.decrease, row.changes)
+                if row.changes is not None
+                else FieldHourTotals(Decimal(0), Decimal(0), 0)
+            )
+            for row in rows
+        }
+
+    async def save_field_samples(
+        self,
+        service: str,
+        taken_at: datetime,
+        samples: Mapping[str, Sequence[FieldBalance]],
+        *,
+        source: str,
+    ) -> int:
+        space_id = self.space.id
+        # строка покрытия блокируется первой: одновременные срезы одного часа идут по очереди
+        upsert = insert(FIELD_SAMPLE_COVERAGE).values(
+            space_id=space_id, service=service, taken_at=taken_at, source=source, fields=sorted(samples)
+        )
+        await self.execute(
+            upsert.on_conflict_do_update(
+                index_elements=["space_id", "service", "taken_at"],
+                set_={
+                    "captured_at": func.now(),
+                    "source": upsert.excluded.source,
+                    "fields": upsert.excluded.fields,
+                },
+            )
+        )
+        sample = FIELD_SAMPLES.c
+        await self.execute(
+            delete(FIELD_SAMPLES).where(
+                sample.space_id == space_id, sample.service == service, sample.taken_at == taken_at
+            )
+        )
+        rows = [
+            {
+                "space_id": space_id,
+                "service": service,
+                "field": field,
+                "standing": balance.standing,
+                "taken_at": taken_at,
+                "accounts": balance.accounts,
+                "total": balance.total,
+                "minimum": balance.minimum,
+                "maximum": balance.maximum,
+            }
+            for field, balances in samples.items()
+            for balance in balances
+        ]
+        for chunk in _in_chunks(rows):
+            await self.execute(insert(FIELD_SAMPLES).values(chunk))
+        return len(rows)
+
+    async def read_field_samples(
+        self, service: str, field: str, start: datetime, end: datetime
+    ) -> dict[datetime, tuple[FieldBalance, ...]]:
+        coverage, sample = FIELD_SAMPLE_COVERAGE.c, FIELD_SAMPLES.c
+        rows = await self.execute(
+            select(
+                coverage.taken_at,
+                sample.standing,
+                sample.accounts,
+                sample.total,
+                sample.minimum,
+                sample.maximum,
+            )
+            .select_from(
+                FIELD_SAMPLE_COVERAGE.outerjoin(
+                    FIELD_SAMPLES,
+                    and_(
+                        sample.space_id == coverage.space_id,
+                        sample.service == coverage.service,
+                        sample.taken_at == coverage.taken_at,
+                        sample.field == field,
+                    ),
+                )
+            )
+            .where(
+                coverage.space_id == self.space.id,
+                coverage.service == service,
+                coverage.taken_at >= start,
+                coverage.taken_at < end,
+                literal(field) == any_(coverage.fields),
+            )
+            .order_by(coverage.taken_at, sample.standing.collate("C"))
+        )
+        result: dict[datetime, list[FieldBalance]] = {}
+        for row in rows:
+            balances = result.setdefault(row.taken_at, [])
+            if row.standing is not None:
+                balances.append(FieldBalance(row.standing, row.accounts, row.total, row.minimum, row.maximum))
+        return {taken_at: tuple(balances) for taken_at, balances in result.items()}
 
     # --------------------------------------------------------- связи
 
@@ -8620,9 +8868,21 @@ class PgStore(Store):
             if name in names:
                 table, conditions = build()
                 counts[name] = await self._delete_batches(table, conditions, batch_size)
-        if names & {"lease_history", "events", "field_changes"}:
+        if names & {"lease_history", "events", "field_changes", "field_hours", "field_samples"}:
             # по пространствам: условие ложится на индексы (space_id, released_at) и (space_id, occurred_at)
             spaces = [space.id for space in await self.maintenance_spaces()]
+            # итоги часов и строки срезов уходят каскадом вместе с покрытием; ключи покрытия
+            # начинаются с space_id
+            for name, table, moment in (
+                ("field_hours", FIELD_HOUR_COVERAGE, FIELD_HOUR_COVERAGE.c.hour),
+                ("field_samples", FIELD_SAMPLE_COVERAGE, FIELD_SAMPLE_COVERAGE.c.taken_at),
+            ):
+                if name in names:
+                    counts[name] = 0
+                    for space_id in spaces:
+                        counts[name] += await self._delete_batches(
+                            table, [table.c.space_id == space_id, older(moment, name)], batch_size
+                        )
             if "field_changes" in names:
                 counts["field_changes"] = 0
                 change, newer = FIELD_CHANGES.c, FIELD_CHANGES.alias("newer").c
@@ -8802,25 +9062,7 @@ class PgStore(Store):
 
     async def _field_change_series(self, space_id: UUID) -> list[tuple[str, str]]:
         """Пары (сервис, поле) журнала пространства: обход индекса скачками, без чтения всех строк."""
-        change = FIELD_CHANGES.c
-        order = (change.service, change.field)
-        pairs = (
-            select(*order)
-            .where(change.space_id == space_id)
-            .order_by(*order)
-            .limit(1)
-            .cte("pairs", recursive=True)
-        )
-        following = (
-            select(*order)
-            .where(change.space_id == space_id, tuple_(*order) > tuple_(pairs.c.service, pairs.c.field))
-            .order_by(*order)
-            .limit(1)
-            .lateral("following")
-        )
-        pairs = pairs.union_all(
-            select(following.c.service, following.c.field).select_from(pairs.join(following, true()))
-        )
+        pairs = _field_change_pairs(space_id)
         async with self.sessionmaker() as session:
             rows = await _execute(
                 session, select(pairs.c.service, pairs.c.field), execution_options=self.options

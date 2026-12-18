@@ -21,6 +21,7 @@ from identity_hub.clock import Clock
 from identity_hub.domain.credentials import is_login_candidate
 from identity_hub.domain.field_aggregate import AggregateSpec, FieldAggregate
 from identity_hub.domain.field_changes import FieldChange
+from identity_hub.domain.field_series import FieldBalance, FieldHourTotals
 from identity_hub.domain.profile_query import ProfileCondition, ProfileEquality, ProfileSort
 from identity_hub.domain.regions import RegionState
 from identity_hub.enums import AccountStatus, LeaseEndReason
@@ -1707,6 +1708,51 @@ class StoreTx(ABC):
         начинается строго после неё, поэтому строки с одинаковым временем не теряются.
         """
 
+    # --------------------------------------------------------- часы и срезы полей (BN5.5)
+
+    @abstractmethod
+    async def field_hours_bounds(self) -> tuple[datetime | None, datetime | None]:
+        """Последний пересчитанный час пространства и время первой строки его журнала полей."""
+
+    @abstractmethod
+    async def rebuild_field_hours(self, start: datetime, end: datetime) -> int:
+        """Пересчитать часы `[start, end)` пространства из журнала целиком; вернуть число строк итогов.
+
+        Границы — начала часов UTC. Итоги этих часов заменяются, а сами часы отмечаются
+        пересчитанными, поэтому час без изменений читается как ноль. Повтор даёт тот же
+        результат. В прирост входят только строки `change` с числовой разницей.
+        """
+
+    @abstractmethod
+    async def read_field_hours(
+        self, service: str, field: str, start: datetime, end: datetime
+    ) -> dict[datetime, FieldHourTotals]:
+        """Итоги пересчитанных часов `[start, end)` поля; пересчитанный час без изменений — нули."""
+
+    @abstractmethod
+    async def save_field_samples(
+        self,
+        service: str,
+        taken_at: datetime,
+        samples: Mapping[str, Sequence[FieldBalance]],
+        *,
+        source: str,
+    ) -> int:
+        """Заменить срез сервиса на `taken_at`: остатки полей по `standing`; вернуть число строк.
+
+        Ключи `samples` — все поля среза: поле без строк отмечается срезом без аккаунтов.
+        """
+
+    @abstractmethod
+    async def read_field_samples(
+        self, service: str, field: str, start: datetime, end: datetime
+    ) -> dict[datetime, tuple[FieldBalance, ...]]:
+        """Срезы поля `start <= taken_at < end`, строки по возрастанию `standing`.
+
+        Срез, в который поле входило, но без аккаунтов со значением, — пустой кортеж. Срез без
+        этого поля в ответ не попадает.
+        """
+
     # --------------------------------------------------------- связи (P2.6)
 
     @abstractmethod
@@ -2931,7 +2977,8 @@ class Store(ABC):
         `lease_logs`, `lease_history` (закрытые аренды), `webhook_deliveries`, `notifications`,
         `events`, `import_runs`, `provider_operations` (завершённые), `metric_batches`,
         `closed_challenges`, `rollup_hours`, `rollup_days`, `field_changes` (журнал полей: последняя
-        строка каждого поля аккаунта остаётся независимо от возраста). Срок берётся из `retention`
+        строка каждого поля аккаунта остаётся независимо от возраста), `field_hours` (пересчитанные
+        часы полей), `field_samples` (срезы остатков полей). Срок берётся из `retention`
         по имени категории; у `webhook_deliveries` и `notifications` общий срок `deliveries`, у
         `quota_windows` срока нет.
 
