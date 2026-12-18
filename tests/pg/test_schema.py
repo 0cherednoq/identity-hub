@@ -23,6 +23,7 @@ EXPECTED_TABLES = {
     "ih_import_runs", "ih_import_items", "ih_acceptance", "ih_provider_operations",
     "ih_stats_rollup", "ih_stats_metric_batches",
     "ih_state_snapshots", "ih_state_snapshot_coverage",
+    "ih_field_hours", "ih_field_hour_coverage", "ih_field_samples", "ih_field_sample_coverage",
 }  # fmt: skip
 
 EXPECTED_INDEXES = {
@@ -53,6 +54,8 @@ EXPECTED_INDEXES = {
     "ix_ih_stats_rollup_series",
     "ix_ih_stats_rollup_minute_retention",
     "ix_ih_state_snapshots_series",
+    "ix_ih_field_hours_space_hour",
+    "ix_ih_field_samples_coverage",
 }
 
 

@@ -48,6 +48,7 @@ from identity_hub.errors import (
     describe_error,
 )
 from identity_hub.events import EventDraft
+from identity_hub.field_totals import FieldTotals
 from identity_hub.heartbeat import HeartbeatBatcher
 from identity_hub.identities import IdentitiesMixin
 from identity_hub.identity_data import IdentityDataMixin
@@ -129,6 +130,8 @@ class Retention:
     metric_batches: timedelta = timedelta(days=7)  # квитанции записи метрик (защита от повтора пачки)
     closed_challenges: timedelta = timedelta(days=30)  # закрытые вопросы платформы
     field_changes: timedelta = timedelta(days=365)  # журнал полей; последняя строка поля остаётся
+    field_hours: timedelta = timedelta(days=730)  # приросты полей по часам
+    field_samples: timedelta = timedelta(days=730)  # срезы остатков полей на начало часа
 
 
 class IdentityHub:
@@ -232,6 +235,8 @@ class IdentityHub:
         self.dispatcher.add_pump(self._rollups.run_due)
         self._state_snapshots = StateSnapshots(self)
         self.dispatcher.add_pump(self._state_snapshots.run_due)
+        self._field_totals = FieldTotals(self)
+        self.dispatcher.add_pump(self._field_totals.run_due)
         self.events = self.dispatcher  # hub.events.subscribe(name, fn, types=...) — ТЗ §11
         # external_ref и labels (телефон, email) не уходят в события и вебхуки (D-152)
         self.redact_refs_in_events = redact_refs_in_events

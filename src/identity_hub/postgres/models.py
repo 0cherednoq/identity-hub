@@ -63,6 +63,10 @@ __all__ = [
     "EventCursorRecord",
     "EventRecord",
     "FieldChangeRecord",
+    "FieldHourCoverageRecord",
+    "FieldHourRecord",
+    "FieldSampleCoverageRecord",
+    "FieldSampleRecord",
     "IdentityDataRecord",
     "IdentityHubBase",
     "IdentityLinkRecord",
@@ -602,6 +606,83 @@ class FieldChangeRecord(IdentityHubBase):
         ),
         Index("ix_ih_field_changes_identity_field", "identity_id", "field", changed_at.desc(), id.desc()),
         Index("ix_ih_field_changes_space_service_field", "space_id", "service", "field", "changed_at"),
+    )
+
+
+class FieldHourCoverageRecord(IdentityHubBase):
+    """Час пространства, пересчитанный из журнала полей: час без строк итогов значит ноль."""
+
+    __tablename__ = "ih_field_hour_coverage"
+
+    space_id: Mapped[UUID] = mapped_column(ForeignKey("ih_spaces.id", ondelete="CASCADE"), primary_key=True)
+    hour: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class FieldHourRecord(IdentityHubBase):
+    """Прирост и убыль числового поля за час, пересчитанные из журнала целиком."""
+
+    __tablename__ = "ih_field_hours"
+
+    space_id: Mapped[UUID] = mapped_column(primary_key=True)
+    service: Mapped[str] = mapped_column(String(64), primary_key=True)
+    field: Mapped[str] = mapped_column(String, primary_key=True)
+    hour: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    increase: Mapped[Decimal] = mapped_column(Numeric)
+    decrease: Mapped[Decimal] = mapped_column(Numeric)
+    changes: Mapped[int] = mapped_column(Integer)
+
+    __table_args__ = (
+        CheckConstraint("increase >= 0 AND decrease >= 0 AND changes > 0", name="totals_valid"),
+        ForeignKeyConstraint(
+            ["space_id", "hour"],
+            ["ih_field_hour_coverage.space_id", "ih_field_hour_coverage.hour"],
+            ondelete="CASCADE",
+        ),
+        Index("ix_ih_field_hours_space_hour", "space_id", "hour"),
+    )
+
+
+class FieldSampleCoverageRecord(IdentityHubBase):
+    """Срез остатков сервиса на начало часа и поля, вошедшие в него."""
+
+    __tablename__ = "ih_field_sample_coverage"
+
+    space_id: Mapped[UUID] = mapped_column(ForeignKey("ih_spaces.id", ondelete="CASCADE"), primary_key=True)
+    service: Mapped[str] = mapped_column(String(64), primary_key=True)
+    taken_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    source: Mapped[str] = mapped_column(String(16))
+    fields: Mapped[list[str]] = mapped_column(ARRAY(String))
+
+
+class FieldSampleRecord(IdentityHubBase):
+    """Остаток числового поля на аккаунтах одного `standing` в момент среза."""
+
+    __tablename__ = "ih_field_samples"
+
+    space_id: Mapped[UUID] = mapped_column(primary_key=True)
+    service: Mapped[str] = mapped_column(String(64), primary_key=True)
+    field: Mapped[str] = mapped_column(String, primary_key=True)
+    standing: Mapped[str] = mapped_column(String(16), primary_key=True)
+    taken_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    accounts: Mapped[int] = mapped_column(Integer)
+    total: Mapped[Decimal] = mapped_column(Numeric)
+    minimum: Mapped[Decimal] = mapped_column(Numeric)
+    maximum: Mapped[Decimal] = mapped_column(Numeric)
+
+    __table_args__ = (
+        CheckConstraint("accounts > 0", name="accounts_positive"),
+        ForeignKeyConstraint(
+            ["space_id", "service", "taken_at"],
+            [
+                "ih_field_sample_coverage.space_id",
+                "ih_field_sample_coverage.service",
+                "ih_field_sample_coverage.taken_at",
+            ],
+            ondelete="CASCADE",
+        ),
+        Index("ix_ih_field_samples_coverage", "space_id", "service", "taken_at"),
     )
 
 
