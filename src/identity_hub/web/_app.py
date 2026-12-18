@@ -1,7 +1,7 @@
 """Сборка HTTP API для проекта, который управляет хабом."""
 
 import os
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,7 +10,7 @@ from litestar.openapi.config import OpenAPIConfig
 from litestar.openapi.plugins import JsonRenderPlugin
 from litestar.types import ControllerRouterHandler
 
-from identity_hub import IdentityHub
+from identity_hub import IdentityHub, ValidationFailed, ViewConfig
 from identity_hub.geo import GeoDatabase
 from identity_hub.web._accounts import accounts_routes
 from identity_hub.web._analytics import analytics_routes
@@ -24,6 +24,7 @@ from identity_hub.web._leases import leases_routes
 from identity_hub.web._notifications import notifications_routes
 from identity_hub.web._overview import overview_routes
 from identity_hub.web._proxies import proxies_routes
+from identity_hub.web._views import views_routes
 from identity_hub.web._webhooks import webhooks_routes
 
 _SECTIONS = frozenset(
@@ -39,6 +40,7 @@ _SECTIONS = frozenset(
         "imports",
         "geo",
         "proxies",
+        "views",
     }
 )
 
@@ -59,11 +61,16 @@ def create_identity_api(
     openapi: bool = True,
     max_upload_bytes: int = 100 * 1024 * 1024,
     geo: GeoDatabase | str | os.PathLike[str] | None = None,
+    views: Mapping[str, ViewConfig | Mapping[str, Any]] | None = None,
 ) -> Litestar:
     """Создать HTTP API. За запуск и закрытие hub отвечает проект.
 
     `geo` — каталог базы стран или готовая `GeoDatabase` (нужен `identity-hub[geo]`).
     Без него раздел `geo` отвечает «не настроено», а страна прокси не определяется.
+
+    `views` — вид списка аккаунтов, заданный в коде, по имени сервиса: `{"farm": {"columns": [...]}}`.
+    Он идёт после личного и общего вида и перед автоматическим (раздел `views`). Форма проверяется
+    здесь, поля — при каждом чтении: исчезнувшее поле даёт предупреждение, а не ошибку.
     """
     if include is not None and exclude is not None:
         raise ValueError("Задайте только один из параметров include и exclude")
@@ -75,6 +82,12 @@ def create_identity_api(
         raise ValueError("max_upload_bytes должен быть положительным")
     if geo is not None and not isinstance(geo, GeoDatabase):
         geo = GeoDatabase(geo)
+    code_views: dict[str, ViewConfig] = {}
+    for service, view in (views or {}).items():
+        try:
+            code_views[service] = ViewConfig.parse(view)
+        except ValidationFailed as exc:
+            raise ValueError(f"Неверный вид сервиса {service}: {'; '.join(map(str, exc.errors))}") from None
 
     @get("/v1/me", responses=error_specs(401, 403, 500))
     async def me(request: Request[Any, Any, Any]) -> MeResponse:
@@ -108,6 +121,8 @@ def create_identity_api(
         routes.append(geo_routes(hub, auth, geo, max_upload_bytes))
     if "proxies" in sections:
         routes.append(proxies_routes(hub, auth))
+    if "views" in sections:
+        routes.append(views_routes(hub, auth, code_views))
     return Litestar(
         route_handlers=routes,
         exception_handlers={Exception: error_response},

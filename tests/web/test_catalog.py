@@ -101,6 +101,7 @@ ADDED_PATHS = {
         "/v1/spaces/{space}/services/{service}/proxy-rules",
         "/v1/spaces/{space}/services/{service}/proxies/replace-down",
     },
+    "views": {"/v1/services/{service}/view"},
 }
 
 

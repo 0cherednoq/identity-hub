@@ -83,7 +83,8 @@ class AccountProjectionPage:
     total: int | None
 
 
-def _column_catalog(service: Service) -> tuple[FieldInfo, ...]:
+def column_catalog(service: Service) -> tuple[FieldInfo, ...]:
+    """Колонки списка сервиса: системные, затем поля профиля и атрибутов."""
     catalog = service.fields
     system = tuple(
         replace(
@@ -112,7 +113,7 @@ def _column_catalog(service: Service) -> tuple[FieldInfo, ...]:
 
 
 def view_options(service: Service) -> AccountViewOptions:
-    columns = _column_catalog(service)
+    columns = column_catalog(service)
     blocks = dict.fromkeys(FACET_BLOCKS, True) | dict.fromkeys(_EXTRA_BLOCKS, False)
     if service.proxy_policy is None:
         del blocks["proxy_country"]
@@ -136,7 +137,7 @@ def projection_columns(services: Sequence[Service], columns: Sequence[str] | Non
         return view_options(services[0]).default_columns if len(services) == 1 else _DEFAULT_COLUMNS
     available = set(_SYSTEM_COLUMNS)
     for service in services:
-        available.update(field.key for field in _column_catalog(service))
+        available.update(field.key for field in column_catalog(service))
     selected = tuple(dict.fromkeys(columns))
     if unknown := set(selected) - available:
         raise ValidationFailed(f"неизвестные колонки: {', '.join(sorted(unknown))}")

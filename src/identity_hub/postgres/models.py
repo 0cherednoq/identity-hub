@@ -1277,6 +1277,28 @@ class ServiceProxyPolicyRecord(IdentityHubBase):
     )
 
 
+class ServiceViewRecord(IdentityHubBase):
+    """Вид списка аккаунтов сервиса, общий для всех пространств: общий (owner NULL) и личные."""
+
+    __tablename__ = "ih_service_views"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=new_id)
+    service: Mapped[str] = mapped_column(ForeignKey("ih_services.name", ondelete="CASCADE"))
+    owner: Mapped[str | None] = mapped_column(Text)
+    config: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    revision: Mapped[int]
+    updated_by: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint(
+            "service", "owner", name="uq_ih_service_views_owner", postgresql_nulls_not_distinct=True
+        ),
+        CheckConstraint("revision > 0", name="revision_positive"),
+        CheckConstraint("jsonb_typeof(config) = 'object'", name="config_object"),
+    )
+
+
 class ProxyAllocationRecord(IdentityHubBase):
     """Временное либо постоянное назначение; срок использования принадлежит lease."""
 

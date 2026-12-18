@@ -91,6 +91,7 @@ from identity_hub.service_definitions import (
     ServiceTemplate,
     validate_template,
 )
+from identity_hub.service_views import ServiceViews
 from identity_hub.snapshots import StateSnapshots
 from identity_hub.state import StateMixin
 from identity_hub.store.base import ServiceRow, SpaceRef, Store
@@ -252,6 +253,7 @@ class IdentityHub:
         self._runtime_service_revisions: dict[str, int] = {}
         self._proxy_rules_cache: dict[str, tuple[float, SavedProxyRules]] = {}
         self.service_definitions = ServiceDefinitions(self)
+        self.views = ServiceViews(self)  # сохранённые виды списка аккаунтов (D-386)
         self._spaces: dict[str, SpaceRef] = {}
         self._lease_losses: Counter[tuple[str, str]] = Counter()
         self._closed = False

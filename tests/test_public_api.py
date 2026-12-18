@@ -225,6 +225,7 @@ HUB_PUBLIC = {
     "service",
     "services",
     "service_definitions",
+    "views",
     "resolve_service",
     # пространства и сводные read-модели
     "space",
@@ -562,3 +563,31 @@ def test_space_update_lease_logs_and_pool_activity_are_public_and_documented() -
     assert all(
         f"`{name}" in guide for name in ("LeaseLogPage", "LeaseLogItem", "PoolActivity", "PoolActivityItem")
     )
+
+
+def test_service_views_are_public_and_documented() -> None:
+    from identity_hub.service_views import ServiceViews
+
+    names = {
+        "SavedServiceView",
+        "SeriesWidget",
+        "ServiceView",
+        "ServiceViews",
+        "TotalWidget",
+        "ViewCardBlock",
+        "ViewColumn",
+        "ViewConfig",
+        "ViewFilterTab",
+        "ViewPart",
+        "ViewSort",
+        "ViewSource",
+        "ViewWarning",
+        "ViewWarningCode",
+    }
+    assert names <= set(identity_hub.__all__)
+    assert all(callable(getattr(ServiceViews, name)) for name in ("get", "save", "reset", "resolve"))
+    guide = (ROOT / "docs/guide/api.md").read_text(encoding="utf-8")
+    assert all(f"`{name}`" in guide for name in names)
+    assert all(f"`hub.views.{name}(" in guide for name in ("get", "save", "reset", "resolve"))
+    web = (ROOT / "docs/guide/web-api.md").read_text(encoding="utf-8")
+    assert "/v1/services/{service}/view" in web and "create_identity_api(views=" in web

@@ -159,6 +159,7 @@ from identity_hub.store.base import (
     SearchFilter,
     ServiceProxyPolicyRow,
     ServiceRow,
+    ServiceViewRow,
     SessionAccessRow,
     SessionHistoryRow,
     SessionMetadataRow,
@@ -270,6 +271,7 @@ class _MemoryState:
     bindings: dict[UUID, UUID] = field(default_factory=dict)
     proxy_groups: dict[tuple[UUID, str], ProxyGroupRow] = field(default_factory=dict)
     service_proxy_policies: dict[str, ServiceProxyPolicyRow] = field(default_factory=dict)
+    service_views: dict[tuple[str, str | None], ServiceViewRow] = field(default_factory=dict)
     proxy_allocations: dict[UUID, ProxyAllocationRow] = field(default_factory=dict)
     binding_allocations: dict[UUID, UUID] = field(default_factory=dict)
     binding_times: dict[UUID, datetime] = field(default_factory=dict)
@@ -4928,6 +4930,27 @@ class MemoryStore(Store):
         async with self._lock:
             row = self._state.runtime_services.get(name)
             return deepcopy(row) if row is not None else None
+
+    async def get_service_view(self, service: str, owner: str | None) -> ServiceViewRow | None:
+        async with self._lock:
+            return deepcopy(self._state.service_views.get((service, owner)))
+
+    async def put_service_view(
+        self, service: str, owner: str | None, config: dict[str, Any], *, expected_revision: int, actor: str
+    ) -> ServiceViewRow:
+        async with self._lock:
+            if service not in self._state.services and service not in self._state.runtime_services:
+                raise NotFound("service", service)
+            current = self._state.service_views.get((service, owner))
+            if (current.revision if current is not None else 0) != expected_revision:
+                raise ConcurrentModification(
+                    "service_view", service if owner is None else f"{service}:{owner}"
+                )
+            row = ServiceViewRow(
+                service, owner, deepcopy(config), expected_revision + 1, actor, self.clock.now()
+            )
+            self._state.service_views[(service, owner)] = row
+            return deepcopy(row)
 
     async def list_service_definitions(
         self, *, template: str | None = None, enabled: bool | None = None
