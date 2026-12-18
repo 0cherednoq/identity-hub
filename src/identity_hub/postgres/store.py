@@ -3966,6 +3966,7 @@ class PgTx(StoreTx):
         enabled: bool | None = None,
         kind: str | None = None,
         country: str | None = None,
+        scheme: str | None = None,
     ) -> list[ProxyReadRow]:
         binding_counts = (
             select(BINDINGS.c.proxy_id, func.count().label("bound_count"))
@@ -4043,6 +4044,8 @@ class PgTx(StoreTx):
             stmt = stmt.where(PROXIES.c.country == country)
         if kind is not None:
             stmt = stmt.where(PROXIES.c.kind == kind)
+        if scheme is not None:
+            stmt = stmt.where(PROXIES.c.scheme == scheme)
         if capacity == "available":
             stmt = stmt.where(or_(PROXIES.c.max_identities.is_(None), occupied < PROXIES.c.max_identities))
         elif capacity == "full":

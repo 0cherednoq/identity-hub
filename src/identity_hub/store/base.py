@@ -2207,6 +2207,7 @@ class StoreTx(ABC):
         enabled: bool | None = None,
         kind: str | None = None,
         country: str | None = None,
+        scheme: str | None = None,
     ) -> list[ProxyReadRow]: ...
 
     @abstractmethod
