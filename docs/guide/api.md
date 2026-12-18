@@ -477,8 +477,12 @@ await space.proxies.recheck_due(checker)
 
 `ProxyRules` содержит блоки `ProxyRuleBlock` и принимает `ProxyAssignmentRule`, список
 групп, `ProxyFilters`, `ProxyAccountStatusRules`, `ProxyReplacementRule` и `ProxyAfterUnbindRule`.
+`ProxyPolicy.rules` объявляет блоки из кода. `ProxyPolicy.initial` перечисляет блоки, которые
+можно переопределить сохранёнными значениями.
 `ProxyRuleSource` принимает `pool`, `service`, `saved`, `pool_initial`, `service_initial`
 и `default`. Сохранённая ревизия общая для сервиса во всех пространствах.
+Блок `assignment` задаёт предел для аккаунтов одного сервиса. При новом назначении Hub
+учитывает и общий предел прокси, доступ группы, фильтры, порядок групп и `resting_until`.
 Условия строятся через `RegionIn(region, states={...}, key=...)`, `AllOf(*rules)`, `AnyOf(*rules)`.
 Пустые композиции запрещены; неизвестный факт не удовлетворяет условию. У `auth` ключ по умолчанию
 `default`, у `verification` обязателен объявленный фактор. Правила поддерживают строгий JSON roundtrip

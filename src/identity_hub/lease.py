@@ -59,6 +59,7 @@ from identity_hub.proxy_issuance import (
     ProxyCandidateBlocked,
     ProxyIssuance,
     assignment_fingerprint,
+    has_managed_group,
 )
 from identity_hub.proxy_issuance import (
     issue as issue_proxy,
@@ -1406,9 +1407,12 @@ async def acquire(
             async with space._tx(own=True) as tx:
                 policy = pool.proxy_policy
                 primary = await tx.proxy_group(policy.group) if policy else None
-                strict = managed_proxy_group(primary)
-                if policy is not None and policy.binding is not None and not strict:
-                    raise ValidationFailed("proxy binding policy requires allocations accounting")
+                groups = pool._proxy_rules.rules.groups or ()
+                strict = len(groups) == 1 and managed_proxy_group(primary)
+                if policy is not None and policy.binding is not None:
+                    if not await has_managed_group(tx, groups, primary):
+                        raise ValidationFailed("proxy binding policy requires allocations accounting")
+                    strict = True
                 key_claim = None
                 if idempotency_key is not None:
                     # Ключ принадлежит одной команде (пул + сервис + holder) и блокируется первым:
@@ -1589,10 +1593,13 @@ async def acquire(
                 continue  # Новая TX перечитывает свободные proxy без обратного захвата locks.
             if not recovery_attempted and pool.proxy_policy is not None:
                 recovery_attempted = True
-                recovered = await space.hub._proxy_recovery.run_and_repair(
-                    space, group=pool.proxy_policy.group, limit=16, managed_only=True
-                )
-                if any(recovered):
+                retry = False
+                for group in pool._proxy_rules.rules.groups or ():
+                    recovered = await space.hub._proxy_recovery.run_and_repair(
+                        space, group=group, limit=16, managed_only=True
+                    )
+                    retry |= any(recovered)
+                if retry:
                     if candidate_budget is not None and recovery_candidate is not None:
                         candidate_budget.remaining += 1
                         candidate_budget.inspected.discard(recovery_candidate)

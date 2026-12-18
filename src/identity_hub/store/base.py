@@ -736,6 +736,24 @@ class ProxyRow:
 
 
 @dataclass(frozen=True, slots=True)
+class ProxySelection:
+    """Дополнительные условия для нового назначения прокси."""
+
+    service: str
+    service_limit: int | None
+    kinds: tuple[str, ...]
+    countries: tuple[str, ...]
+    schemes: tuple[str, ...]
+
+    def matches(self, proxy: ProxyRow) -> bool:
+        return (
+            (not self.kinds or proxy.kind in self.kinds)
+            and (not self.countries or proxy.country in self.countries)
+            and (not self.schemes or proxy.scheme in self.schemes)
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ProxyReadRow:
     """Secret-free proxy projection for administrative reads."""
 
@@ -2028,11 +2046,18 @@ class StoreTx(ABC):
 
     @abstractmethod
     async def choose_proxy(
-        self, pool: str, max_identities: int | None, *, claim: bool, proxy_id: UUID | None = None
+        self,
+        pool: str,
+        max_identities: int | None,
+        *,
+        claim: bool,
+        proxy_id: UUID | None = None,
+        selection: ProxySelection | None = None,
     ) -> ProxyRow | None:
         """Наименее загруженный живой прокси пула с запасом ёмкости.
 
         `claim=True` — атомарно занять единицу ёмкости (`bound_count + 1`, D-117) для sticky-привязки.
+        Для claim с лимитом сервиса нужен выбранный `proxy_id`: счёт пересчитывается под его блокировкой.
         """
 
     @abstractmethod
