@@ -893,4 +893,61 @@ written = await space.fields.init_history("farm")
 блокировкой, пишет `initial` только полям без строк и пропускает `None` и умолчание модели.
 Повторный запуск не создаёт дублей, а прерванный продолжается с места обрыва.
 
+### Приросты и остатки
+
+Для графиков по сервису библиотека держит две таблицы, по числовым полям с `history=True`:
+
+- `ih_field_hours` — прирост и убыль поля за каждый час. Час пересчитывается из журнала целиком,
+  поэтому повтор даёт тот же результат. В прирост входят только строки `change`: `initial` и
+  `correction` не входят, у `removed` разницы нет.
+- `ih_field_samples` — остаток поля на начало часа: число аккаунтов со значением, сумма, наименьшее
+  и наибольшее, отдельно для каждого `standing`. Так видно, сколько монет лежит на забаненных
+  аккаунтах. Срез снимается с текущих значений, прошлые остатки не восстанавливаются.
+
+Обе таблицы заполняет фоновый насос диспетчера, рядом со снимками состояний: каждые пять минут
+он пересчитывает последние два часа (транзакция могла начаться в прошлом часе, а закрепиться в
+текущем) и пропущенные после простоя, раз в час снимает срез. Первый запуск начинает с первой
+строки журнала.
+
+```python
+from datetime import UTC, datetime, timedelta
+
+end = datetime.now(UTC)
+earned = await space.fields.series(
+    "farm", "data.wallet.coins", mode="increase", start=end - timedelta(days=30), end=end, bucket="day"
+)
+for point in earned:
+    print(point.start, point.value, point.increase, point.decrease, point.changes)
+
+balance = await space.fields.series(
+    "farm", "data.wallet.coins", mode="balance", start=end - timedelta(days=7), end=end, bucket="day"
+)
+for point in balance:
+    banned = sum(item.total for item in point.standings if item.standing == "banned")
+    print(point.start, point.value, point.accounts, banned)
+```
+
+`space.fields.series` возвращает до 1000 точек от старых к новым, сутки считаются в часовом поясе
+пространства.
+
+- `mode="increase"`: `value` — прирост минус убыль за интервал, сумма часов. Отдельно есть
+  `increase`, `decrease` (по модулю) и `changes`.
+- `mode="balance"`: у часа это срез в его начале, у суток последний срез суток, то есть значение
+  на их конец (срез в 00:00 следующих суток). `value` — сумма по всем аккаунтам, `standings` —
+  разрез `FieldBalance` по `standing`, `taken_at` — время использованного среза.
+
+Если за интервал нет ни одного пересчитанного часа или среза, `value` равно `None`, а не нулю:
+так видно, что данных нет, а не что монеты кончились. Поле, вошедшее в срез без единого значения,
+даёт ноль.
+
+После сбоя или правки журнала часы за период пересчитываются вручную:
+
+```python
+rows = await space.fields.rebuild_hours(start=end - timedelta(days=3), end=end)
+```
+
+Границы расширяются до целых часов, будущие часы не трогаются. Период старше срока хранения
+журнала требует `force=True`: строк за него уже нет, и пересчёт заменил бы прежние итоги меньшими.
+Часы и срезы хранятся `Retention.field_hours` и `Retention.field_samples`, по умолчанию 730 дней.
+
 Дальше: [состояния аккаунта](04-states.md).

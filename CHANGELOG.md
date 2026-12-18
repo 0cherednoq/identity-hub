@@ -8,6 +8,15 @@
 
 ### Added
 
+- BN5.5: приросты и остатки числовых полей с историей. Ревизия `0055` добавляет `ih_field_hours`
+  (прирост и убыль по часам, точные `numeric`) и `ih_field_samples` (остатки на начало часа по
+  `standing`) с учётом пересчитанных часов и снятых срезов. Фоновый насос диспетчера
+  пересчитывает часы из журнала целиком, последние два часа при каждом запуске, и раз в час
+  снимает срез; `initial` и `correction` в прирост не входят. `space.fields.series(service, field,
+  mode="increase"|"balance", start=..., end=..., bucket="hour"|"day")` отдаёт до 1000 точек
+  `FieldSeriesPoint` с разрезом `FieldBalance`, интервал без данных даёт `None`, а не ноль.
+  `space.fields.rebuild_hours` пересчитывает часы за период вручную. `Retention.field_hours` и
+  `Retention.field_samples` хранят их 730 дней.
 - BN6.2: страна прокси по скачанной базе IP. Модуль `identity_hub.geo` ставится дополнением
   `identity-hub[geo]` (`maxminddb`) и не входит в ядро. `GeoDatabase` определяет страну по
   файлу MMDB без сети, скачивает DB-IP Lite только явной командой, принимает свой файл и

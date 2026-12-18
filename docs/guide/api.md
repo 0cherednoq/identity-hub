@@ -36,6 +36,17 @@
 `identity-hub fields init-history`. Журнал хранится `Retention.field_changes`.
 [Подробности](03-accounts.md#журнал-изменений).
 
+`space.fields.series(service, field, mode="increase", start=..., end=..., bucket="hour")` возвращает
+ряд числового поля с историей: список `FieldSeriesPoint` от старых точек к новым, не больше 1000.
+`mode="increase"` суммирует почасовые приросты (`value` — прирост минус убыль, есть `increase`,
+`decrease`, `changes`), `mode="balance"` читает остатки на начало часа, у суток значение на их
+конец (`value`, `accounts`, `taken_at` и разрез `standings` из `FieldBalance` с полями `standing`,
+`accounts`, `total`, `minimum`, `maximum`). `bucket` — `hour` или `day` в часовом поясе
+пространства. Интервал без данных даёт `value=None`, не ноль.
+`space.fields.rebuild_hours(start=..., end=..., force=False)` пересчитывает приросты за период из
+журнала, обычно это делает фон диспетчера. Хранение: `Retention.field_hours`,
+`Retention.field_samples`. [Подробности](03-accounts.md#приросты-и-остатки).
+
 ## Точка входа
 
 ```mermaid
@@ -329,6 +340,9 @@ JSON. Неизвестный ввод завершается `ValidationFailed`;
 | `Retention.lease_history` | 90 дн | хранение истории аренд |
 | `Retention.operation_keys` | 7 дн | хранение ключей идемпотентности операций |
 | `Retention.field_changes` | 365 дн | хранение журнала полей; последняя строка поля остаётся |
+| `Retention.field_hours` | 730 дн | хранение приростов полей по часам |
+| `Retention.field_samples` | 730 дн | хранение срезов остатков полей |
+| `space.fields.series` | 1000 | точек в одном ряду |
 | `identities.create_many` | 1000 | записей в одном атомарном вызове |
 | `imports.stage` | 10000 | записей в одном фоновом импорте |
 | `limit` | 500 | наибольшая страница `identities.list`/`search` (прокси — 200) |
