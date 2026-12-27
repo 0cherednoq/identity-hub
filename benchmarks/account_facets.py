@@ -21,7 +21,7 @@ from sqlalchemy.schema import DropSchema
 from benchmarks.run import Latency, environment, measure
 from identity_hub import IdentityHub, Service, SpaceHandle
 from identity_hub.domain.query import REGION_KEYS, SearchQuery, parse_query
-from identity_hub.enums import ProxyStatus
+from identity_hub.enums import AccountStatus, ProxyStatus
 from identity_hub.postgres.migrate import SCHEMA_HEAD, migrate
 from identity_hub.read.search import AccountSearchOptions
 from identity_hub.store.facets import FACET_BLOCKS, REGION_COLUMNS
@@ -311,6 +311,8 @@ async def _verify(space: SpaceHandle, size: int, countries: set[str]) -> int:
             expected = {"none", *ProxyStatus}
         elif block == "proxy_country":
             expected = countries
+        elif block == "account_status":
+            expected = {status.value for status in AccountStatus}
         else:
             expected = {"yes", "no"}
         if counts.keys() != expected:
@@ -334,6 +336,8 @@ async def _verify(space: SpaceHandle, size: int, countries: set[str]) -> int:
                 options = replace(options, proxy_country=frozenset({value}))
             elif block == "has_override":
                 options = replace(options, has_override=value == "yes")
+            elif block == "account_status":
+                options = replace(options, account_status=frozenset({value}))
             total = (await space.admin.account_page(query, options=options, limit=1)).total
             if counts[value] != total:
                 raise AssertionError(
@@ -407,9 +411,7 @@ async def _measure_size(
     scenarios: dict[str, Callable[[], Awaitable[Any]]] = {
         "a. Четыре статуса без фильтров": lambda: facets("", status_blocks),
         "b. Четыре статуса, два фильтра": lambda: facets(STATUS_QUERY, status_blocks),
-        "c. Семь блоков + страна прокси, три фильтра": lambda: facets(
-            STATUS_QUERY, FACET_BLOCKS, PROXY_FILTER
-        ),
+        "c. Все блоки, три фильтра": lambda: facets(STATUS_QUERY, FACET_BLOCKS, PROXY_FILTER),
         "d. Страница без total": lambda: admin.account_page(STATUS_QUERY, options=PROXY_FILTER, count=False),
         "e. Страница с точным total": lambda: admin.account_page(STATUS_QUERY, options=PROXY_FILTER),
     }
