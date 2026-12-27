@@ -235,7 +235,7 @@ from identity_hub.store.base import LeaseFence
 from identity_hub.sync import ReconcileReport
 from identity_hub.verifications import Verification
 
-__version__ = "1.0.0a13"
+__version__ = "2.0.0a1"
 
 from identity_hub.sources import AccountSource, Upload, run_source_sync
 

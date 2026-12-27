@@ -120,7 +120,8 @@ def test_actor_is_required_keyword_everywhere() -> None:
     ]
     # Осознанные исключения:
     # - Proxies.url, Secrets.reveal — автор не нужен после удаления шифрования (D-370);
-    # - IdentityData.save — прежние вызовы space.data.save без автора работают (совместимость), автор "system";
+    # - IdentityData.save — прежние вызовы space.data.save без автора работают.
+    #   Автор по умолчанию — "system".
     # - LeaseData.* — автор по умолчанию держатель аренды;
     # - Fields.init_history, Proxies.create_many — служебный автор по умолчанию ("init-history", "import").
     assert optional == [

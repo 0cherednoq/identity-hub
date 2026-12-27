@@ -1,10 +1,10 @@
 # Publishing Identity Hub
 
-This runbook is for maintainers publishing `identity-hub` to PyPI and attaching the same verified
-artifacts to a GitHub Release. Publishing uses PyPI Trusted Publishing, so the repository does not
-need a long-lived PyPI token.
+This runbook is for maintainers releasing `identity-hub`. The `master` branch publishes the
+1.x line to PyPI using Trusted Publishing. The `next` branch releases 2.x alphas through
+GitHub with verified distributions.
 
-## Configure publishing once
+## Configure PyPI publishing for the 1.x line
 
 1. Push the repository to GitHub.
 2. Create a GitHub environment named `pypi`. Add required reviewers if the repository plan supports
@@ -49,18 +49,16 @@ the first release.
 5. Create a GitHub Release whose tag is exactly `v<project.version>`, for example `v1.0.0a1`.
 
 Publishing starts only after the GitHub Release is published. The workflow builds once, verifies the
-wheel and source distribution, stores build provenance, attaches both files to the GitHub Release,
-and uploads the same files to PyPI.
+wheel and source distribution, stores build provenance, and attaches both files to the GitHub Release.
+The workflow in `master` also uploads the distributions to PyPI.
 
 ## Publish a pre-release from `next`
 
-The `next` branch carries the `2.0.0aN` line while `master` keeps `1.x`. The workflow does not depend on
-the branch, so the steps above apply with these differences:
+The `next` branch carries the `2.0.0aN` line while `master` keeps `1.x`. Its pinned artifacts are
+available directly from the GitHub pre-release.
 
-1. Before the first `2.0.0a1`, publish the stable `1.0.0` from `master` and pin existing projects to
-   `identity-hub>=1.0.0,<2`. While PyPI only has alphas, a plain `pip install identity-hub` selects the
-   newest one. A requirement that names an alpha, such as `>=1.0.0a12`, accepts `2.0.0a1` even after
-   `1.0.0` exists.
+1. Keep `2.x` on GitHub while `1.x` is still in alpha. Consumers that install from PyPI continue
+   to resolve the `1.x` line.
 2. Set the version to `2.0.0aN` on `next` and add its `CHANGELOG.md` section with the schema revision.
 3. Create the GitHub Release with target `next`, tag `v2.0.0aN`, and the **pre-release** option, so it is
    not shown as the latest release.
@@ -72,13 +70,15 @@ refuse to start on the same schema.
 
 ## Verify the release
 
-1. Confirm both `.whl` and `.tar.gz` files appear on the GitHub Release and PyPI.
-2. Install from PyPI in an empty environment:
+1. Confirm both `.whl` and `.tar.gz` files appear on the GitHub Release. Check the same files on
+   PyPI for a release from `master`.
+2. Install the released version in an empty environment. For a release from `next`, use the
+   direct wheel URL and pin its hash in the consuming project's lockfile:
 
    ```bash
    uv venv --python 3.12 /tmp/identity-hub-release-check
    uv pip install --python /tmp/identity-hub-release-check/bin/python \
-     "identity-hub[postgres,alembic]==1.0.0a1"
+     "identity-hub[postgres,alembic] @ https://github.com/0cherednoq/identity-hub/releases/download/v2.0.0a1/identity_hub-2.0.0a1-py3-none-any.whl"
    /tmp/identity-hub-release-check/bin/identity-hub --help
    ```
 
