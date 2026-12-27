@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tomllib
 from datetime import timedelta
 from pathlib import Path
@@ -103,9 +104,9 @@ def test_public_contract_section_names_every_part() -> None:
 
 
 def test_version_and_language_are_stated() -> None:
-    """D-152: версия в линии 1.0.0aN, документация русская, в README — раздел на английском."""
+    """D-366: ветка next выпускает предварительные версии 2.x."""
     version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-    assert version.startswith("1.0.0a")
+    assert re.fullmatch(r"2\.\d+\.\d+(?:a|b|rc)\d+", version)
     assert identity_hub.__version__ == version
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     english = _section(readme, "## In English")

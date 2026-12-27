@@ -211,10 +211,9 @@ accounts: their states, exclusive leases with heartbeat and fencing, rate limits
 sessions and an event stream. It does not talk to the platforms itself — your code
 makes the network calls, the library decides which account may be used and records the outcome.
 
-- **Install:** `uv add "identity-hub[postgres,alembic]"`, then `identity-hub migrate` against
-  your database.
-- **Status:** alpha (`1.0.0aN`). The public API may still change between alpha releases;
-  every breaking change is marked in `CHANGELOG.md`.
+- **Install:** use `uv add` with the GitHub wheel URL shown above, then run `identity-hub migrate`
+  on a dedicated PostgreSQL database or schema.
+- **Status:** alpha (`2.0.0aN`). See `CHANGELOG.md` for breaking API changes.
 - **Language:** documentation, error messages and logs are in Russian. Identifiers, error codes,
   event types and field names are English and stable for programmatic use.
 
