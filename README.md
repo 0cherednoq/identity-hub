@@ -1,7 +1,7 @@
 # Identity Hub
 
 [![CI](https://github.com/0cherednoq/identity-hub/actions/workflows/library-ci.yml/badge.svg)](https://github.com/0cherednoq/identity-hub/actions/workflows/library-ci.yml)
-[![PyPI](https://img.shields.io/pypi/v/identity-hub.svg?cacheSeconds=300)](https://pypi.org/project/identity-hub/)
+[![PyPI 1.x](https://img.shields.io/pypi/v/identity-hub.svg?label=PyPI%201.x&cacheSeconds=300)](https://pypi.org/project/identity-hub/)
 [![Python](https://img.shields.io/pypi/pyversions/identity-hub.svg?cacheSeconds=300)](https://pypi.org/project/identity-hub/)
 [![License](https://img.shields.io/pypi/l/identity-hub.svg?cacheSeconds=300)](LICENSE)
 
@@ -17,11 +17,13 @@ Telegram, бирж или других платформ. Она не являе�
 
 ## Установка через uv
 
-Для PostgreSQL и встроенных миграций Alembic:
+Альфа `2.0.0a1` с PostgreSQL и миграциями Alembic доступна в GitHub Releases.
 
 ```bash
-uv add "identity-hub[postgres,alembic]"
+uv add "identity-hub[postgres,alembic] @ https://github.com/0cherednoq/identity-hub/releases/download/v2.0.0a1/identity_hub-2.0.0a1-py3-none-any.whl"
 ```
+
+Линейка `1.x` устанавливается из PyPI и требует отдельной схемы PostgreSQL.
 
 Дополнительные зависимости подключаются отдельно: `telegram` для транспорта
 уведомлений через Telegram Bot API (`httpx`, без SDK), `webhooks` для HTTP-вебхуков, `structlog` для
