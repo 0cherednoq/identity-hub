@@ -3,9 +3,15 @@ name: Publish release
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Tag of an existing GitHub release with attested distributions
+        required: true
+        type: string
 
 concurrency:
-  group: release-${{ github.event.release.tag_name }}
+  group: release-${{ github.event.release.tag_name || inputs.release_tag }}
   cancel-in-progress: false
 
 permissions:
@@ -17,6 +23,7 @@ env:
 jobs:
   build:
     name: Build and verify distributions
+    if: github.event_name == 'release'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -81,4 +88,39 @@ jobs:
         with:
           name: release-distributions
           path: dist/
+      - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
+
+  pypi-existing-release:
+    name: Publish attested release assets to PyPI
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: pypi
+      url: https://pypi.org/p/identity-hub
+    permissions:
+      contents: read
+      attestations: read
+      id-token: write
+    steps:
+      - name: Download and verify the tagged distributions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?)$ ]]; then
+            echo "Expected a Python release tag such as v2.0.0a1" >&2
+            exit 1
+          fi
+          version=${BASH_REMATCH[1]}
+          wheel="identity_hub-${version}-py3-none-any.whl"
+          source="identity_hub-${version}.tar.gz"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern "$wheel" --pattern "$source"
+          for asset in "$wheel" "$source"; do
+            gh attestation verify "dist/$asset" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "refs/tags/$RELEASE_TAG" --deny-self-hosted-runners
+          done
       - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
