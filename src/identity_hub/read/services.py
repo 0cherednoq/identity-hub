@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any, get_args, get_origin
 
 from pydantic import BaseModel, SecretBytes, SecretStr
 
+from identity_hub.domain.fields import FieldInfo
+
 if TYPE_CHECKING:
     from identity_hub.hub import IdentityHub
     from identity_hub.service import Service
@@ -89,7 +91,6 @@ class ServiceCapabilities:
     importers: bool
     importer_count: int
     normalizers: tuple[str, ...]
-    profile_encrypted: bool
     # лимит держателей аккаунта: 1, N или None — без лимита (D-354)
     max_holders: int | None
 
@@ -114,6 +115,7 @@ class ServiceDescriptor:
     standing_codes: tuple[ServiceCode, ...]
     proxy_policy: ServiceProxyPolicy
     capabilities: ServiceCapabilities
+    fields: tuple[FieldInfo, ...] = ()
 
 
 def _kind(annotation: Any) -> str:
@@ -173,6 +175,7 @@ def _descriptor(service: Service, counts: Mapping[str, int]) -> ServiceDescripto
         total=sum(counts.values()),
         spaces=tuple(ServiceSpaceCount(slug, count) for slug, count in sorted(counts.items())),
         schemas=_schemas(service),
+        fields=tuple(service.fields.values()),
         operations=tuple(
             ServiceOperation(
                 kind=kind,
@@ -212,9 +215,9 @@ def _descriptor(service: Service, counts: Mapping[str, int]) -> ServiceDescripto
         proxy_policy=ServiceProxyPolicy(
             supported=proxy is not None,
             pool=proxy.group if proxy else None,
-            sticky=proxy.sticky if proxy else None,
+            sticky=proxy.sticky is not False if proxy else None,
             max_identities=proxy.max_identities if proxy else None,
-            on_proxy_down=proxy.on_proxy_down.value if proxy else None,
+            on_proxy_down=proxy.on_proxy_down.value if proxy and proxy.on_proxy_down is not None else None,
         ),
         capabilities=ServiceCapabilities(
             authenticator=service.authenticator is not None,
@@ -223,7 +226,6 @@ def _descriptor(service: Service, counts: Mapping[str, int]) -> ServiceDescripto
             importers=bool(service.importers),
             importer_count=len(service.importers),
             normalizers=tuple(sorted(service.normalizers)),
-            profile_encrypted=service.profile_encrypted,
             max_holders=service.max_holders,
         ),
     )
@@ -233,17 +235,15 @@ async def service_catalog(
     hub: IdentityHub,
     allowed_spaces: Collection[str] | None = None,
 ) -> tuple[ServiceDescriptor, ...]:
-    matrix = await hub.spaces_matrix(allowed_spaces)
-    counts = {
-        service.name: {
-            space.space.slug: next(
-                (item.total for item in space.services if item.service == service.name),
-                0,
-            )
-            for space in matrix.spaces
-        }
-        for service in hub.services
-    }
+    services = await hub._active_services()
+    counts: dict[str, dict[str, int]] = {service.name: {} for service in services}
+    for space in await hub.list_spaces(allowed_spaces):
+        handle = hub.space(space.slug, space_id=space.id)
+        async with handle._tx(own=True) as tx:
+            snapshot = await tx.overview_snapshot()
+        totals = {row.service: row.total for row in snapshot.services}
+        for name, space_counts in counts.items():
+            space_counts[space.slug] = totals.get(name, 0)
     return tuple(
-        _descriptor(service, counts[service.name]) for service in sorted(hub.services, key=lambda x: x.name)
+        _descriptor(service, counts[service.name]) for service in sorted(services, key=lambda x: x.name)
     )

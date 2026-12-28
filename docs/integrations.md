@@ -13,14 +13,13 @@
 ```python
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from identity_hub.crypto import EnvSecretsProvider
 from identity_hub.hub import IdentityHub
 
 engine = create_async_engine(DATABASE_URL, pool_pre_ping=True, hide_parameters=True)
 sessions = async_sessionmaker(engine, expire_on_commit=False)
 hub = IdentityHub(
     sessionmaker=sessions,
-    secrets=EnvSecretsProvider(),
+
     services=SERVICES,
     db_schema="identity_hub",
 )
@@ -64,7 +63,7 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 `hub.read` — публичная read-схема на SQLAlchemy Core (версия `hub.read.version`). Она даёт
 стабильные selectable без секретов и служебных полей: `identities`, `identity_links`, `leases`,
 `lease_history`, `region_states`, `events`, `proxies`, `proxy_bindings`, `proxy_groups`,
-`proxy_allocations`, `credentials`, `sessions`. Read-схема v6 отделяет постоянные пары от
+`proxy_allocations`, `credentials`, `sessions`, `field_changes`. Read-схема v6 отделяет постоянные пары от
 reserved/draining: join с `proxy_bindings` по-прежнему возвращает только закреплённый proxy.
 Для временного использования берите `leases.c.proxy_allocation_id` → `proxy_allocations.c.id`,
 проверяйте space_id и срок canonical lease. Owner lease ID — ссылка, не lease token.
@@ -98,6 +97,11 @@ async with farmers.lease(among=stmt) as lease:                # тот же sele
   по одной на держателя (`D-354`): запросы, рассчитанные на одну строку аренды на аккаунт,
   переводятся на агрегат.
 - Только чтение: изменения — через `space.*`.
+- **Журнал полей.** `field_changes` (`id`, `space_id`, `service`, `identity_id`, `field`,
+  `changed_at`, `kind`, `old_num`, `new_num`, `delta`, `old_text`, `new_text`, `actor`,
+  `lease_id`, `reason`) — изменения полей с `history=True`. Числовые строки переживают удаление
+  аккаунта, поэтому join с `identities` делайте внешним. Таблица добавлена без повышения
+  `READ_SCHEMA_VERSION`.
 - **Связи.** `identity_links` содержит `identity_id`, `role`, `linked_identity_id`,
   `space_id`, `created_at`. Таблица предназначена в том числе для своих join/anti-join;
   её добавление не меняет `READ_SCHEMA_VERSION`, поскольку это совместимое расширение.
@@ -120,7 +124,7 @@ async with farmers.lease(among=stmt) as lease:                # тот же sele
 - **Credentials и сессии.** `credentials` (`id`, `identity_id`, `space_id`, `kind`, `name`,
   `public_value`, `lifecycle`, `expires_at`, `last_verified_at`, `last_rejected_at`,
   `reject_code`, `revision`, `created_at`, `updated_at`) и `sessions` (те же поля проверки плюс
-  `slot`, `status`, `revoked_at`) — только метаданные: ни секрета, ни шифротекста, ни
+  `slot`, `status`, `revoked_at`) — только метаданные: без значений доступов и
   `value_fingerprint`, ни `written_by_fencing`. Их добавление совместимо и не меняет
   `READ_SCHEMA_VERSION`. Плоская таблица для админки — одним join:
 
@@ -240,7 +244,7 @@ await migrate(engine, db_schema="identity_hub")
 Библиотека не выпускает наружу исключения драйвера: ошибка БД превращается в `DatabaseBusy`
 (lock/statement timeout, deadlock, конфликт сериализации — повторите позже) или `StorageError`
 (всё остальное). В сообщении и `context` остаётся только SQLSTATE; SQL, параметры запроса и
-исходное исключение не сохраняются. Причина: среди параметров есть `token` аренды и шифртексты.
+исходное исключение не сохраняются. Причина: среди параметров есть `token` аренды и значения доступов.
 
 Тот же engine использует и ваш код, поэтому создавайте его с `hide_parameters=True`: тогда
 SQLAlchemy не допишет `[parameters: ...]` к тексту ошибок ваших собственных запросов и к
@@ -300,7 +304,6 @@ from collections.abc import AsyncIterable
 from dishka import Provider, Scope, make_async_container, provide
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
-from identity_hub.crypto import EnvSecretsProvider
 from identity_hub.hub import IdentityHub
 
 
@@ -321,7 +324,7 @@ class IdentityProvider(Provider):
     async def hub(self, sessions: async_sessionmaker) -> IdentityHub:
         hub = IdentityHub(
             sessionmaker=sessions,
-            secrets=EnvSecretsProvider(),
+
             services=SERVICES,
         )
         await hub.start()
@@ -444,6 +447,12 @@ Rollups по событиям пересчитываются только для
 собираются из минутных. `identity-hub rollups --rebuild` перестраивает диапазон по журналу
 событий и не трогает телеметрию. Диапазон старше срока хранения событий (`Retention.events`)
 по журналу уже не восстановить — команда откажет; `--force` перестроит его, стерев историю.
+
+Суточные корзины считаются от полуночи часового пояса пространства. После
+`hub.spaces.update(slug, timezone=...)` новые сутки считаются в новом поясе, а прежние корзины
+остаются в старом: чтобы перестроить их, запустите `identity-hub rollups --rebuild` для нужного
+диапазона. Другие процессы с уже открытым пространством узнают новое название и пояс после
+перезапуска; диспетчер rollups читает пространства заново на каждой пачке.
 
 Пользовательская транзакция подключается явно:
 

@@ -7,7 +7,7 @@ import asyncio
 import pytest
 from sqlalchemy import select
 
-from identity_hub import IdentityHub, StaticSecretsProvider, ValidationFailed
+from identity_hub import IdentityHub, ValidationFailed
 from identity_hub.errors import LeaseUnavailable
 from identity_hub.testing import MemoryStore, make_identity, make_service
 from identity_hub.testing import TestingModel as Model  # имя Test* pytest принял бы за тесты
@@ -69,7 +69,6 @@ def test_needs_hub(identity_hub):
 
 async def _hub() -> tuple[IdentityHub, object]:
     hub = IdentityHub(
-        secrets=StaticSecretsProvider({"k": bytes(range(32))}, "k"),
         services=[make_service("svc")],
         store=MemoryStore(),
     )
@@ -107,7 +106,6 @@ def test_memory_store_survives_contention_in_two_event_loops() -> None:
 
     async def contend() -> None:
         hub = IdentityHub(
-            secrets=StaticSecretsProvider({"k": bytes(range(32))}, "k"),
             services=[make_service("svc")],
             store=store,
         )

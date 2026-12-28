@@ -14,14 +14,23 @@ from pydantic import BaseModel
 
 from identity_hub._space import require_actor_and_reason
 from identity_hub.api._base import Namespace
-from identity_hub.api.batch import MAX_BATCH, BatchResult
+from identity_hub.api.batch import MAX_BATCH, BatchRejection, BatchResult
 from identity_hub.domain.credentials import CredentialInput
 from identity_hub.domain.data import normalize_tag
+from identity_hub.domain.payloads import restore_binary
 from identity_hub.domain.query import SearchQuery, parse_query
 from identity_hub.domain.regions import RegionDecision
 from identity_hub.enums import AuthState, Availability, ChangeSource, Lifecycle, Standing
-from identity_hub.errors import AlreadyExists, NotFound, ValidationFailed
-from identity_hub.identities import UNSET, PreparedIdentity, _Unset, prepare_identity
+from identity_hub.errors import (
+    AlreadyExists,
+    DatabaseBusy,
+    IdentityHubError,
+    NotFound,
+    SchemaIncompatible,
+    StorageError,
+    ValidationFailed,
+)
+from identity_hub.identities import UNSET, PreparedIdentity, _Unset, initial_field_changes, prepare_identity
 from identity_hub.service import Service
 from identity_hub.state import DEFAULT_SLOT, Observation, Override
 from identity_hub.store.base import IdentityRow, StoreTx
@@ -71,8 +80,8 @@ class IdentityRef:
 class Identity:
     """Identity (аккаунт во внешнем сервисе) без секретов.
 
-    `profile` — открытая часть профиля: при `Service.profile_encrypted` только
-    `filterable_profile`. `revision` растёт с каждым событием identity.
+    `profile` — данные профиля.
+    `revision` растёт с каждой командой изменения аккаунта.
     """
 
     id: UUID
@@ -120,8 +129,8 @@ class Identity:
             verified_factors=frozenset(row.verified_factors),
             tags=frozenset(row.tags),
             labels=dict(row.labels),
-            profile=dict(row.profile),
-            attributes=dict(row.attributes),
+            profile=restore_binary(dict(row.profile)),
+            attributes=restore_binary(dict(row.attributes)),
             note=row.note,
             error_score=row.error_score,
             revision=row.revision,
@@ -147,7 +156,7 @@ class Page[T]:
 class IdentityCreate:
     """Данные новой identity для `create`, `ensure` и `create_many`.
 
-    Секреты и профиль проверяются схемами сервиса и шифруются до транзакции. `session` —
+    Секреты и профиль проверяются схемами сервиса до транзакции. `session` —
     сокращение для слота `"default"`; вместе с `sessions["default"]` передавать нельзя.
     `links` — роль → id существующей identity (в `create_many` — и создаваемой в той же пачке).
     """
@@ -247,12 +256,13 @@ class IdentityFilter:
             raise ValidationFailed(
                 f"метки совпадают с filterable_profile, фильтр неоднозначен: {', '.join(sorted(clash))}"
             )
-        filters = {key: frozenset({str(value)}) for key, value in {**self.labels, **self.profile}.items()}
+        filters = {key: frozenset({str(value)}) for key, value in self.labels.items()}
         return SearchQuery(
             services=self.services(),
             regions=regions,
             tags=frozenset(normalize_tag(tag) for tag in self.tags),
             filters=filters,
+            profile=dict(self.profile),
             without_link=_values(self.without_link),
             not_target_of=self.not_target_of,
             is_target_of=self.is_target_of,
@@ -364,11 +374,11 @@ class Identities(Namespace):
         count: bool = False,
     ) -> Page[Identity]:
         """Страница по структурированному фильтру; порядок — от новых к старым."""
-        return await self._page(self._query(where), limit, after, count)
+        return await self._page(await self._query(where), limit, after, count)
 
     async def count(self, where: IdentityFilter | None = None) -> int:
         """Число identity по фильтру: точное до `COUNT_CAP` (1 000 000), больше — `COUNT_CAP + 1`."""
-        flt = self._space._search_filter(self._query(where))
+        flt = await self._space._search_filter(await self._query(where))
         async with self._space._tx(own=True) as tx:
             _rows, total = await tx.search_identities(flt, limit=1, after=None, count_limit=COUNT_CAP)
         assert total is not None
@@ -448,8 +458,13 @@ class Identities(Namespace):
                 refs = ", ".join(f"{ref.service}:{ref.external_ref}" for ref in skipped)
                 raise AlreadyExists("identity", refs)
             # секреты и связи — после вставки всех строк: связь может вести на соседа по пачке
-            for svc, item in fresh:
+            for _svc, item in fresh:
                 await self._space._write_children_command(tx, item)
+            # первые значения полей с историей — одним запросом на пачку
+            await tx.insert_field_changes_many(
+                initial_field_changes([item for _svc, item in fresh], actor=actor)
+            )
+            for svc, item in fresh:
                 await self._space._emit_registered(tx, svc, item, actor=actor)
             fresh_ids = {item.row.id for _svc, item in fresh}
             created = [
@@ -564,7 +579,7 @@ class Identities(Namespace):
             except ValueError as exc:
                 raise ValidationFailed(f"неизвестный lifecycle: {lifecycle}") from exc
         if isinstance(target, IdentityFilter):
-            search_filter = self._space._search_filter(self._query(target))
+            search_filter = await self._space._search_filter(await self._query(target))
             ids = None
         else:
             search_filter = None
@@ -712,6 +727,31 @@ class Identities(Namespace):
         return await space._unpin(identity_id, region, key, actor=actor, reason=reason)
 
     # ------------------------------------------------------------------ пачкой
+
+    async def apply_many(
+        self,
+        ids: Iterable[UUID],
+        command: Callable[[UUID], Awaitable[object]],
+    ) -> BatchResult[UUID]:
+        """Вызвать отдельную команду на каждый id, если для неё нет пакетного метода.
+
+        Команда использует обычные транзакции библиотеки. Отказ по аккаунту попадает
+        в результат. Сбой хранилища прерывает выполнение, ранее применённые команды сохраняются.
+        """
+        targets = sorted(set(ids))
+        if len(targets) > MAX_BATCH:
+            raise ValidationFailed(f"пачка: не больше {MAX_BATCH} элементов")
+        result: BatchResult[UUID] = BatchResult()
+        for identity_id in targets:
+            try:
+                await command(identity_id)
+            except (DatabaseBusy, StorageError, SchemaIncompatible):
+                raise
+            except IdentityHubError as exc:
+                result.rejected.append(BatchRejection(identity_id, exc.code, str(exc)))
+            else:
+                result.applied.append(identity_id)
+        return result
 
     async def activate_many(
         self, ids: Iterable[UUID], *, actor: str, reason: str | None = None, atomic: bool = False
@@ -869,11 +909,12 @@ class Identities(Namespace):
         async with self._space._tx() as tx:
             return await self._view(tx, row)
 
-    def _query(self, where: IdentityFilter | None) -> SearchQuery:
+    async def _query(self, where: IdentityFilter | None) -> SearchQuery:
         if where is None:
             return SearchQuery()
         names = where.services()
-        services = [s for s in self._space.hub.services if not names or s.name in names]
+        available = await self._space.hub._active_services() if where.profile or where.labels else ()
+        services = [s for s in available if not names or s.name in names]
         filterable = frozenset().union(*(s.filterable_profile for s in services)) if services else frozenset()
         return where.to_query(frozenset(filterable))
 

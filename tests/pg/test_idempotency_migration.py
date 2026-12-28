@@ -62,7 +62,7 @@ async def test_upgrade_moves_operation_keys_into_space_namespace(db: AsyncEngine
             {"identity": identity_id, "space": space_id},
         )
 
-    await migrate(db, db_schema=schema)
+    await migrate(db, db_schema=schema, revision="0049")  # 0050 очищает ключи команд
 
     async with db.connect() as conn:
         row = (
@@ -100,7 +100,7 @@ async def test_same_key_fits_two_namespaces_after_upgrade(db: AsyncEngine, schem
 
 
 async def test_downgrade_restores_global_key(db: AsyncEngine, schema: str) -> None:
-    await migrate(db, db_schema=schema)
+    await migrate(db, db_schema=schema, revision="0049")  # 0050 с данными не откатывается
     first_space, first_identity = await _identity(db, schema)
     second_space, second_identity = await _identity(db, schema)
     insert = text(
@@ -148,7 +148,7 @@ async def test_lease_key_index_is_scoped_to_space_and_downgrade_keeps_newest(
     db: AsyncEngine, schema: str
 ) -> None:
     """F1.2: миграция 0010 — тот же ключ аренды допустим в двух пространствах."""
-    await migrate(db, db_schema=schema)
+    await migrate(db, db_schema=schema, revision="0049")  # 0050 с данными не откатывается
     leases = []
     insert = text(
         f'INSERT INTO "{schema}".ih_leases (identity_id, space_id, lease_id, token, fencing, pool, holder, '

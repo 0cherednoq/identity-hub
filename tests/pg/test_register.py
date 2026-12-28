@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
@@ -12,7 +11,6 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from identity_hub._ids import new_id
-from identity_hub.crypto import EncryptedPayload, associated_data
 from identity_hub.errors import AlreadyExists, NotFound, ValidationFailed
 from identity_hub.hub import IdentityHub, SpaceHandle
 from identity_hub.postgres.models import (
@@ -24,7 +22,7 @@ from identity_hub.postgres.models import (
     SessionRecord,
 )
 from tests.fixtures.api import register
-from tests.fixtures.services import FAKE_TG, TgCredentials, TgSession
+from tests.fixtures.services import TgCredentials, TgSession
 
 pytestmark = pytest.mark.pg
 
@@ -66,22 +64,13 @@ async def test_register_full(
     assert row.event_seq == 1
 
     (creds,) = await _one(sessionmaker, CredentialsRecord, result.identity_id)
-    assert b"hunter2" not in creds.ciphertext
-    payload = EncryptedPayload(creds.key_id, creds.wrapped_dek, creds.nonce, creds.ciphertext)
-    opened = hub._envelope.open_model(
-        TgCredentials, payload, associated_data("ih_credentials", result.identity_id)
-    )
+    opened = TgCredentials.model_validate(creds.payload)
     assert opened.password is not None and opened.password.get_secret_value() == "hunter2"
 
     (session_row,) = await _one(sessionmaker, SessionRecord, result.identity_id)
     assert session_row.slot == "default"
     assert session_row.written_by_fencing == 0
-    session_payload = EncryptedPayload(
-        session_row.key_id, session_row.wrapped_dek, session_row.nonce, session_row.ciphertext
-    )
-    restored = hub._envelope.open_model(
-        TgSession, session_payload, associated_data("ih_sessions", result.identity_id, "default")
-    )
+    restored = TgSession.model_validate(session_row.payload)
     assert restored.auth_key.get_secret_value() == "AAAA"
 
     regions = {
@@ -178,27 +167,3 @@ async def test_register_in_user_transaction(
         result = await register(space.using(user), service="fake_tg", external_ref="shared")
     assert result.created
     assert await _count(sessionmaker, IdentityRecord) == 1
-
-
-async def test_encrypted_profile(hub: IdentityHub, sessionmaker: async_sessionmaker[AsyncSession]) -> None:
-    secret_tg = replace(FAKE_TG, name="secret_tg", profile_encrypted=True)
-    hub.register_service(secret_tg)
-    await hub.start()
-    result = await register(
-        hub.space("s", create=True),
-        service="secret_tg",
-        external_ref="+9",
-        profile={"first_name": "Olena", "country": "UA"},
-    )
-    async with sessionmaker() as s:
-        row = (
-            await s.execute(select(IdentityRecord).where(IdentityRecord.id == result.identity_id))
-        ).scalar_one()
-    assert row.profile == {"country": "UA"}
-    assert "olena" not in row.search_text
-    assert row.profile_ciphertext is not None
-    payload = EncryptedPayload(
-        row.profile_key_id, row.profile_wrapped_dek, row.profile_nonce, row.profile_ciphertext
-    )
-    secret = hub._envelope.open_json(payload, associated_data("ih_identities", result.identity_id, "profile"))
-    assert secret == {"first_name": "Olena"}

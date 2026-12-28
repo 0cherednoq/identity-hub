@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from inspect import Parameter, signature
 
 import pytest
 from pydantic import BaseModel
@@ -125,3 +126,45 @@ def test_protocol_helpers() -> None:
     assert isinstance(Auth(), Authenticator)
     fault = Fault(Blame.IDENTITY, retry_after=timedelta(seconds=30))
     assert fault.weight == 1.0
+
+
+def test_service_constructor_preserves_positional_order() -> None:
+    parameters = signature(Service).parameters
+    assert [p.name for p in parameters.values() if p.kind == Parameter.POSITIONAL_OR_KEYWORD] == [
+        "name",
+        "title",
+        "url",
+        "attributes",
+        "profile",
+        "credentials",
+        "session",
+        "session_slots",
+        "session_auth_cookies",
+        "filterable_profile",
+        "searchable_profile",
+        "operations",
+        "throttles",
+        "standing_codes",
+        "verifications",
+        "tiers",
+        "normalizers",
+        "authenticator",
+        "login_timeout",
+        "probes",
+        "probe_timeout",
+        "error_classifier",
+        "max_holders",
+        "proxy_policy",
+        "profile_encrypted",
+        "importers",
+        "quarantine_threshold",
+        "normalize_ref",
+        "normalize_ref_version",
+        "credential_kinds",
+        "default_accept",
+        "disable_rejected_credentials",
+        "diagnostics",
+    ]
+    for name in ("login_field", "password_field", "data"):
+        assert parameters[name].kind == Parameter.KEYWORD_ONLY
+    assert "fields" not in parameters

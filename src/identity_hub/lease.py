@@ -22,11 +22,12 @@ from pydantic import BaseModel
 from identity_hub._ids import new_id
 from identity_hub._space import logger, require_actor_and_reason
 from identity_hub.context import LeaseContext, _current
-from identity_hub.crypto import associated_data, credential_associated_data
 from identity_hub.diagnostics import DiagnosticPolicy
 from identity_hub.domain.credentials import ACTIVE, is_expired, session_event_data, session_mode
 from identity_hub.domain.data import validate_model
+from identity_hub.domain.fingerprint import value_fingerprint as hash_payload
 from identity_hub.domain.idempotency import LEASE_FAMILY, fingerprint, namespace
+from identity_hub.domain.payloads import model_from_payload, payload_dict, restore_binary
 from identity_hub.domain.redaction import sanitize_text
 from identity_hub.domain.regions import Command
 from identity_hub.domain.throttling import gcra_take
@@ -58,6 +59,7 @@ from identity_hub.proxy_issuance import (
     ProxyCandidateBlocked,
     ProxyIssuance,
     assignment_fingerprint,
+    has_managed_group,
 )
 from identity_hub.proxy_issuance import (
     issue as issue_proxy,
@@ -91,6 +93,7 @@ from identity_hub.store.base import (
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
+    from identity_hub.api.data import LeaseData
     from identity_hub.auth import SessionAdoptionResult, SessionVerificationResult
     from identity_hub.operation import Operation
     from identity_hub.pool import Pool
@@ -145,7 +148,9 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
         self._proxy_allocation = allocation
         self._row = row
         self._token = row.token  # приватный: только для продления и освобождения
-        self.identity = identity
+        self.identity = replace(
+            identity, profile=restore_binary(identity.profile), attributes=restore_binary(identity.attributes)
+        )
         self._counters = LeaseCounters.empty()
         self._lost: str | None = None
         self._revoked_on_release = False
@@ -639,6 +644,13 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
                     return delay
                 await self.pool.space.hub.clock.sleep(delay.total_seconds())
 
+    @property
+    def data(self) -> LeaseData:
+        """Данные аккаунта с проверкой владения арендой."""
+        from identity_hub.api.data import LeaseData
+
+        return LeaseData(self)
+
     def verification(self, factor: str) -> Verification:
         """Фактор верификации под арендой (FR-10): start/submit/reconcile/…."""
         from identity_hub.verifications import Verification
@@ -654,7 +666,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
     async def credentials(self, *, schema: None = None) -> TCreds | None: ...
 
     async def credentials(self, *, schema: type[BaseModel] | None = None) -> BaseModel | None:
-        """Расшифрованная запись credentials `default` — только под арендой (FR-5.2, D-216)."""
+        """Значение записи credentials `default` — только под арендой (FR-5.2, D-216)."""
         return await self.credential(schema=schema)
 
     @overload
@@ -690,8 +702,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
             or is_expired(found[1].lifecycle, found[1].expires_at, now)
         ):
             return None
-        aad = credential_associated_data(self.identity_id, kind, name)
-        return self.pool.space.hub._open_stored_model(model_schema, found[0], aad)
+        return model_from_payload(model_schema, found[0])
 
     @overload
     async def active_credential[M: BaseModel](
@@ -737,8 +748,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
             found = await tx.get_credential(self.identity_id, row.kind, row.name) if row is not None else None
         if row is None or found is None:
             return None
-        aad = credential_associated_data(self.identity_id, row.kind, row.name)
-        value = self.pool.space.hub._open_stored_model(model_schema, found[0], aad)
+        value = model_from_payload(model_schema, found[0])
         return CredentialCandidate(row.kind, row.name, value)
 
     def _credential_schema(self, kind: str, schema: type[BaseModel] | None) -> type[BaseModel]:
@@ -767,8 +777,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
             if found is None:
                 continue
             schema = self.pool.service.credential_schema(row.kind)
-            aad = credential_associated_data(self.identity_id, row.kind, row.name)
-            result[(row.kind, row.name)] = self.pool.space.hub._open_stored_model(schema, found[0], aad)
+            result[(row.kind, row.name)] = model_from_payload(schema, found[0])
         return result
 
     @overload
@@ -780,7 +789,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
     async def session(
         self, slot: str = DEFAULT_SLOT, *, schema: type[BaseModel] | None = None
     ) -> BaseModel | None:
-        """Расшифрованная действующая сессия слота или None."""
+        """Действующая сессия слота или None."""
         model_schema = self._session_schema(slot, schema)
         return await self._stored_session(slot, valid_only=True, schema=model_schema)
 
@@ -808,10 +817,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
         self._session_revisions[slot] = revision
         if found is None or (valid_only and found[1] != SessionStatus.VALID):
             return None, revision
-        aad = associated_data("ih_sessions", self.identity_id, slot)
-        model = self.pool.space.hub._open_stored_model(
-            schema or self.pool.service.session_schema(slot), found[0], aad
-        )
+        model = model_from_payload(schema or self.pool.service.session_schema(slot), found[0])
         return model, revision
 
     async def session_with_revision(
@@ -873,7 +879,7 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
                     "его чтения или с явным expected_revision"
                 )
             expected_revision = self._session_revisions[slot]
-        payload, inferred_expiry, value_fingerprint = self._seal_session_with_expiry(
+        payload, inferred_expiry, value_fingerprint = self._prepare_session(
             session, slot
         )  # до открытия транзакции (T-5)
         if expires_at is None:
@@ -979,23 +985,17 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
                 if inspect.isawaitable(added):
                     await added
 
-    def _seal_session(self, session: BaseModel | Mapping[str, Any], slot: str) -> Any:
-        """Внутренний контракт login-пайплайна: вернуть только sealed payload."""
-        payload, _, _ = self._seal_session_with_expiry(session, slot)
-        return payload
-
-    def _seal_session_with_expiry(
+    def _prepare_session(
         self, session: BaseModel | Mapping[str, Any], slot: str
     ) -> tuple[Any, datetime | None, str]:
         service = self.pool.service
         model = validate_model(
             service.session_schema(slot), service.session_input(slot, session), f"session {slot}"
         )
-        aad = associated_data("ih_sessions", self.identity_id, slot)
         return (
-            self.pool.space.hub._seal_stored_model(model, aad),
+            payload_dict(model),
             service.session_expiry(model),
-            self.pool.space.hub._value_fingerprint(model),
+            hash_payload(model),
         )
 
     async def _write_session(
@@ -1351,7 +1351,7 @@ async def acquire(
     """
     # Resolve at the async boundary so a long-lived Pool observes a runtime
     # definition being disabled or revised by another process.
-    pool = pool._for_service(
+    pool = await pool._for_service(
         cast(
             "Service[TCreds, TSession]",
             await pool.space.hub.resolve_service(pool.service.name),
@@ -1415,9 +1415,16 @@ async def acquire(
             async with space._tx(own=True) as tx:
                 policy = pool.proxy_policy
                 primary = await tx.proxy_group(policy.group) if policy else None
-                strict = managed_proxy_group(primary)
-                if policy is not None and policy.binding is not None and not strict:
-                    raise ValidationFailed("proxy binding policy requires allocations accounting")
+                groups = pool._proxy_rules.rules.groups or ()
+                strict = len(groups) == 1 and managed_proxy_group(primary)
+                if policy is not None and policy.binding is not None:
+                    if not await has_managed_group(tx, groups, primary):
+                        raise ValidationFailed(
+                            "proxy binding policy requires allocations accounting: переключите группу "
+                            "space.proxies.configure_group(..., capacity_accounting='allocations') "
+                            "после окончания аренд"
+                        )
+                    strict = True
                 key_claim = None
                 if idempotency_key is not None:
                     # Ключ принадлежит одной команде (пул + сервис + holder) и блокируется первым:
@@ -1494,6 +1501,8 @@ async def acquire(
                     lease_id = new_id()
                     issuance = await _resolve_proxy(pool, tx, candidate, lease_id, primary)
                     proxy, drafts = issuance.proxy, issuance.drafts
+                    if proxy is not None and proxy.checked_at is None:
+                        await tx.update_proxy(proxy.id, {"checked_at": await tx.now()})
                     if (
                         issuance.allocation is not None
                         and key_claim is not None
@@ -1526,7 +1535,9 @@ async def acquire(
                         fence = LeaseFence(row.identity_id, row.lease_id, row.token, row.fencing)
                         await attach_use(tx, fence, allocation.id, request=issuance.request)
                         assert policy is not None
-                        if policy.sticky and (policy.binding is None or policy.binding.mode == "immediate"):
+                        if policy.sticky is not False and (
+                            policy.binding is None or policy.binding.mode == "immediate"
+                        ):
                             previous = await tx.proxy_bindings(identity_id=candidate.id)
                             allocation, changed = await confirm(
                                 tx,
@@ -1594,10 +1605,13 @@ async def acquire(
                 continue  # Новая TX перечитывает свободные proxy без обратного захвата locks.
             if not recovery_attempted and pool.proxy_policy is not None:
                 recovery_attempted = True
-                recovered = await space.hub._proxy_recovery.run_and_repair(
-                    space, group=pool.proxy_policy.group, limit=16, managed_only=True
-                )
-                if any(recovered):
+                retry = False
+                for group in pool._proxy_rules.rules.groups or ():
+                    recovered = await space.hub._proxy_recovery.run_and_repair(
+                        space, group=group, limit=16, managed_only=True
+                    )
+                    retry |= any(recovered)
+                if retry:
                     if candidate_budget is not None and recovery_candidate is not None:
                         candidate_budget.remaining += 1
                         candidate_budget.inspected.discard(recovery_candidate)

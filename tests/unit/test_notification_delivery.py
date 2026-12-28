@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from pydantic import SecretStr
 
-from identity_hub import IdentityCreate, IdentityHub, Override, StaticSecretsProvider, ValidationFailed
+from identity_hub import IdentityCreate, IdentityHub, Override, ValidationFailed
 from identity_hub.clock import FakeClock
 from identity_hub.dispatch.notifications import (
     TELEGRAM_MESSAGE_LIMIT,
@@ -54,7 +54,6 @@ async def _banned(
     clock = FakeClock(datetime(2026, 1, 1, tzinfo=UTC))
     telegram = LimitedTelegram(clock)
     hub = IdentityHub(
-        secrets=StaticSecretsProvider({"k1": b"\x33" * 32}, "k1"),
         services=[FAKE_TG],
         store=MemoryStore(),
         clock=clock,

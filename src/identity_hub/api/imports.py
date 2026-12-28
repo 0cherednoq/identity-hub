@@ -7,16 +7,26 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Iterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
+
+from pydantic import BaseModel
 
 from identity_hub.acceptance import AcceptPolicy
 from identity_hub.api._base import Namespace
 from identity_hub.errors import NotFound
-from identity_hub.importing import BatchHook, ImportRecord, ImportReport, OnExisting
+from identity_hub.importing import (
+    BatchHook,
+    ImportCheckReport,
+    ImportProblem,
+    ImportRecord,
+    ImportReport,
+    OnExisting,
+)
 from identity_hub.service import Service
+from identity_hub.sources import Upload, _read_source
 
 if TYPE_CHECKING:
     from identity_hub.read.admin_state import ImportRunInfo
@@ -33,7 +43,7 @@ class Imports(Namespace):
         self,
         *,
         service: Service | str,
-        records: Iterable[ImportRecord] | AsyncIterable[ImportRecord],
+        records: Iterable[ImportRecord | ImportProblem] | AsyncIterable[ImportRecord | ImportProblem],
         batch_size: int = 500,
         on_existing: OnExisting | str = OnExisting.SKIP,
         merge_sessions: str = "keep",
@@ -42,7 +52,7 @@ class Imports(Namespace):
         on_batch_committed: BatchHook | None = None,
         actor: str,
         run_id: UUID | None = None,
-        max_identities: int = 3,
+        max_identities: int | None = 3,
         on_batch: BatchHook | None = None,
         proxy_binding: Literal["policy", "trusted"] = "policy",
         proxy_binding_reason: str | None = None,
@@ -56,10 +66,12 @@ class Imports(Namespace):
         identity → revision для всех созданных и обновлённых строк этой пачки.
         `on_batch_committed` вызывается после фиксации в отдельной транзакции.
 
-        Повтор идемпотентен: существующие попадают в `skipped` (или обновляют сессии при
-        `on_existing="update_session"`, или падают в `failed` при `"fail"`). Негодная запись —
-        в `failed` с причиной, остальные импортируются. `max_identities` — ёмкость прокси,
-        создаваемых из `ImportRecord.proxy`; запись сверх ёмкости прокси отклоняется.
+        `on_existing="update"` применяет только переданные непустые поля и явную очистку
+        через `ImportRecord.clear`. Повтор без изменений попадает в `skipped`. Негодная запись —
+        в `failed` с причиной, остальные импортируются. `ImportProblem` добавляется в `failed`
+        парой `(source, message)`. `max_identities` — ёмкость прокси, создаваемых из
+        `ImportRecord.proxy` (по умолчанию 3, явное `None` снимает общий предел).
+        Запись сверх ёмкости прокси отклоняется.
         """
         return await self._space._import_many(
             service=service,
@@ -78,6 +90,16 @@ class Imports(Namespace):
             proxy_binding_reason=proxy_binding_reason,
         )
 
+    async def check(
+        self,
+        *,
+        service: Service | str,
+        records: Iterable[ImportRecord | ImportProblem] | AsyncIterable[ImportRecord | ImportProblem],
+        on_existing: OnExisting | str = OnExisting.SKIP,
+    ) -> ImportCheckReport:
+        """Проверить записи и совпадения без записи. Для `update` заполнить `changed_fields`."""
+        return await self._space._check_import(service=service, records=records, on_existing=on_existing)
+
     async def run_files(
         self,
         *,
@@ -91,7 +113,7 @@ class Imports(Namespace):
         on_batch_committed: BatchHook | None = None,
         actor: str,
         run_id: UUID | None = None,
-        max_identities: int = 3,
+        max_identities: int | None = 3,
         base_dir: str | Path | None = None,
         max_bytes: int | None = None,
         on_batch: BatchHook | None = None,
@@ -123,6 +145,25 @@ class Imports(Namespace):
             proxy_binding_reason=proxy_binding_reason,
         )
 
+    def read_source(
+        self,
+        *,
+        service: Service | str,
+        source: int | str,
+        upload: Upload | None = None,
+        options: Mapping[str, Any] | BaseModel | None = None,
+        timeout: float | None = 60.0,
+    ) -> AsyncGenerator[ImportRecord | ImportProblem, None]:
+        """Читать источник по индексу с нуля или названию. Предел чтения задаётся в секундах."""
+        return _read_source(
+            self._space.hub,
+            service=service,
+            source=source,
+            upload=upload or Upload(),
+            options=options,
+            read_timeout=timeout,
+        )
+
     async def stage(
         self,
         *,
@@ -130,6 +171,7 @@ class Imports(Namespace):
         records: Iterable[ImportRecord],
         source: str,
         on_existing: OnExisting | str = OnExisting.SKIP,
+        merge_sessions: Literal["keep", "replace"] = "keep",
         verify_sessions: bool = False,
         labels: Mapping[str, str | int | float | bool] | None = None,
         actor: str,
@@ -137,12 +179,13 @@ class Imports(Namespace):
         proxy_binding: Literal["policy", "trusted"] = "policy",
         proxy_binding_reason: str | None = None,
     ) -> UUID:
-        """Сохранить импорт до 10 000 записей зашифрованным; обработает диспетчер. Возвращает id прогона."""
+        """Сохранить импорт до 10 000 записей в JSON; обработает диспетчер. Возвращает id прогона."""
         return await self._space._stage_import(
             service=service,
             records=records,
             source=source,
             on_existing=on_existing,
+            merge_sessions=merge_sessions,
             verify_sessions=verify_sessions,
             labels=labels,
             actor=actor,

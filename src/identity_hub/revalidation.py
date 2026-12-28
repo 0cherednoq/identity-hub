@@ -462,9 +462,7 @@ class RevalidationMixin(SpaceBase):
                     retryable=True,
                     code=code,
                 )
-            payload, session_expires_at, session_fingerprint = lease._seal_session_with_expiry(
-                session, DEFAULT_SLOT
-            )
+            payload, session_expires_at, session_fingerprint = lease._prepare_session(session, DEFAULT_SLOT)
             marks = ctx._credential_marks
             if not any(mark.kind == kind and mark.name == name for mark in marks):
                 marks.append(_CredentialMark(kind, name, False))  # аутентификатор принял именно эту запись

@@ -51,9 +51,6 @@ def _parser() -> argparse.ArgumentParser:
     migrate.add_argument("--db-schema")
     migrate.add_argument("--revision", default="head")
 
-    keygen = sub.add_parser("keygen", help="создать мастер-ключ для IDENTITY_HUB_KEK")
-    keygen.add_argument("--key-id", default="k1", help="идентификатор ключа в кольце")
-
     dispatcher = sub.add_parser("dispatcher", help="запустить диспетчер событий")
     _factory_argument(dispatcher)
     dispatcher.add_argument("--once", action="store_true", help="обработать видимую очередь и выйти")
@@ -72,25 +69,6 @@ def _parser() -> argparse.ArgumentParser:
     _factory_argument(renormalize, inherited=True)
     renormalize.add_argument("--service", required=True, help="имя сервиса")
     renormalize.add_argument("--batch-size", type=int, default=1000)
-    rekey = doctor_sub.add_parser(
-        "rekey-fingerprints", help="пересчитать отпечатки прокси активным ключом отпечатков"
-    )
-    _factory_argument(rekey, inherited=True)
-    rekey.add_argument("--batch-size", type=int, default=500)
-
-    rotate = sub.add_parser("rotate-key", help="переобернуть DEK активным мастер-ключом")
-    _factory_argument(rotate)
-    rotate.add_argument("--batch-size", type=int, default=500)
-
-    secrets = sub.add_parser("secrets", help="обслуживание хранения credentials и сессий")
-    _factory_argument(secrets)
-    secrets_sub = secrets.add_subparsers(dest="secrets_command")
-    convert = secrets_sub.add_parser("convert", help="перевести все секреты между форматами")
-    _factory_argument(convert, inherited=True)
-    convert.add_argument("--to", choices=("plaintext", "encrypted"), required=True)
-    convert.add_argument("--space", help="только указанное пространство")
-    convert.add_argument("--batch", type=int, default=500)
-
     rollups = sub.add_parser("rollups", help="перестроить или очистить временные роллапы")
     _factory_argument(rollups)
     action = rollups.add_mutually_exclusive_group(required=True)
@@ -120,7 +98,33 @@ def _parser() -> argparse.ArgumentParser:
     snapshot_action.add_argument("--purge", action="store_true", help="удалить старые снимки")
     snapshots.add_argument("--before", help="граница ISO 8601 для --purge")
     _yes_argument(snapshots)
+
+    fields = sub.add_parser("fields", help="журнал изменений полей с history=True")
+    _factory_argument(fields)
+    fields_sub = fields.add_subparsers(dest="fields_command")
+    init_history = fields_sub.add_parser(
+        "init-history", help="записать текущие значения полей с историей как initial"
+    )
+    _factory_argument(init_history, inherited=True)
+    init_history.add_argument("--space", help="slug пространства; без него — все пространства")
+    init_history.add_argument("--service", help="имя сервиса; без него — все сервисы с историей полей")
+    init_history.add_argument("--batch-size", type=int, default=500)
+
+    geo = sub.add_parser("geo", help="база стран по IP (нужен identity-hub[geo])")
+    geo_sub = geo.add_subparsers(dest="geo_command")
+    fetch = geo_sub.add_parser("fetch", help="скачать базу DB-IP Lite, если её нет")
+    _geo_dir_argument(fetch)
+    fetch.add_argument("--force", action="store_true", help="скачать заново, даже если файл есть")
+    geo_info = geo_sub.add_parser("info", help="что лежит: название, дата, размер")
+    _geo_dir_argument(geo_info)
+    geo_sub.add_parser("path", help="куда кладётся файл базы по умолчанию")
+    remove = geo_sub.add_parser("remove", help="удалить файл базы")
+    _geo_dir_argument(remove)
     return parser
+
+
+def _geo_dir_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--dir", help="каталог базы; по умолчанию IDENTITY_HUB_GEO_DIR или кеш пользователя")
 
 
 def _factory_argument(parser: argparse.ArgumentParser, *, inherited: bool = False) -> None:
@@ -145,21 +149,15 @@ def _check_arguments(args: argparse.Namespace) -> None:
         if not _migrate_url(args):
             raise _UsageError(f"укажите --url, {MIGRATE_URL_ENV} или {DATABASE_URL_ENV}")
         return
-    if command == "keygen":
-        return
-    if command == "rotate-key" and args.batch_size < 1:
+    if command == "doctor" and args.doctor_command == "renormalize" and args.batch_size < 1:
         raise _UsageError("--batch-size должен быть положительным")
-    if command == "secrets":
-        if args.secrets_command != "convert":
-            raise _UsageError("укажите подкоманду secrets convert")
-        if args.batch < 1:
-            raise _UsageError("--batch должен быть положительным")
-    if (
-        command == "doctor"
-        and args.doctor_command in ("renormalize", "rekey-fingerprints")
-        and args.batch_size < 1
-    ):
-        raise _UsageError("--batch-size должен быть положительным")
+    if command == "geo" and args.geo_command is None:
+        raise _UsageError("укажите команду geo: fetch, info, path или remove")
+    if command == "fields":
+        if args.fields_command is None:
+            raise _UsageError("укажите команду fields: init-history")
+        if args.batch_size < 1:
+            raise _UsageError("--batch-size должен быть положительным")
     destructive: str | None = None
     if command == "rollups":
         if args.rebuild:
@@ -252,13 +250,6 @@ def _migrate_url(args: argparse.Namespace) -> str | None:
     return args.url or os.environ.get(MIGRATE_URL_ENV) or os.environ.get(DATABASE_URL_ENV)
 
 
-def _keygen(args: argparse.Namespace) -> int:
-    from identity_hub.crypto import generate_key
-
-    print(generate_key(args.key_id))  # ключ идёт только в stdout: его забирает вызывающий
-    return 0
-
-
 async def _migrate(args: argparse.Namespace) -> int:
     from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -288,8 +279,8 @@ def _has_password(url: str) -> bool:
 async def async_main(args: argparse.Namespace) -> int:
     if args.command == "migrate":
         return await _migrate(args)
-    if args.command == "keygen":
-        return _keygen(args)
+    if args.command == "geo":
+        return await _geo(args)
     hub = await _hub(args.factory)
     try:
         return await _run(hub, args)
@@ -319,40 +310,11 @@ async def _run(hub: IdentityHub, args: argparse.Namespace) -> int:
     if args.command == "doctor":
         if args.doctor_command == "renormalize":
             return await _renormalize(hub, args)
-        if args.doctor_command == "rekey-fingerprints":
-            return await _rekey_fingerprints(hub, args)
         issues = await hub.doctor.check(fix=args.fix)
         for issue in issues:
             marker = "fixed" if args.fix else "issue"
             print(f"{marker}: {issue.space} {issue.kind} {issue.entity_id}")
-        # строки под неактивным ключом --fix не исправляет: это делает rotate-key
-        inactive = await hub.doctor.inactive_keys()
-        for table, keys in sorted(inactive.items()):
-            for key_id, count in sorted(keys.items()):
-                print(f"issue: inactive-key {table} {key_id} {count}")
-        plaintext = await hub.doctor.plaintext_secrets()
-        if plaintext:
-            from identity_hub.hub import PLAINTEXT_SECRET_WARNING
-
-            print(f"warning: {PLAINTEXT_SECRET_WARNING}: {sum(plaintext.values())}")
-        return 1 if inactive or (issues and not args.fix) else 0
-    if args.command == "rotate-key":
-        rotation_report = await hub.doctor.rotate_key(limit=args.batch_size)
-        print(rotation_report.total)
-        for table, keys in sorted(rotation_report.remaining.items()):
-            for key_id, count in sorted(keys.items()):
-                print(f"remaining: {table} {key_id} {count}")
-        for row in rotation_report.unreadable:
-            print(f"unreadable: {row.table} {row.id}")
-        hidden = rotation_report.unreadable_total - len(rotation_report.unreadable)
-        if hidden > 0:
-            print(f"unreadable: ещё {hidden}")
-        # остаток под прежним ключом: удалять его из конфигурации нельзя
-        return 0 if rotation_report.complete else 1
-    if args.command == "secrets":
-        report = await hub.doctor.convert_secrets(to=args.to, space=args.space, batch=args.batch)
-        print(report.total)
-        return 0
+        return 1 if issues and not args.fix else 0
     if args.command == "rollups":
         if args.rebuild:
             print(await hub._rollups.rebuild(args.space, args.start, args.end, force=args.force))
@@ -365,7 +327,79 @@ async def _run(hub: IdentityHub, args: argparse.Namespace) -> int:
             return 0
         print(await hub._state_snapshots.purge(before=args.before))
         return 0
+    if args.command == "fields":
+        return await _init_history(hub, args)
     raise _UsageError("укажите команду")
+
+
+async def _geo(args: argparse.Namespace) -> int:
+    """Команды базы стран. Хаб и база данных не нужны."""
+    # Отложенный импорт: ядро не тянет identity_hub.geo, исключение записано в import-linter.
+    from identity_hub import geo
+
+    try:
+        geo._maxminddb()
+        if args.geo_command == "path":
+            print(geo.default_directory() / geo.DATABASE_FILE)
+            return 0
+        database = geo.GeoDatabase(args.dir)
+    except ImportError as exc:
+        print(f"error[geo_not_installed]: {exc}", file=sys.stderr)
+        return 1
+    if args.geo_command == "remove":
+        if not database.path.exists():
+            print(f"файла нет: {database.path}")
+            return 0
+        database.path.unlink()
+        print(f"удалён: {database.path}")
+        return 0
+    if args.geo_command == "fetch":
+        if args.force:
+            try:
+                await database.download()
+            except geo.GeoDownloadFailed as exc:
+                print(f"error[geo_download_failed]: {exc}", file=sys.stderr)
+                return 1
+        elif database.path.exists():
+            print(f"уже есть: {database.path}")
+        elif (await database.ensure()).last_error is not None:
+            print(f"error[geo_download_failed]: {database.info().last_error}", file=sys.stderr)
+            return 1
+    info = database.info()
+    print(f"файл: {database.path}")
+    if not info.available:
+        print("базы нет" if not database.path.exists() else "файл не читается")
+        return 1
+    print(f"база: {info.name}")
+    print(f"собрана: {info.built_at.isoformat() if info.built_at else '-'}")
+    print(f"скачана: {info.updated_at.isoformat() if info.updated_at else '-'}")
+    print(f"размер: {info.size} байт")
+    if info.stale:
+        print("база старше двух месяцев")
+    print(f"данные DB-IP Lite ({geo.DBIP_PAGE}), лицензия {geo.DBIP_LICENSE}")
+    return 0
+
+
+async def _init_history(hub: IdentityHub, args: argparse.Namespace) -> int:
+    """Повторный запуск не пишет дублей и продолжает прерванный: печатает число строк по сервисам."""
+    slugs = [args.space] if args.space else [info.slug for info in await hub.list_spaces()]
+    if args.service:
+        services = [args.service]
+    else:
+        services = [
+            service.name
+            for service in hub.services
+            if any(field.history for field in service.fields.values())
+        ]
+    total = 0
+    for slug in slugs:
+        space = hub.space(slug)
+        for service in services:
+            written = await space.fields.init_history(service, batch_size=args.batch_size)
+            print(f"{slug} {service}: {written}")
+            total += written
+    print(f"written: {total}")
+    return 0
 
 
 async def _renormalize(hub: IdentityHub, args: argparse.Namespace) -> int:
@@ -376,20 +410,6 @@ async def _renormalize(hub: IdentityHub, args: argparse.Namespace) -> int:
         print("collision: " + " ".join(str(identity_id) for identity_id in group))
     for identity_id in report.invalid:
         print(f"invalid: {identity_id}")
-    return 0 if report.complete else 1
-
-
-async def _rekey_fingerprints(hub: IdentityHub, args: argparse.Namespace) -> int:
-    report = await hub.doctor.rekey_fingerprints(batch_size=args.batch_size)
-    print(f"updated: {report.updated}")
-    for table, count in sorted(report.value_updated.items()):
-        print(f"value-updated[{table}]: {count}")
-    for proxy_id in report.conflicts:
-        print(f"conflict: {proxy_id}")
-    for proxy_id in report.unreadable:
-        print(f"unreadable: {proxy_id}")
-    for row in report.value_unreadable:
-        print(f"value-unreadable[{row.table}]: {row.id}")
     return 0 if report.complete else 1
 
 

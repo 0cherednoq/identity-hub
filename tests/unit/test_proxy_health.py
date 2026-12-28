@@ -9,7 +9,7 @@ from uuid import UUID
 
 import pytest
 
-from identity_hub import IdentityHub, Override, ProxyStatus, SpaceHandle, StaticSecretsProvider
+from identity_hub import IdentityHub, Override, ProxyStatus, SpaceHandle
 from identity_hub.clock import FakeClock
 from identity_hub.domain.region_specs import STANDING
 from identity_hub.domain.regions import Outcome, RegionState, Timer, apply
@@ -24,7 +24,6 @@ async def _space(**policy: Any) -> tuple[IdentityHub, FakeClock, SpaceHandle]:
     clock = FakeClock(datetime(2026, 1, 1, tzinfo=UTC))
     hub = IdentityHub(
         store=MemoryStore(),
-        secrets=StaticSecretsProvider({"k": bytes(range(32))}, "k"),
         services=[make_service("svc")],
         clock=clock,
         proxy_health=ProxyHealthPolicy(jitter=0.0, **policy),

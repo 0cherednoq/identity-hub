@@ -108,14 +108,15 @@ async def test_invalid_pool_purpose_is_rejected_at_define(space: SpaceHandle) ->
         space.pools.define("work", service="fake_tg", purpose="Не метка")
 
 
-async def test_ref_is_cleaned_like_event_text(space: SpaceHandle) -> None:
+async def test_ref_keeps_original_text(space: SpaceHandle) -> None:
     await _ready(space)
     pool = space.pools.define("work", service="fake_tg", holder="w")
 
-    lease = await pool.acquire(ref="https://user:hunter2@example.com/job/1")
+    ref = "https://user:hunter2@example.com/job/1"
+    lease = await pool.acquire(ref=ref)
 
-    assert lease.ref is not None and "hunter2" not in lease.ref
-    assert "hunter2" not in (await _history(space, lease.lease_id)).ref
+    assert lease.ref == ref
+    assert (await _history(space, lease.lease_id)).ref == ref
     await lease.release()
 
 

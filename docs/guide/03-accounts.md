@@ -8,11 +8,11 @@ Identity, или аккаунт, — учётная запись во внешн
 
 Чтение возвращает лёгкий DTO `Identity` без секретов: `id`, `service`, `external_ref`,
 регионы (`lifecycle`, `standing`, `auth`, `availability`), `verified_factors`, `tags`,
-`labels`, `profile` (открытая часть), `attributes`, `note`, `revision`, `created_at`,
+`labels`, `profile`, `attributes`, `note`, `revision`, `created_at`,
 `updated_at`.
 
 `revision` — число команд, изменивших аккаунт: у нового аккаунта 1, каждая команда изменения
-добавляет 1, сколько бы событий она ни записала. Захват аренды, операции и раскрытие секрета
+добавляет 1, сколько бы событий она ни записала. Захват аренды и операции
 ревизию не меняют, команда без реальных изменений — тоже. Ту же ревизию несут события команды
 ([События](10-events.md#событие)) и колонка `hub.read.identities.c.revision`.
 
@@ -20,10 +20,8 @@ Identity, или аккаунт, — учётная запись во внешн
 
 `secrets.replace_credentials` и `secrets.replace_session` принимают `idempotency_key`. Повтор с
 тем же ключом и теми же данными ничего не пишет (нет второго события и новой ревизии), с другими
-данными — `IdempotencyConflict`. Секрет в ключ не попадает: отпечаток команды строится по его
-HMAC-тегу ключом отпечатков (`D-208`). Ключ живёт `Retention.operation_keys`; после ротации ключа
-отпечатков повтор сверяется прежним ключом, а если его убрали из конфигурации раньше срока —
-`SecretConfigurationError`.
+данными — `IdempotencyConflict`. Отпечаток команды учитывает SHA-256 от значения доступа.
+Ключ живёт `Retention.operation_keys`.
 
 ```python
 await space.secrets.replace_credentials(
@@ -105,16 +103,75 @@ page = await space.identities.search("service:telegram standing:banned farm:eu-1
 | `id:9f3c2a` | окончание id (шестнадцатеричные цифры без дефисов, от 3 символов) |
 | слово от 3 символов | подстрока в `external_ref`, заметке, метках, `searchable_profile` |
 
+Поля из `filterable_profile` могут иметь вложенные пути, например `fingerprint.browser`.
+И `IdentityFilter(profile={"age": 25, "vip": True})`, и поиск `age:25 vip:true` приводят
+значения к типам модели профиля. Каждый выбранный сервис проверяет значение по своей схеме.
+Сервис, для которого значение неприменимо, не даёт результатов. Если значение не подходит
+ни одному из выбранных сервисов, запрос возвращает `ValidationFailed`.
+
 Строка запроса — не длиннее 1000 символов и не больше 50 условий; иначе `ValidationFailed`.
 
-Страница для админки `space.admin.identity_page(query, options=AccountSearchOptions(sort_by=...))`
+Страница для админки `space.admin.account_page(query, options=AccountSearchOptions(sort_by=...))`
 сортирует по `created_at`, `external_ref`, `service`, регионам, `error_score`, `last_leased_at`,
 `synced_at`, `eligible`, `leased`, `verification_tier` или по полю профиля — `profile:<key>` для
-ключа из `filterable_profile`. Строки сравниваются по кодам символов, одинаково на любой базе:
-заглавные латинские буквы идут раньше строчных. Поле профиля сортируется как текст, поэтому
-числа идут в порядке `"100"`, `"25"`, `"4"`; аккаунты без значения — в конце. Курсор `after`
-действителен только для той сортировки, с которой получен: чужой или изменённый курсор —
+ключа из `filterable_profile`, в том числе вложенного. Числа и `Decimal` сортируются
+по числовому значению, даты по календарю, дата и время по UTC. Остальные скалярные поля
+сравниваются как текст по кодам символов. Аккаунты без значения и с некорректным значением идут в
+конце. Если у выбранных сервисов поле имеет разные типы, запрос возвращает `ValidationFailed`.
+Курсор `after` хранит значение в типе сортировки и идентификатор аккаунта. Курсор для другой
+сортировки или с неподходящим типом значения даёт `ValidationFailed`.
+При `count=True` счётчик `total` точный, в том числе для выборок больше 1000 аккаунтов.
+
+Дополнительные условия передаются через `AccountSearchOptions`:
+
+- `has_proxy` проверяет наличие назначения, `proxy_status` выбирает одно или несколько состояний
+  назначенного прокси из `ProxyStatus`.
+- `proxy_country` выбирает по «или» страны назначенного прокси. Например,
+  `frozenset({"DE", "none"})` включает аккаунты с прокси из Германии, без прокси и с прокси без
+  указанной страны. Каждый код должен состоять из двух заглавных латинских букв. Неверный формат
+  даёт `ValidationFailed`. В HTTP-запросах `accounts/query` и `accounts/facets` передавайте массив
+  `filters.proxy_country`, например `["DE", "none"]`.
+- `account_status` выбирает по «или» единый статус аккаунта (раздел «Статус аккаунта» ниже).
+  Неизвестный код даёт `ValidationFailed`. В HTTP — массив `filters.account_status`.
+- `credentials_rejected` проверяет наличие записи credentials, для которой текущее состояние
+  доступа — «отклонено». Отключённые, отозванные и просроченные записи исключаются.
+- `verified` выбирает давность последней успешной проверки по всем неотозванным credentials
+  и сессиям аккаунта. `day` — до 24 часов включительно, `week` — больше 24 часов и до 7 дней
+  включительно, `older` — больше 7 дней, `never` — успешных проверок нет. Значения объединяются по «или».
+- `auth_lost_from` и `auth_lost_to` ограничивают дату перехода в текущее состояние входа
+  полуинтервалом `[from, to)`. Аккаунты с выполненным входом исключаются.
+
+Неизвестные значения `proxy_status` и `verified` дают `ValidationFailed`.
+
+### Числа по блокам фильтров
+
+```python
+from identity_hub.read.search import AccountSearchOptions
+
+options = AccountSearchOptions(has_proxy=False, proxy_status=frozenset({"alive"}))
+facets = await space.admin.account_facets(
+    "auth:authenticated", options=options, blocks=["proxy", "auth", "leased"]
+)
+```
+
+В примере выбраны аккаунты без прокси или с прокси в состоянии `alive`. Варианты внутри блока
+объединяются по «или», условия разных блоков — по «и». Число варианта учитывает все условия
+поиска, кроме текущего выбора в его блоке. Например, числа блока `auth` учитывают выбранные
+прокси, а числа блока `proxy` — фильтр `auth:authenticated`. Поиск по адресу или ID прокси
+(`options.proxy`) применяется ко всем блокам.
+
+Допустимые блоки — `lifecycle`, `standing`, `auth`, `availability`, `proxy`, `leased`,
+`has_override`, `proxy_country`, `account_status`. У `proxy` есть `none` и состояния из `ProxyStatus`,
+у `account_status` — пять кодов `AccountStatus`,
+у `leased` и `has_override` — `yes` и `no`. Блок `proxy_country` возвращает страны прокси
+пространства, в том числе неназначенных, выбранные коды и `none`, включая значения с нулём.
+В `view-options` этот блок доступен сервисам с политикой прокси. Пустой список
+блоков даёт только точный `total` и пустой словарь `blocks`. Неизвестный блок даёт
 `ValidationFailed`.
+
+При тайм-ауте PostgreSQL (`timeout` в секундах, по умолчанию 2) результат содержит
+`blocks=None` и `timed_out=True`. Библиотека пробует отдельно получить точный `total`
+с тем же лимитом времени на запрос. Если и он истёк, `total` равен 0.
 
 ## Создать
 
@@ -244,7 +301,7 @@ report = await space.imports.run(
     service=TELEGRAM,
     records=records,                 # список, генератор или async-генератор
     batch_size=500,
-    on_existing=OnExisting.SKIP,     # SKIP | UPDATE_SESSION | MERGE | FAIL
+    on_existing=OnExisting.SKIP,     # SKIP | UPDATE_SESSION | MERGE | FAIL | UPDATE
     accept=AcceptPolicy(activate_on_login=True, max_attempts=3),
     actor="operator",
 )
@@ -257,7 +314,7 @@ report.merge_details                  # что MERGE добавил или на�
 | Транзакция | одна на всё | одна на пачку |
 | Ошибка записи | откат всего | запись в `failed`, пачка идёт дальше |
 | Lifecycle | как в `IdentityCreate` | всегда `provisioning` |
-| Существующие | `fail` или `skip` | `skip`, `update_session`, `merge` или `fail` |
+| Существующие | `fail` или `skip` | `skip`, `update_session`, `merge`, `fail` или `update` |
 | Связи | по id | по строковому ref, в том числе внутри пачки |
 | Прокси и верификации | нет | да |
 
@@ -269,14 +326,15 @@ report.merge_details                  # что MERGE добавил или на�
 - **Связи.** Цель связи ищется в этой же пачке и в базе пространства. Если её нет, отклоняется
   только эта запись (`связь <роль>: связанный аккаунт не найден`).
 - **Прокси.** Прокси из `ImportRecord.proxy` создаётся с ёмкостью `max_identities` (параметр
-  `imports.run`, по умолчанию 3). Запись, которой на прокси уже не хватает места, отклоняется.
+  `imports.run` и `imports.run_files`, по умолчанию 3). Явное `None` создаёт прокси без
+  общего предела. Запись, которой на прокси уже не хватает места, отклоняется.
 - `UPDATE_SESSION` обновляет сессии у уже существующих аккаунтов — когда поставщик прислал
   свежие. Запись сопоставляется с аккаунтом по нормализованному `external_ref`. С
   `verify_sessions=True` новая сессия не считается рабочей: `auth` аккаунта становится
   `no_session`, пока её не подтвердит вход или проба.
 - `MERGE` добавляет недостающие значения, но не меняет `lifecycle`, `standing` и `auth`.
-  Credentials дедуплицируются по `(kind, HMAC значения)`; если входное имя занято другой
-  парой, импорт создаёт стабильное имя `import-…`. Для сессии дедуп — `(slot, HMAC значения)`.
+  Credentials дедуплицируются по `(kind, SHA-256 значения)`; если входное имя занято другой
+  парой, импорт создаёт стабильное имя `import-…`. Для сессии дедуп — `(slot, SHA-256 значения)`.
   Другая активная сессия по умолчанию сохраняется (`merge_sessions="keep"`); `"replace"`
   всегда создаёт новую ревизию, а при `invalidated` замена выполняется и в режиме `keep`.
   Полный дубль попадает в `skipped`, аккаунт с добавленными данными — в `updated`.
@@ -286,10 +344,30 @@ report.merge_details                  # что MERGE добавил или на�
   прежнее поведение.
 - Пачка, в которой есть созданные или обновлённые аккаунты, порождает событие
   `identity.imported` (`count`, `updated`, `skipped`).
+- `space.imports.check(service=..., records=..., on_existing="skip")` — проверка перед импортом.
+  Возвращает ошибки с путями полей, новые и существующие аккаунты, повторы и совпадения с другим
+  пространством. Проблемы чтения из `ImportProblem` доступны в `report.problems`. Проверка
+  учитывает вход как один список. При импорте связи между ещё не созданными аккаунтами
+  должны оказаться в одной пачке либо вести в уже записанную пачку.
+- `space.imports.read_source(service=..., source=..., upload=..., options=..., timeout=...)`
+  читает источник сервиса и отдаёт поток для `run` или `check`. Передайте индекс с нуля или
+  название из `Service.sources`. При ошибке чтения или истечении времени поток заканчивается
+  проблемой, а ранее отданные записи остаются доступны потребителю. Для проверки и последующего
+  импорта создайте два потока либо сохраните выбранные записи между вызовами.
+
+  ```python
+  from identity_hub import Upload
+
+  records = space.imports.read_source(
+      service="example", source="Один аккаунт", upload=Upload(), options={"ref": "example-1"}
+  )
+  report = await space.imports.run(service="example", records=records, actor="operator")
+  ```
+
 - `space.imports.stage(...)` — фоновый импорт до 10 000 записей: данные сохраняются
-  зашифрованными, обрабатывает их диспетчер. Состояние — `imports.get(run_id)`, отмена —
-  `imports.cancel(run_id)`. Если запись не удалось расшифровать (мастер-ключ убран до ротации),
-  прогон завершается `failed` с кодом `staged_payload_unreadable`, а запись остаётся в БД.
+  в JSON и обрабатываются диспетчером. Состояние — `imports.get(run_id)`, отмена —
+  `imports.cancel(run_id)`.
+
   Прогоны пространств независимы: сбой одного не задерживает остальные. Запись, обработка
   которой падает с непредвиденной ошибкой, повторяется после истечения захвата и на третьей
   попытке помечается `failed` (`staged_item_failed`); прогон при этом доходит до конца.
@@ -301,6 +379,43 @@ report.merge_details                  # что MERGE добавил или на�
   пределами (через `..` или абсолютный) попадает в `failed`; пути из внешнего ввода (загрузка
   в админке, API) передавайте только так. `max_bytes=` — файл, а для каталога (tdata) суммарный
   размер, больше лимита не читается и попадает в `failed`.
+
+### Частичное обновление при импорте
+
+Передайте `on_existing="update"` в `imports.run`, `run_files` или `stage`.
+`imports.check` с тем же режимом возвращает имена изменяемых полей в `changed_fields`.
+Поток из `imports.read_source` можно передать в `check` или `run`.
+
+```python
+record = ImportRecord(
+    external_ref="account-1",
+    profile={"display_name": "Анна"},
+    labels={"team": "support"},
+    tags=frozenset({"active"}),
+    clear=frozenset({"note", "profile.nickname", "tags.legacy"}),
+)
+preview = await space.imports.check(service="example", records=[record], on_existing="update")
+report = await space.imports.run(
+    service="example", records=[record], on_existing="update", actor="operator",
+)
+```
+
+Профиль и атрибуты сливаются по ключам верхнего уровня, после чего проверяются схемами
+сервиса. Метки сливаются по ключам, теги добавляются, заметка заменяется при непустом
+значении. Пропуски, `None`, пустая строка, пустой словарь и пустой список сохраняют
+прежнее значение. Для удаления используйте `clear` с путями `note`, `profile.<ключ>`,
+`attributes.<ключ>`, `labels.<ключ>` и `tags.<тег>`. Очистка имеет приоритет, если
+тот же ключ передан в записи. Обязательное поле схемы можно очистить только если схема
+допускает его отсутствие. Неверный путь или `clear` в другом режиме отклоняет запись.
+При создании аккаунта очистка отбрасывает переданные значения по этим путям перед применением
+значений по умолчанию из схемы.
+
+Новый пароль добавляется отдельной записью credentials, как в `merge`. Прежний пароль
+остаётся доступен. Новое значение сессии записывается в её слот, как в `update_session`.
+Ссылки, прокси и начальные верификации применяются при создании аккаунта, как в `merge`.
+Совпадение только по явному `id` пропускается. Изменённый аккаунт попадает в `report.updated`,
+а повтор без изменений — в `report.skipped` с причиной «нет изменений». При этом его
+ревизия сохраняется.
 
 ## Изменить
 
@@ -365,6 +480,28 @@ for item in await space.identities.tags(service=TELEGRAM):     # по убыва
 теги). Метки — для атрибутов со значением: поставщик, партия, ферма
 (`pools.define(..., labels={"farm": "eu-1"})`).
 
+## Статус аккаунта
+
+Библиотека сводит четыре региона в один статус `AccountStatus`. Его показывают список
+(`AccountListItem.account_status`, колонка `account_status`), карточка
+(`IdentityCard.account_status`, поле `account_status` в HTTP), фильтр
+`AccountSearchOptions.account_status` и блок чисел `account_status`. Все они считают статус одной
+функцией, поэтому число в блоке совпадает с выборкой по фильтру. Тот же статус используют правила
+прокси сервиса (блок `account_status`, [Прокси](09-proxies.md)).
+
+Условия проверяются по порядку, первое совпавшее даёт статус:
+
+| Код | Подпись | Условие |
+|---|---|---|
+| `retired` | Выведен из работы | `lifecycle` — `retired` |
+| `banned` | Заблокирован | `standing` — `frozen`, `appealing`, `banned` или `deleted` |
+| `needs_login` | Нужно войти | `auth` не `authenticated` |
+| `paused` | Пауза | `lifecycle` — `provisioning` или `availability` не `available` |
+| `working` | Работает | остальные |
+
+Статус считается по сохранённым значениям регионов, время не учитывается. Охлаждение с истёкшим
+сроком показывается как «Пауза», пока библиотека не снимет его при следующем обращении.
+
 ## Состояние
 
 ```python
@@ -407,46 +544,9 @@ await space.identities.delete(identity_id, actor="ops", revoke=True)
 
 ## Секреты
 
-| Данные | Хранение |
-|---|---|
-| credentials, сессии и staged-импорт | JSON в `payload` по умолчанию; AES-256-GCM при `secret_storage="encrypted"` |
-| evidence, прокси, challenge, секреты webhooks/уведомлений | тот же выбранный режим хранения |
-| profile | открыто; закрытая часть при `profile_encrypted=True` следует выбранному режиму |
-| attributes, labels, tags, note | открыто |
-
-Формат всех новых секретов выбирается один раз при создании хаба:
-
-```python
-hub = IdentityHub(...)                              # plaintext по умолчанию
-hub = IdentityHub(..., secret_storage="encrypted") # явное envelope-шифрование
-```
-
-Чтение определяет формат каждой строки, поэтому во время перевода одна база может содержать оба
-варианта. Мастер-ключ обязателен и в `plaintext`: он нужен для защищённых отпечатков значений
-и прокси, хотя сами payload в этом режиме читаются из дампа базы.
-
-В PostgreSQL открытые значения находятся в колонках `payload` соответствующих таблиц
-(`profile_payload`, `evidence_payload` и `context_payload` для именованных групп). Например:
-
-```sql
-SELECT payload->>'password' FROM ih_credentials WHERE identity_id = :identity_id;
-```
-
-Не выдавайте роли приложения `SELECT` на эти таблицы без необходимости: read-схема хаба их не
-экспортирует. Право чтения таблиц или дампа базы в режиме `plaintext` означает доступ ко всем
-паролям, cookie, прокси и токенам интеграций. Для защиты всех этих данных явно выберите
-`secret_storage="encrypted"`.
-
-Перевод существующих строк выполняется короткими атомарными пачками и безопасен при повторе:
-
-```bash
-identity-hub secrets convert --to plaintext --batch 500
-identity-hub secrets convert --to encrypted --space production --batch 500
-```
-
-То же из кода: `await hub.doctor.convert_secrets(to="plaintext", space=None, batch=500)`.
-Команда не меняет версии credentials, ревизии сессий и доменные события аккаунтов; она пишет
-только аудит `admin.secrets.converted` с целевым форматом и числом строк.
+Credentials, сессии, профиль, прокси, evidence, challenge, данные импорта и токены интеграций
+хранятся открыто. Доступом к PostgreSQL и резервным копиям управляет приложение. Кто может
+читать эти таблицы или дамп, получает доступ к паролям, cookie и токенам.
 
 ```python
 # 1. Под арендой — основной путь для воркеров
@@ -456,15 +556,24 @@ async with pool.lease() as lease:
 
 # 2. В Authenticator / Probes — через ctx.credentials(), ctx.session()
 
-# 3. Вне аренды — метаданные без значений и раскрытие с аудитом
-card = await space.secrets.describe(identity_id)        # есть ли credentials, какие слоты сессий
+# 3. Вне аренды
 from identity_hub import SecretRef
-data = await space.secrets.reveal(identity_id, SecretRef.CREDENTIALS, actor="admin:ivan", reason="миграция")
-data = await space.secrets.reveal(identity_id, SecretRef.session("web"), actor="admin:ivan", reason="миграция")
+
+page = await space.secrets.access_page(identity_ids)
+detail = await space.secrets.access(identity_id)
+card = await space.secrets.describe(identity_id)
+data = await space.secrets.reveal(identity_id, SecretRef.session("web"))
 ```
 
-Каждое раскрытие пишет событие `identity.secret.revealed` в той же транзакции. `actor` и `reason`
-обязательны и непусты: без автора и причины секрет не раскрывается.
+В списке до 500 аккаунтов `access_page` выбирает credentials вида `default`: сначала
+годную проверенную запись, затем годную непроверенную, затем первую из оставшихся. В каждой
+группе имя `default` идёт первым, затем записи упорядочены по времени создания и UUID.
+Отозванные записи исключены. Логин и пароль берутся из выбранной записи. По текущим сессиям
+возвращаются слот, состояние, срок и число cookie для браузерных сессий.
+
+`access` возвращает каждую запись credentials и всю историю сессий со значениями.
+Состояния записей — `valid`, `unverified`, `rejected`, `expired`, `disabled`; сессии
+могут быть также `invalidated`. Отозванные записи в карточке имеют состояние `disabled`.
 
 `secrets.replace_credentials()` по умолчанию меняет только credentials: регион `auth`, его код и
 сохранённые сессии остаются прежними. После замены можно сразу запустить `auth.login()`. Если
@@ -588,14 +697,13 @@ async with space.pools.define("exchange", service=EXCHANGE).lease() as lease:
 `active_session` нет: у каждого слота уже одна текущая пригодная сессия, доступная через
 `session(slot)`.
 
-`lease.credentials()` по-прежнему отдаёт запись `default`. Раскрытие пишет
-`identity.secret.revealed` с видом и именем записи, но без значения.
+`lease.credentials()` отдаёт запись с именем `default` вида `default`.
 
-Записи можно передать сразу при создании и импорте (`D-217`): они проверяются и шифруются до
+Записи можно передать сразу при создании и импорте (`D-217`): они проверяются до
 транзакции и пишутся вместе с аккаунтом. Обычный повтор импорта их не меняет; режим `merge`
 добавляет только новое значение и не воскрешает отклонённую или отозванную запись-дубликат.
 `secrets.describe(id).credential_records` перечисляет все записи и отметки валидности без
-секретов и внутренних HMAC-отпечатков. Замена значения сбрасывает прежний отказ.
+секретов и внутренних отпечатков. Замена значения сбрасывает прежний отказ.
 
 ```python
 from identity_hub import CredentialInput
@@ -660,7 +768,186 @@ version = await space.data.save(
 )
 ```
 
+Если неймспейс объявлен в `Service.data`, передавайте модель из объявления. По умолчанию
+`save` и `load` берут версию схемы из объявления. Другая модель или версия дают
+`ValidationFailed`. Для необъявленного неймспейса приложение по-прежнему выбирает модель и
+версию самостоятельно. Версия по умолчанию в этом случае равна 1.
+
 Параллельная запись с устаревшей версией даёт `ConcurrentModification`. Данные открытые — не
 храните в них секреты.
+
+### Частичные изменения и счётчики
+
+Объявите небольшой неймспейс со схемой счётчиков и включите историю нужных полей:
+
+```python
+from typing import Annotated
+from decimal import Decimal
+from pydantic import BaseModel, Field
+from identity_hub import DataField, DataNamespace, Service
+
+class Wallet(BaseModel):
+    coins: Annotated[int, DataField("Монеты", history=True, aggregate={"sum"}), Field(ge=0)] = 0
+    balance: Annotated[Decimal, DataField("Баланс", history=True)] = Decimal("0.00")
+
+farm = Service(name="farm", title="Ферма", data={"farm.wallet": DataNamespace(Wallet)})
+
+# Первое известное значение.
+await space.data.patch(identity_id, "farm.wallet", {"coins": 1500}, actor="sync")
+
+# Движение сразу по нескольким полям.
+version = await space.data.increment(
+    identity_id, "farm.wallet", {"coins": -50, "balance": Decimal("0.25")},
+    actor="worker", idempotency_key="job-42",
+)
+
+# Сверка остатка вручную.
+await space.data.patch(
+    identity_id, "farm.wallet", {"coins": 1470}, actor="operator",
+    expected_version=version, correction=True, reason="сверка с сервисом",
+)
+```
+
+`patch` создаёт отсутствующий документ из переданных полей и умолчаний модели либо меняет
+только переданные поля существующего документа, в том числе внутри вложенных моделей.
+Значение `None` допустимо, если его допускает схема. Без `expected_version` команда читает
+актуальный документ под блокировкой, с версией — отклоняет устаревшую запись.
+
+`increment` прибавляет числа под блокировкой документа. Имена вложенных числовых полей
+передаются как путь внутри неймспейса, например `"stats.coins"`. Можно прибавлять отрицательные
+числа и `Decimal`. Если начальное значение неизвестно или новая модель не прошла проверку,
+команда возвращает `ValidationFailed` и откатывает весь документ. Повтор с тем же
+`idempotency_key` и теми же аргументами возвращает исходную версию без повторной прибавки
+в течение срока хранения ключа. Другие аргументы с тем же ключом дают `IdempotencyConflict`.
+
+Под арендой эти команды используют текущий аккаунт, а автором по умолчанию становится держатель:
+
+```python
+async with pool.lease() as lease:
+    await lease.data.increment("farm.wallet", {"coins": 50}, idempotency_key="job-43")
+    record = await lease.data.load("farm.wallet", Wallet)
+```
+
+`lease.data.save` и `lease.data.patch` принимают те же параметры, без идентификатора аккаунта.
+После потери аренды команды записи отклоняются. Все держатели одного аккаунта работают с одним
+документом; параллельные прибавки сохраняются.
+
+### Журнал изменений
+
+Для объявленных скалярных полей с `history=True` библиотека сохраняет старое и новое значения,
+разницу для чисел, автора, время и идентификатор аренды при записи через `lease.data`.
+Документ и журнал меняются в одной транзакции, в том числе при `space.using(session)`.
+
+- `initial` — первое известное значение. Если ранее был только неявный ноль модели, первое
+  явно сохранённое другое значение считается начальным. `increment` при отсутствии истории
+  сначала записывает исходный остаток, затем фактическую прибавку.
+- `change` — изменение значения, включая положительные и отрицательные прибавки.
+- `correction` — ручная правка; разница сохраняется для сверки остатка, при расчёте
+  заработанного прироста такие строки исключаются.
+- `removed` — значение стёрто (стало `None`).
+
+Числа сравниваются как `Decimal`: равные значения не создают новую строку. Счётчики лучше
+держать в небольшом отдельном неймспейсе, так как каждая запись сохраняет весь документ.
+Секретные поля и необъявленные неймспейсы исключены из журнала.
+При удалении аккаунта его текстовая история удаляется вместе с ним, числовая история сохраняется.
+
+Поля профиля и атрибутов с `history=True` ведут журнал по тем же правилам. Строки пишут
+`space.identities.create`, `ensure`, `create_many`, `update`, `replace_profile`,
+`replace_attributes` и импорт, в том числе `on_existing="update"`. При создании `initial`
+получают только явно переданные значения, умолчания модели строк не дают. Импорт пишет первые
+значения всей пачки одним запросом.
+
+```python
+class Profile(BaseModel):
+    level: Annotated[int, DataField("Уровень", history=True)] = 0
+    nickname: Annotated[str | None, DataField("Ник", history=True), Field(max_length=64)] = None
+
+page = await space.fields.history(identity_id, "profile.level", limit=50)
+for entry in page.items:
+    print(entry.changed_at, entry.kind, entry.old, entry.new, entry.delta, entry.actor)
+if page.next_cursor:
+    page = await space.fields.history(identity_id, "profile.level", after=page.next_cursor)
+```
+
+`space.fields.history` читает историю одного поля аккаунта от новых записей к старым.
+`start` и `end` ограничивают время (`start <= changed_at < end`), `limit` задаёт размер
+страницы от 1 до 500. Курсор `next_cursor` учитывает и время, и номер строки, поэтому записи
+с одинаковым временем не теряются между страницами. Числовые `old`, `new` и `delta` приходят
+как `Decimal`, остальные значения как строка. Поле без `history=True` или вне каталога даёт
+`ValidationFailed`, аккаунт другого пространства даёт `NotFound`. Для своих отчётов по многим
+аккаунтам журнал доступен в read-схеме как `hub.read.field_changes`.
+
+Журнал хранится `Retention.field_changes`, по умолчанию 365 дней. Ежедневное обслуживание
+удаляет старые строки, но последняя строка каждого поля аккаунта остаётся, чтобы был известен
+текущий остаток.
+
+**Включение истории у существующих данных.** Прошлое не восстановить. После того как поле
+получило `history=True`, один раз запишите текущие значения:
+
+```python
+written = await space.fields.init_history("farm")
+```
+
+или `identity-hub fields init-history` для всех пространств и сервисов
+([командная строка](../cli.md#fields-init-history)). Команда идёт пачками по аккаунтам под их
+блокировкой, пишет `initial` только полям без строк и пропускает `None` и умолчание модели.
+Повторный запуск не создаёт дублей, а прерванный продолжается с места обрыва.
+
+### Приросты и остатки
+
+Для графиков по сервису библиотека держит две таблицы, по числовым полям с `history=True`:
+
+- `ih_field_hours` — прирост и убыль поля за каждый час. Час пересчитывается из журнала целиком,
+  поэтому повтор даёт тот же результат. В прирост входят только строки `change`: `initial` и
+  `correction` не входят, у `removed` разницы нет.
+- `ih_field_samples` — остаток поля на начало часа: число аккаунтов со значением, сумма, наименьшее
+  и наибольшее, отдельно для каждого `standing`. Так видно, сколько монет лежит на забаненных
+  аккаунтах. Срез снимается с текущих значений, прошлые остатки не восстанавливаются.
+
+Обе таблицы заполняет фоновый насос диспетчера, рядом со снимками состояний: каждые пять минут
+он пересчитывает последние два часа (транзакция могла начаться в прошлом часе, а закрепиться в
+текущем) и пропущенные после простоя, раз в час снимает срез. Первый запуск начинает с первой
+строки журнала.
+
+```python
+from datetime import UTC, datetime, timedelta
+
+end = datetime.now(UTC)
+earned = await space.fields.series(
+    "farm", "data.wallet.coins", mode="increase", start=end - timedelta(days=30), end=end, bucket="day"
+)
+for point in earned:
+    print(point.start, point.value, point.increase, point.decrease, point.changes)
+
+balance = await space.fields.series(
+    "farm", "data.wallet.coins", mode="balance", start=end - timedelta(days=7), end=end, bucket="day"
+)
+for point in balance:
+    banned = sum(item.total for item in point.standings if item.standing == "banned")
+    print(point.start, point.value, point.accounts, banned)
+```
+
+`space.fields.series` возвращает до 1000 точек от старых к новым, сутки считаются в часовом поясе
+пространства.
+
+- `mode="increase"`: `value` — прирост минус убыль за интервал, сумма часов. Отдельно есть
+  `increase`, `decrease` (по модулю) и `changes`.
+- `mode="balance"`: у часа это срез в его начале, у суток последний срез суток, то есть значение
+  на их конец (срез в 00:00 следующих суток). `value` — сумма по всем аккаунтам, `standings` —
+  разрез `FieldBalance` по `standing`, `taken_at` — время использованного среза.
+
+Если за интервал нет ни одного пересчитанного часа или среза, `value` равно `None`, а не нулю:
+так видно, что данных нет, а не что монеты кончились. Поле, вошедшее в срез без единого значения,
+даёт ноль.
+
+После сбоя или правки журнала часы за период пересчитываются вручную:
+
+```python
+rows = await space.fields.rebuild_hours(start=end - timedelta(days=3), end=end)
+```
+
+Границы расширяются до целых часов, будущие часы не трогаются. Период старше срока хранения
+журнала требует `force=True`: строк за него уже нет, и пересчёт заменил бы прежние итоги меньшими.
+Часы и срезы хранятся `Retention.field_hours` и `Retention.field_samples`, по умолчанию 730 дней.
 
 Дальше: [состояния аккаунта](04-states.md).

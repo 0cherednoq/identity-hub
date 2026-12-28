@@ -72,7 +72,7 @@ async def test_full_kyc_cycle(space: SpaceHandle, sessionmaker: async_sessionmak
         row = (
             await s.execute(select(VerificationRecord).where(VerificationRecord.factor == "kyc_id"))
         ).scalar_one()
-    assert row.evidence_ciphertext is not None and b"AB123456" not in row.evidence_ciphertext
+    assert row.evidence_payload and row.evidence_payload["document_number"] == "AB123456"
     evidence = await kyc.evidence()
     assert isinstance(evidence, KycEvidence) and evidence.document_number.get_secret_value() == "AB123456"
 

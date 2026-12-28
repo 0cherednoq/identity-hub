@@ -1,10 +1,10 @@
 # Publishing Identity Hub
 
-This runbook is for maintainers publishing `identity-hub` to PyPI and attaching the same verified
-artifacts to a GitHub Release. Publishing uses PyPI Trusted Publishing, so the repository does not
-need a long-lived PyPI token.
+This runbook is for maintainers releasing `identity-hub`. The `master` branch publishes the
+1.x line to PyPI using Trusted Publishing. The `next` branch releases 2.x alphas through
+GitHub with verified distributions.
 
-## Configure publishing once
+## Configure PyPI publishing for the 1.x line
 
 1. Push the repository to GitHub.
 2. Create a GitHub environment named `pypi`. Add required reviewers if the repository plan supports
@@ -27,7 +27,16 @@ the first release.
 ## Publish a release
 
 1. Update `version` in `pyproject.toml` and record user-visible changes in `CHANGELOG.md`.
-2. Run the local gate (PostgreSQL tests need Docker or `IH_TEST_DATABASE_URL`):
+2. Проверьте совместимость OpenAPI с прошлым выпуском. После успешной проверки
+   обновите снимок и закоммитьте `tests/web/openapi-v1.json`. Следующий выпуск
+   сравнивается с этим снимком.
+
+   ```bash
+   uv run --extra litestar python scripts/openapi_snapshot.py --check
+   uv run --extra litestar python scripts/openapi_snapshot.py --write
+   ```
+
+3. Run the local gate (PostgreSQL tests need Docker or `IH_TEST_DATABASE_URL`):
 
    ```bash
    bash scripts/check.sh
@@ -36,22 +45,40 @@ the first release.
    bash scripts/check_package.sh dist
    ```
 
-3. Merge through a pull request and wait for the required `Library CI` checks.
-4. Create a GitHub Release whose tag is exactly `v<project.version>`, for example `v1.0.0a1`.
+4. Merge through a pull request and wait for the required `Library CI` checks.
+5. Create a GitHub Release whose tag is exactly `v<project.version>`, for example `v1.0.0a1`.
 
 Publishing starts only after the GitHub Release is published. The workflow builds once, verifies the
-wheel and source distribution, stores build provenance, attaches both files to the GitHub Release,
-and uploads the same files to PyPI.
+wheel and source distribution, stores build provenance, and attaches both files to the GitHub Release.
+The workflow in `master` also uploads the distributions to PyPI.
+
+## Publish a pre-release from `next`
+
+The `next` branch carries the `2.0.0aN` line while `master` keeps `1.x`. Its pinned artifacts are
+available directly from the GitHub pre-release.
+
+1. Keep `2.x` on GitHub while `1.x` is still in alpha. Consumers that install from PyPI continue
+   to resolve the `1.x` line.
+2. Set the version to `2.0.0aN` on `next` and add its `CHANGELOG.md` section with the schema revision.
+3. Create the GitHub Release with target `next`, tag `v2.0.0aN`, and the **pre-release** option, so it is
+   not shown as the latest release.
+4. Never edit a migration that was part of a published pre-release. Fix it with a new migration.
+5. Do not add migrations to `master` while `next` is open. Merge every `1.0.x` fix into `next`.
+
+Projects that use `next` need their own database or `db_schema`: after its migrations, `1.x` processes
+refuse to start on the same schema.
 
 ## Verify the release
 
-1. Confirm both `.whl` and `.tar.gz` files appear on the GitHub Release and PyPI.
-2. Install from PyPI in an empty environment:
+1. Confirm both `.whl` and `.tar.gz` files appear on the GitHub Release. Check the same files on
+   PyPI for a release from `master`.
+2. Install the released version in an empty environment. For a release from `next`, use the
+   direct wheel URL and pin its hash in the consuming project's lockfile:
 
    ```bash
    uv venv --python 3.12 /tmp/identity-hub-release-check
    uv pip install --python /tmp/identity-hub-release-check/bin/python \
-     "identity-hub[postgres,alembic]==1.0.0a1"
+     "identity-hub[postgres,alembic] @ https://github.com/0cherednoq/identity-hub/releases/download/v2.0.0a1/identity_hub-2.0.0a1-py3-none-any.whl"
    /tmp/identity-hub-release-check/bin/identity-hub --help
    ```
 

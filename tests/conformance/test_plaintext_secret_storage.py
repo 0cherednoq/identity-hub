@@ -8,7 +8,6 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from tests.conftest import TEST_KEYS
 from tests.fixtures.services import FAKE_EXCHANGE, FAKE_TG
 
 from identity_hub import (
@@ -16,7 +15,6 @@ from identity_hub import (
     IdentityHub,
     ImportRecord,
     SecretRef,
-    StaticSecretsProvider,
     ValidationFailed,
 )
 from identity_hub.clock import FakeClock
@@ -29,22 +27,17 @@ pytestmark = pytest.mark.conformance
 async def plaintext_hub(
     backend_sessionmaker: async_sessionmaker[AsyncSession] | None,
 ) -> AsyncIterator[IdentityHub]:
-    secrets = StaticSecretsProvider(TEST_KEYS, "k1")
     if backend_sessionmaker is None:
         clock = FakeClock(datetime(2026, 1, 1, tzinfo=UTC))
         hub = IdentityHub(
-            secrets=secrets,
             services=[FAKE_TG, FAKE_EXCHANGE],
             store=MemoryStore(clock),
             clock=clock,
-            secret_storage="plaintext",
         )
     else:
         hub = IdentityHub(
             backend_sessionmaker,
-            secrets,
-            [FAKE_TG, FAKE_EXCHANGE],
-            secret_storage="plaintext",
+            services=[FAKE_TG, FAKE_EXCHANGE],
         )
     await hub.start()
     yield hub
@@ -54,7 +47,6 @@ async def plaintext_hub(
 def test_unknown_secret_storage_is_rejected() -> None:
     with pytest.raises(ValidationFailed, match="secret_storage"):
         IdentityHub(
-            secrets=StaticSecretsProvider(TEST_KEYS, "k1"),
             store=MemoryStore(),
             secret_storage="cleartext",
         )
@@ -62,7 +54,6 @@ def test_unknown_secret_storage_is_rejected() -> None:
 
 async def test_plaintext_is_the_default_storage_mode() -> None:
     hub = IdentityHub(
-        secrets=StaticSecretsProvider(TEST_KEYS, "k1"),
         services=[FAKE_TG],
         store=MemoryStore(),
     )
@@ -76,11 +67,12 @@ async def test_plaintext_is_the_default_storage_mode() -> None:
         ),
         actor="test",
     )
-    assert await hub.doctor.plaintext_secrets(space=space.slug) == {"credentials": 1}
+    identity = await space.identities.get_by_ref("fake_tg", "+plain-default")
+    assert (await space.secrets.reveal(identity.id, SecretRef.CREDENTIALS))["password"] == "visible"
     await hub.aclose()
 
 
-async def test_plaintext_public_flows_and_mixed_storage(plaintext_hub: IdentityHub) -> None:
+async def test_plaintext_public_flows(plaintext_hub: IdentityHub) -> None:
     slug = f"plain-{uuid4().hex[:8]}"
     space = plaintext_hub.space(slug, create=True)
     plain = await space.identities.create(
@@ -119,43 +111,6 @@ async def test_plaintext_public_flows_and_mixed_storage(plaintext_hub: IdentityH
     assert (
         await space.secrets.reveal(imported.id, SecretRef.session(), actor="admin", reason="проверка импорта")
     )["auth_key"] == "import-session"
-
-    # Другой процесс может выбрать encrypted: обе формы остаются читаемыми в одной базе.
-    secrets = StaticSecretsProvider(TEST_KEYS, "k1")
-    if plaintext_hub.sessionmaker is None:
-        encrypted_hub = IdentityHub(
-            secrets=secrets,
-            services=[FAKE_TG, FAKE_EXCHANGE],
-            store=plaintext_hub._store,
-            clock=plaintext_hub.clock,
-        )
-    else:
-        encrypted_hub = IdentityHub(plaintext_hub.sessionmaker, secrets, [FAKE_TG, FAKE_EXCHANGE])
-    await encrypted_hub.start()
-    encrypted_space = encrypted_hub.space(slug)
-    encrypted = await encrypted_space.identities.create(
-        IdentityCreate(
-            service="fake_tg",
-            external_ref="+encrypted",
-            lifecycle="ready",
-            credentials={"phone": "+encrypted", "password": "encrypted-pass"},
-            session={"auth_key": "encrypted-session"},
-        ),
-        actor="test",
-    )
-    for identity_id, password, auth_key in (
-        (plain.id, "plain-pass", "plain-session"),
-        (encrypted.id, "encrypted-pass", "encrypted-session"),
-    ):
-        value = await encrypted_space.secrets.reveal(
-            identity_id, SecretRef.CREDENTIALS, actor="admin", reason="смешанная база"
-        )
-        assert value["password"] == password
-        session = await encrypted_space.secrets.reveal(
-            identity_id, SecretRef.session(), actor="admin", reason="смешанная база"
-        )
-        assert session["auth_key"] == auth_key
-    await encrypted_hub.aclose()
 
 
 async def test_plaintext_secret_size_limit(plaintext_hub: IdentityHub) -> None:

@@ -9,9 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from identity_hub import IdentityCreate
-from identity_hub.crypto import associated_data
 from identity_hub.hub import SpaceHandle
-from tests.fixtures.services import TgSession
 
 pytestmark = [pytest.mark.pg]
 
@@ -33,13 +31,11 @@ async def test_concurrent_replace_keeps_one_active(
     created = await space.identities.create(
         IdentityCreate(service="fake_tg", external_ref="+race", session={"auth_key": "k0"}), actor="test"
     )
-    aad = associated_data("ih_sessions", created.id, "default")
-    envelope = space.hub._envelope
     held, go = asyncio.Event(), asyncio.Event()
 
     async def first() -> None:
         async with space._tx(own=True) as tx:
-            payload = envelope.seal_model(TgSession(auth_key="k1"), aad)  # type: ignore[arg-type]
+            payload = {"auth_key": "k1"}
             assert await tx.put_session(created.id, "default", payload, fencing=0, mode="replace")
             held.set()
             await go.wait()

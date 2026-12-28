@@ -11,10 +11,9 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from sqlalchemy.types import Uuid
 
-from identity_hub import IdentityCreate, IdentityHub, Lifecycle, Override, StaticSecretsProvider
+from identity_hub import IdentityCreate, IdentityHub, Lifecycle, Override
 from identity_hub.postgres.migrate import migrate
 from identity_hub.postgres.read_schema import READ_SCHEMA_VERSION, READ_TABLES, ReadSchema
-from tests.conftest import TEST_KEYS
 from tests.fixtures.services import FAKE_TG
 
 pytestmark = pytest.mark.pg
@@ -74,9 +73,13 @@ EXPECTED_COLUMNS = {
         "next_check_at", "status_changed_at", "status_source", "checked_at", "pinned_until",
         "max_identities", "bound_count", "created_at", "enabled", "disabled_reason", "disabled_by",
         "disabled_at", "reserved_count", "draining_count",
+        "kind", "country", "country_source", "down_since", "resting_until",
     },
     "proxy_bindings": {"identity_id", "space_id", "proxy_id", "bound_at", "binding_id"},
-    "proxy_groups": {"space_id", "name", "capacity_accounting", "revision"},
+    "proxy_groups": {
+        "space_id", "name", "capacity_accounting", "revision",
+        "title", "access", "provider_url", "default_kind", "created_at", "updated_at",
+    },
     "proxy_allocations": {
         "id", "space_id", "identity_id", "proxy_id", "state", "owner_lease_id", "created_at",
         "updated_at", "ended_at", "reason",
@@ -91,6 +94,11 @@ EXPECTED_COLUMNS = {
     "sessions": {
         "id", "identity_id", "space_id", "slot", "status", "expires_at", "last_verified_at",
         "last_rejected_at", "reject_code", "revision", "created_at", "updated_at", "revoked_at",
+    },
+    # BN5.2: журнал полей с history=True; секретные поля в него не попадают
+    "field_changes": {
+        "id", "space_id", "service", "identity_id", "field", "changed_at", "kind", "old_num",
+        "new_num", "delta", "old_text", "new_text", "actor", "lease_id", "reason",
     },
 }  # fmt: skip
 
@@ -192,8 +200,7 @@ async def test_join_in_custom_db_schema(db: AsyncEngine, custom_schema: str) -> 
     await migrate(db, db_schema=custom_schema)
     hub = IdentityHub(
         async_sessionmaker(db, expire_on_commit=False),
-        StaticSecretsProvider(TEST_KEYS, "k1"),
-        [FAKE_TG],
+        services=[FAKE_TG],
         db_schema=custom_schema,
     )
     await hub.start()

@@ -76,7 +76,7 @@ async def test_add_dedup_and_secret(
     assert len(many.created) == 1 and len(many.skipped) == 1
     row = await _proxy_row(sessionmaker, proxy_id)
     assert (row.host, row.port, row.scheme, row.status) == ("1.2.3.4", 1080, "socks5", "alive")
-    assert b"secret" not in row.ciphertext
+    assert row.payload["password"] == "secret"
     assert (
         await space.proxies.url(proxy_id, actor="ops", reason="тест") == "socks5://user:secret@1.2.3.4:1080"
     )
@@ -145,13 +145,13 @@ async def test_health_cycle(
     ]
 
 
-async def test_override_and_success_decay(
+async def test_override_and_success_reset(
     space: SpaceHandle, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
     proxy_id, _ = await add_proxy(space, "http://1.1.1.1:80", pool="dc")
     await space.proxies.report_failure(proxy_id, actor="test")
     await space.proxies.report_success(proxy_id)
-    assert (await _proxy(sessionmaker)).error_score == 0.5
+    assert (await _proxy(sessionmaker)).error_score == 0.0
     assert await space.proxies.override(proxy_id, "dead", reason="провайдер закрыт", actor="admin") == "dead"
     assert await space.proxies.override(proxy_id, "alive", reason="продлили", actor="admin") == "alive"
     with pytest.raises(ValidationFailed):

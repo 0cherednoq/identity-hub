@@ -7,7 +7,7 @@ from typing import Any
 import pydantic_core
 from pydantic import BaseModel
 
-from identity_hub.crypto import reveal
+from identity_hub.domain.payloads import reveal
 from identity_hub.errors import ValidationFailed
 
 __all__ = ["dump", "load"]

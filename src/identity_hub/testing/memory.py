@@ -9,34 +9,46 @@ from __future__ import annotations
 
 import asyncio
 import heapq
-import json
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from decimal import Decimal, localcontext
+from itertools import chain
+from typing import Any, Literal
 from uuid import UUID, uuid4
-
-import pydantic_core
 
 from identity_hub._ids import new_id
 from identity_hub.clock import Clock, SystemClock
-from identity_hub.crypto.envelope import (
-    DecryptionFailed,
-    EncryptedPayload,
-    PlaintextPayload,
-    StoredPayload,
-    associated_data,
-    credential_associated_data,
+from identity_hub.domain.account_status import account_status
+from identity_hub.domain.credentials import access_state, is_login_candidate
+from identity_hub.domain.field_aggregate import (
+    GROUP_LIMIT,
+    SYSTEM_GROUP_COLUMNS,
+    AggregateGroup,
+    AggregateSpec,
+    FieldAggregate,
+    GroupKey,
+    MeasureValue,
+    enum_group_choices,
+    measure_result,
 )
-from identity_hub.domain.credentials import is_login_candidate
+from identity_hub.domain.field_changes import decimal_add
+from identity_hub.domain.field_series import FieldBalance, FieldHourTotals
+from identity_hub.domain.fields import FieldInfo
 from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEGACY_FINGERPRINT_VERSION
+from identity_hub.domain.profile_query import (
+    NUMERIC_FRACTION_DIGITS,
+    NUMERIC_INTEGER_DIGITS,
+    ProfileEquality,
+    document_value,
+    typed_scalar,
+)
 from identity_hub.domain.provider_operations import CLAIMABLE as CLAIMABLE_OPERATIONS
 from identity_hub.domain.provider_operations import TERMINAL as TERMINAL_OPERATIONS
 from identity_hub.domain.provider_operations import resolve_outcome, resolve_recovery
-from identity_hub.domain.query import profile_sort_text
 from identity_hub.domain.region_specs import AVAILABILITY, STANDING
 from identity_hub.domain.regions import RegionState
 from identity_hub.enums import (
@@ -45,11 +57,13 @@ from identity_hub.enums import (
     LeaseEndReason,
     LeaseUnavailableReason,
     Lifecycle,
+    ProxyStatus,
     SessionStatus,
     Severity,
 )
 from identity_hub.errors import (
     AlreadyExists,
+    ConcurrentModification,
     ConsumerCursorExpired,
     IdempotencyConflict,
     LeaseOwnershipLost,
@@ -73,8 +87,8 @@ from identity_hub.store.base import (
     NO_LEASE_OPTIONS,
     PICK_DEMOTE_CHUNK,
     UNCLEAN_LEASE_ENDS,
-    UNREADABLE_IMPORT_ITEM,
     AcceptanceRow,
+    AccessCredentialPageRow,
     AttentionChallengeRow,
     AttentionIdentityRow,
     CandidateQuery,
@@ -87,8 +101,10 @@ from identity_hub.store.base import (
     DoctorIssue,
     EventReadFilter,
     EventReadRow,
+    FieldChangeRow,
     IdempotencyClaim,
     IdempotencyRequest,
+    IdentityFieldChange,
     IdentityRow,
     ImportItemResult,
     ImportItemRow,
@@ -96,7 +112,9 @@ from identity_hub.store.base import (
     LeaseCounters,
     LeaseFence,
     LeaseHistoryRow,
+    LeaseLogRow,
     LeaseOptions,
+    LeasePoolRow,
     LeaseReadRow,
     LeaseRenewal,
     LeaseRow,
@@ -129,33 +147,35 @@ from identity_hub.store.base import (
     ProxyBindingHistoryRow,
     ProxyBindingRow,
     ProxyBoundIdentityRow,
+    ProxyDownBindingRow,
     ProxyGroupRow,
     ProxyPoolCapacityRow,
     ProxyReadRow,
     ProxyRow,
+    ProxySelection,
     QuotaCharge,
     QuotaWindow,
-    RotationBatch,
     RuntimeServiceRow,
     SearchFilter,
-    SecretConversionBatch,
+    ServiceProxyPolicyRow,
     ServiceRow,
+    ServiceViewRow,
+    SessionAccessRow,
     SessionHistoryRow,
     SessionMetadataRow,
     SessionWrite,
     SpaceRef,
     Store,
     StoreTx,
-    UnreadableSecret,
     VerificationRow,
     WebhookAttempt,
     WebhookDeliveryRow,
     WebhookEndpointReadRow,
     WebhookEndpointRow,
     YieldRequest,
-    credential_label,
     expiry_reason,
 )
+from identity_hub.store.facets import FacetFilters
 
 __all__ = ["MemoryStore", "MemoryTx"]
 
@@ -177,7 +197,6 @@ class _IdempotencyRecord:
     result_type: str | None = None
     result_version: int | None = None
     result: dict[str, Any] | None = None
-    fingerprint_key_id: str | None = None  # команда с секретами (D-208)
 
 
 @dataclass(frozen=True)
@@ -187,7 +206,7 @@ class _SessionRecord:
     id: UUID
     identity_id: UUID
     slot: str
-    payload: StoredPayload
+    payload: dict[str, Any] = field(repr=False)
     status: str
     written_by_fencing: int
     expires_at: datetime | None
@@ -210,16 +229,25 @@ class _MemoryState:
     identities: dict[UUID, IdentityRow] = field(default_factory=dict)
     regions: dict[tuple[UUID, str, str], RegionState] = field(default_factory=dict)
     # (identity, kind, name) → (секрет, метаданные): несколько credentials на аккаунт (D-214)
-    credentials: dict[tuple[UUID, str, str], tuple[StoredPayload, CredentialRow]] = field(
+    credentials: dict[tuple[UUID, str, str], tuple[dict[str, Any], CredentialRow]] = field(
         default_factory=dict
     )
     login_retries: dict[UUID, LoginRetryRow] = field(default_factory=dict)
-    profile_secrets: dict[UUID, StoredPayload] = field(default_factory=dict)
     # все записи сессий по id, включая отозванные (история, D-218); текущая запись слота — в session_slots
     sessions: dict[UUID, _SessionRecord] = field(default_factory=dict)
     session_slots: dict[tuple[UUID, str], UUID] = field(default_factory=dict)
     links: dict[tuple[UUID, str], UUID] = field(default_factory=dict)
     data: dict[tuple[UUID, str], DataRow] = field(default_factory=dict)
+    field_changes: dict[int, FieldChangeRow] = field(default_factory=dict)
+    next_field_change_id: int = 1
+    # пересчитанные часы пространства → время пересчёта; итоги только у часов с изменениями
+    field_hour_coverage: dict[tuple[UUID, datetime], datetime] = field(default_factory=dict)
+    field_hours: dict[tuple[UUID, str, str, datetime], FieldHourTotals] = field(default_factory=dict)
+    # срез (пространство, сервис, час) → (время записи, источник, поля среза)
+    field_sample_coverage: dict[tuple[UUID, str, datetime], tuple[datetime, str, frozenset[str]]] = field(
+        default_factory=dict
+    )
+    field_samples: dict[tuple[UUID, str, str, str, datetime], FieldBalance] = field(default_factory=dict)
     # lease_id → строка: у аккаунта столько строк, сколько держателей (D-354)
     leases: dict[UUID, LeaseRow] = field(default_factory=dict)
     history: dict[UUID, LeaseHistoryRow] = field(default_factory=dict)
@@ -242,6 +270,8 @@ class _MemoryState:
     proxy_load: dict[UUID, int] = field(default_factory=dict)
     bindings: dict[UUID, UUID] = field(default_factory=dict)
     proxy_groups: dict[tuple[UUID, str], ProxyGroupRow] = field(default_factory=dict)
+    service_proxy_policies: dict[str, ServiceProxyPolicyRow] = field(default_factory=dict)
+    service_views: dict[tuple[str, str | None], ServiceViewRow] = field(default_factory=dict)
     proxy_allocations: dict[UUID, ProxyAllocationRow] = field(default_factory=dict)
     binding_allocations: dict[UUID, UUID] = field(default_factory=dict)
     binding_times: dict[UUID, datetime] = field(default_factory=dict)
@@ -257,7 +287,7 @@ class _MemoryState:
     snapshot_coverage: dict[tuple[UUID, datetime], tuple[datetime, str, bool]] = field(default_factory=dict)
     webhook_endpoints: dict[UUID, WebhookEndpointRow] = field(default_factory=dict)
     webhook_deliveries: dict[int, WebhookDeliveryRow] = field(default_factory=dict)
-    notification_channels: dict[UUID, tuple[NotificationChannelRow, StoredPayload, UUID]] = field(
+    notification_channels: dict[UUID, tuple[NotificationChannelRow, dict[str, Any], UUID]] = field(
         default_factory=dict
     )
     notification_rules: dict[UUID, NotificationRuleRow] = field(default_factory=dict)
@@ -271,6 +301,7 @@ class _MemoryState:
     next_lease_order: int = 1
     next_webhook_delivery_id: int = 1
     next_notification_id: int = 1
+    next_lease_log_id: int = 1
 
 
 # Снимок для отката транзакции (R2-P22). Значения разделов — неизменяемые dataclass и кортежи,
@@ -604,8 +635,6 @@ class MemoryTx(StoreTx):
             normalize_version=row.normalize_version,
         )
         self.state.identities[row.id] = identity
-        if row.profile_secret is not None:
-            self.state.profile_secrets[row.id] = row.profile_secret
         return True
 
     async def find_by_refs(self, refs: Sequence[tuple[str, str]]) -> dict[tuple[str, str], tuple[UUID, UUID]]:
@@ -622,7 +651,7 @@ class MemoryTx(StoreTx):
     async def put_credentials(
         self,
         identity_id: UUID,
-        payload: StoredPayload,
+        payload: dict[str, Any],
         *,
         value_fingerprint: str | None = None,
     ) -> None:
@@ -640,7 +669,7 @@ class MemoryTx(StoreTx):
         identity_id: UUID,
         kind: str,
         name: str,
-        payload: StoredPayload,
+        payload: dict[str, Any],
         *,
         public_value: dict[str, Any] | None = None,
         expires_at: datetime | None = None,
@@ -670,9 +699,7 @@ class MemoryTx(StoreTx):
             same_value = (
                 previous.value_fingerprint == value_fingerprint
                 if value_fingerprint is not None
-                else previous.value_fingerprint is None
-                and isinstance(payload, PlaintextPayload)
-                and previous_payload == payload
+                else previous.value_fingerprint is None and previous_payload == payload
             )
             row = replace(
                 previous,
@@ -692,7 +719,7 @@ class MemoryTx(StoreTx):
 
     async def get_credential(
         self, identity_id: UUID, kind: str, name: str
-    ) -> tuple[StoredPayload, CredentialRow] | None:
+    ) -> tuple[dict[str, Any], CredentialRow] | None:
         if self._own(identity_id) is None:
             return None
         found = self.state.credentials.get((identity_id, kind, name))
@@ -707,6 +734,67 @@ class MemoryTx(StoreTx):
         row = replace(found[1], lifecycle=lifecycle, revision=found[1].revision + 1, updated_at=self._now)
         self.state.credentials[(identity_id, kind, name)] = (found[0], row)
         return row
+
+    async def access_credentials_page(self, ids: Sequence[UUID]) -> dict[UUID, AccessCredentialPageRow]:
+        grouped: dict[UUID, list[tuple[CredentialRow, dict[str, Any]]]] = {
+            identity_id: [] for identity_id in ids if self._own(identity_id) is not None
+        }
+        for (identity_id, _, _), (value, row) in self.state.credentials.items():
+            if identity_id in grouped and row.lifecycle != "revoked":
+                grouped[identity_id].append((row, value))
+
+        def priority(item: tuple[CredentialRow, dict[str, Any]]) -> tuple[int, bool, datetime, UUID]:
+            row = item[0]
+            usable = is_login_candidate(row.lifecycle, row.expires_at, row.last_rejected_at, self._now)
+            rank = (0 if row.last_verified_at is not None else 1) if usable else 2
+            return rank, row.name != "default", row.created_at, row.id
+
+        return {
+            identity_id: AccessCredentialPageRow(
+                self.state.identities[identity_id].service,
+                self._now,
+                len(records),
+                deepcopy(
+                    min((item for item in records if item[0].kind == "default"), key=priority, default=None)
+                ),
+            )
+            for identity_id, records in grouped.items()
+        }
+
+    async def access_credential_values(self, identity_id: UUID) -> list[tuple[CredentialRow, dict[str, Any]]]:
+        if self._own(identity_id) is None:
+            return []
+        return [
+            deepcopy((row, value))
+            for (owner, _, _), (value, row) in sorted(self.state.credentials.items())
+            if owner == identity_id
+        ]
+
+    async def access_sessions(
+        self, ids: Sequence[UUID], *, include_values: bool
+    ) -> dict[UUID, list[SessionAccessRow]]:
+        owners = {identity_id for identity_id in ids if self._own(identity_id) is not None}
+        records = (
+            row
+            for row in self.state.sessions.values()
+            if row.identity_id in owners and (include_values or row.status != SessionStatus.REVOKED)
+        )
+        result: dict[UUID, list[SessionAccessRow]] = defaultdict(list)
+        for row in sorted(records, key=lambda row: (row.slot, row.created_at, row.id)):
+            cookies = row.payload.get("cookies")
+            result[row.identity_id].append(
+                SessionAccessRow(
+                    row.id,
+                    row.slot,
+                    row.status,
+                    row.expires_at,
+                    row.last_verified_at,
+                    row.last_rejected_at,
+                    len(cookies) if isinstance(cookies, list) else 0,
+                    deepcopy(row.payload) if include_values else None,
+                )
+            )
+        return result
 
     async def list_credentials(self, identity_id: UUID) -> list[CredentialRow]:
         if self._own(identity_id) is None:
@@ -784,7 +872,7 @@ class MemoryTx(StoreTx):
         self,
         identity_id: UUID,
         slot: str,
-        payload: StoredPayload,
+        payload: dict[str, Any],
         *,
         fencing: int,
         expires_at: datetime | None = None,
@@ -906,17 +994,6 @@ class MemoryTx(StoreTx):
         self.state.link_times[key] = self._now
         return True
 
-    async def get_profile_secret(self, identity_id: UUID) -> StoredPayload | None:
-        return self.state.profile_secrets.get(identity_id) if self._own(identity_id) else None
-
-    async def set_profile_secret(self, identity_id: UUID, payload: StoredPayload | None) -> None:
-        if self._own(identity_id) is None:
-            return
-        if payload is None:
-            self.state.profile_secrets.pop(identity_id, None)
-        else:
-            self.state.profile_secrets[identity_id] = payload
-
     async def incoming_links(self, identity_id: UUID) -> list[tuple[UUID, str]]:
         return [
             (source, role) for (source, role), target in self.state.links.items() if target == identity_id
@@ -943,7 +1020,6 @@ class MemoryTx(StoreTx):
                 )
         for credential_key in [key for key in self.state.credentials if key[0] == identity_id]:
             del self.state.credentials[credential_key]
-        self.state.profile_secrets.pop(identity_id, None)
         bound = self.state.bindings.pop(identity_id, None)
         self.state.binding_times.pop(identity_id, None)
         self.state.binding_allocations.pop(identity_id, None)
@@ -959,6 +1035,13 @@ class MemoryTx(StoreTx):
             del self.state.session_slots[slot_key]
         for data_key in [item for item in self.state.data if item[0] == identity_id]:
             del self.state.data[data_key]
+        for change in list(self.state.field_changes.values()):
+            if (
+                change.identity_id == identity_id
+                and change.space_id == self.space.id
+                and (change.old_text is not None or change.new_text is not None)
+            ):
+                del self.state.field_changes[change.id]
         for throttle_key in [item for item in self.state.throttle_state if item[0] == identity_id]:
             del self.state.throttle_state[throttle_key]
         self.state.login_retries.pop(identity_id, None)
@@ -976,6 +1059,9 @@ class MemoryTx(StoreTx):
 
     async def load_data(self, identity_id: UUID, namespace: str) -> DataRow | None:
         return self.state.data.get((identity_id, namespace)) if self._own(identity_id) else None
+
+    async def lock_data(self, identity_id: UUID, namespace: str) -> DataRow | None:
+        return await self.load_data(identity_id, namespace)
 
     async def save_data(
         self,
@@ -999,6 +1085,170 @@ class MemoryTx(StoreTx):
             version = expected_version + 1
         self.state.data[key] = DataRow(deepcopy(data), schema_version, version, self._now)
         return version
+
+    async def load_data_many(self, identity_ids: Sequence[UUID], namespace: str) -> dict[UUID, DataRow]:
+        return {
+            identity_id: row
+            for identity_id in identity_ids
+            if (row := await self.load_data(identity_id, namespace)) is not None
+        }
+
+    async def insert_field_changes_many(self, changes: Sequence[IdentityFieldChange]) -> None:
+        for item in changes:
+            change_id = self.state.next_field_change_id
+            self.state.field_changes[change_id] = FieldChangeRow(
+                **asdict(item.change),
+                id=change_id,
+                space_id=self.space.id,
+                identity_id=item.identity_id,
+                service=item.service,
+                changed_at=self._now,
+            )
+            self.state.next_field_change_id += 1
+
+    async def field_history_keys(
+        self, identity_ids: Sequence[UUID], fields: Sequence[str]
+    ) -> set[tuple[UUID, str]]:
+        accounts, keys = set(identity_ids), set(fields)
+        return {
+            (row.identity_id, row.field)
+            for row in self.state.field_changes.values()
+            if row.space_id == self.space.id and row.identity_id in accounts and row.field in keys
+        }
+
+    async def read_field_changes(
+        self,
+        identity_id: UUID,
+        field: str,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        before: tuple[datetime, int] | None = None,
+        limit: int | None = None,
+    ) -> list[FieldChangeRow]:
+        rows = sorted(
+            (
+                row
+                for row in self.state.field_changes.values()
+                if row.space_id == self.space.id
+                and row.identity_id == identity_id
+                and row.field == field
+                and (start is None or row.changed_at >= start)
+                and (end is None or row.changed_at < end)
+                and (before is None or (row.changed_at, row.id) < before)
+            ),
+            key=lambda row: (row.changed_at, row.id),
+            reverse=True,
+        )
+        return rows if limit is None else rows[:limit]
+
+    async def field_hours_bounds(self) -> tuple[datetime | None, datetime | None]:
+        hours = [hour for space_id, hour in self.state.field_hour_coverage if space_id == self.space.id]
+        changes = [
+            row.changed_at for row in self.state.field_changes.values() if row.space_id == self.space.id
+        ]
+        return max(hours, default=None), min(changes, default=None)
+
+    async def rebuild_field_hours(self, start: datetime, end: datetime) -> int:
+        space_id = self.space.id
+        for key in [
+            key for key in self.state.field_hour_coverage if key[0] == space_id and start <= key[1] < end
+        ]:
+            del self.state.field_hour_coverage[key]
+        for hour_key in [
+            hour_key
+            for hour_key in self.state.field_hours
+            if hour_key[0] == space_id and start <= hour_key[3] < end
+        ]:
+            del self.state.field_hours[hour_key]
+        cursor = start
+        while cursor < end:
+            self.state.field_hour_coverage[space_id, cursor] = self._now
+            cursor += timedelta(hours=1)
+        totals: dict[tuple[UUID, str, str, datetime], FieldHourTotals] = {}
+        for row in sorted(self.state.field_changes.values(), key=lambda row: row.id):
+            if (
+                row.space_id != space_id
+                or not start <= row.changed_at < end
+                or row.kind != "change"
+                or row.delta is None
+            ):
+                continue
+            hour = row.changed_at.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+            total_key = (space_id, row.service, row.field, hour)
+            current = totals.get(total_key, FieldHourTotals(Decimal(0), Decimal(0), 0))
+            totals[total_key] = FieldHourTotals(
+                decimal_add(current.increase, row.delta) if row.delta > 0 else current.increase,
+                decimal_add(current.decrease, row.delta.copy_negate()) if row.delta < 0 else current.decrease,
+                current.changes + 1,
+            )
+        self.state.field_hours.update(totals)
+        return len(totals)
+
+    async def read_field_hours(
+        self, service: str, field: str, start: datetime, end: datetime
+    ) -> dict[datetime, FieldHourTotals]:
+        space_id = self.space.id
+        return {
+            hour: self.state.field_hours.get(
+                (space_id, service, field, hour), FieldHourTotals(Decimal(0), Decimal(0), 0)
+            )
+            for covered, hour in sorted(self.state.field_hour_coverage)
+            if covered == space_id and start <= hour < end
+        }
+
+    async def save_field_samples(
+        self,
+        service: str,
+        taken_at: datetime,
+        samples: Mapping[str, Sequence[FieldBalance]],
+        *,
+        source: str,
+    ) -> int:
+        space_id = self.space.id
+        self.state.field_sample_coverage[space_id, service, taken_at] = (
+            self._now,
+            source,
+            frozenset(samples),
+        )
+        for key in [
+            key
+            for key in self.state.field_samples
+            if key[0] == space_id and key[1] == service and key[4] == taken_at
+        ]:
+            del self.state.field_samples[key]
+        written = 0
+        for field_key, balances in samples.items():
+            for balance in balances:
+                self.state.field_samples[space_id, service, field_key, balance.standing, taken_at] = balance
+                written += 1
+        return written
+
+    async def read_field_samples(
+        self, service: str, field: str, start: datetime, end: datetime
+    ) -> dict[datetime, tuple[FieldBalance, ...]]:
+        space_id = self.space.id
+        result: dict[datetime, tuple[FieldBalance, ...]] = {}
+        for (covered, name, taken_at), (_, _, keys) in sorted(self.state.field_sample_coverage.items()):
+            if covered != space_id or name != service or field not in keys or not start <= taken_at < end:
+                continue
+            result[taken_at] = tuple(
+                sorted(
+                    (
+                        balance
+                        for (
+                            row_space,
+                            row_service,
+                            row_field,
+                            _,
+                            at,
+                        ), balance in self.state.field_samples.items()
+                        if (row_space, row_service, row_field, at) == (space_id, service, field, taken_at)
+                    ),
+                    key=lambda balance: balance.standing,
+                )
+            )
+        return result
 
     async def delete_link(self, identity_id: UUID, role: str) -> UUID | None:
         if self._own(identity_id) is None:
@@ -1078,6 +1328,8 @@ class MemoryTx(StoreTx):
         if query.labels and any(k not in row.labels or row.labels[k] != v for k, v in query.labels.items()):
             return False
         if query.profile and not self._contains(row.profile, query.profile):
+            return False
+        if not all(item.matches(row.profile) for item in query.profile_equals):
             return False
         if query.exclude and row.id in query.exclude:
             return False
@@ -1510,7 +1762,7 @@ class MemoryTx(StoreTx):
                 live is not None
                 and live.identity_id == fence.identity_id
                 and live.token == fence.token
-                and live.expires_at > self._now
+                and live.expires_at > self.store.clock.now()
             ):
                 return
         raise LeaseOwnershipLost(
@@ -1614,7 +1866,7 @@ class MemoryTx(StoreTx):
                 (old.fingerprint_version == LEGACY_FINGERPRINT_VERSION and request.allow_legacy)
                 or (
                     old.fingerprint_version != LEGACY_FINGERPRINT_VERSION
-                    and old.fingerprint == request.fingerprint_for(old.fingerprint_key_id)
+                    and old.fingerprint == request.fingerprint
                 )
             )
             if not same:
@@ -1636,7 +1888,6 @@ class MemoryTx(StoreTx):
             operation=request.operation,
             fingerprint_version=FINGERPRINT_VERSION,
             fingerprint=request.fingerprint,
-            fingerprint_key_id=request.fingerprint_key_id,
             attempt=attempt,
             created_at=self._now if old is None or expired else old.created_at,
             expires_at=self._now + request.ttl,
@@ -1686,9 +1937,11 @@ class MemoryTx(StoreTx):
             self.state.sessions[current.id] = replace(current, status=status, updated_at=self._now)
 
     async def insert_proxy(self, row: NewProxy) -> tuple[UUID, bool]:
-        if await self.proxy_group(row.pool) is None:
-            await self.proxy_store_group(ProxyGroupRow(self.space.id, row.pool))
-        known = await self.proxy_by_fingerprint([row.fingerprint, *row.aliases])
+        group = await self.proxy_group(row.pool)
+        if group is None:
+            group = ProxyGroupRow(self.space.id, row.pool)
+            await self.proxy_store_group(group)
+        known = await self.proxy_by_fingerprint([row.fingerprint])
         if known is not None:
             return known, False
         proxy = ProxyRow(
@@ -1709,9 +1962,11 @@ class MemoryTx(StoreTx):
             pinned_until=None,
             pending_observation=None,
             max_identities=row.max_identities,
+            kind=row.kind if row.kind is not None else group.default_kind,
+            country=row.country,
+            country_source=row.country_source,
             created_at=self._now,
             secret=row.secret,
-            fingerprint_key_id=row.fingerprint_key_id,
         )
         self.state.proxies[row.id] = proxy
         self.state.proxy_load[row.id] = 0
@@ -1738,7 +1993,39 @@ class MemoryTx(StoreTx):
     async def proxy_store_group(self, row: ProxyGroupRow) -> None:
         if row.space_id != self.space.id:
             raise SpaceMismatch("proxy group belongs to another space")
-        self.state.proxy_groups[(self.space.id, row.name)] = row
+        current = await self.proxy_group(row.name)
+        self.state.proxy_groups[(self.space.id, row.name)] = replace(
+            row,
+            title=row.title or row.name,
+            created_at=current.created_at if current is not None else row.created_at or self._now,
+            updated_at=row.updated_at or self._now,
+        )
+
+    async def proxy_list_groups(self) -> list[ProxyGroupRow]:
+        return sorted(
+            (group for group in self.state.proxy_groups.values() if group.space_id == self.space.id),
+            key=lambda group: group.name,
+        )
+
+    async def proxy_delete_group(self, name: str) -> bool:
+        if any(row.space_id == self.space.id and row.pool == name for row in self.state.proxies.values()):
+            return False
+        return self.state.proxy_groups.pop((self.space.id, name), None) is not None
+
+    async def get_service_proxy_policy(self, service: str) -> ServiceProxyPolicyRow | None:
+        return deepcopy(self.state.service_proxy_policies.get(service))
+
+    async def put_service_proxy_policy(
+        self, service: str, settings: dict[str, Any], *, expected_revision: int, actor: str
+    ) -> ServiceProxyPolicyRow:
+        if service not in self.state.services and service not in self.state.runtime_services:
+            raise NotFound("service", service)
+        current = self.state.service_proxy_policies.get(service)
+        if (current.revision if current is not None else 0) != expected_revision:
+            raise ConcurrentModification("service_proxy_policy", service)
+        row = ServiceProxyPolicyRow(service, settings, expected_revision + 1, actor, self._now)
+        self.state.service_proxy_policies[service] = deepcopy(row)
+        return row
 
     async def proxy_group_proxies(self, group: str) -> list[ProxyRow]:
         return [
@@ -2043,10 +2330,10 @@ class MemoryTx(StoreTx):
 
     async def add_proxy_error(self, proxy_id: UUID, weight: float) -> float | None:
         row = await self.get_proxy(proxy_id)
-        if row is None or row.status != "alive":
+        if row is None or not row.issuable:
             return None
         score = row.error_score + weight
-        self.state.proxies[proxy_id] = replace(row, error_score=score)
+        self.state.proxies[proxy_id] = replace(row, error_score=score, checked_at=row.checked_at or self._now)
         return score
 
     async def proxy_by_fingerprint(self, fingerprints: Sequence[str]) -> UUID | None:
@@ -2058,24 +2345,20 @@ class MemoryTx(StoreTx):
         )
         return found[0] if found else None
 
-    async def set_proxy_secret(
-        self, proxy_id: UUID, fingerprint: str, secret: StoredPayload, *, fingerprint_key_id: str | None
-    ) -> bool:
+    async def proxy_matches(self, fingerprints: Sequence[str]) -> dict[str, tuple[UUID, str]]:
+        wanted = set(fingerprints)
+        return {
+            row.fingerprint: (row.id, row.pool)
+            for row in self.state.proxies.values()
+            if row.space_id == self.space.id and row.fingerprint in wanted
+        }
+
+    async def set_proxy_secret(self, proxy_id: UUID, fingerprint: str, secret: dict[str, Any]) -> bool:
         await validate_proxy_change(self, proxy_id, {"credentials": True})
         row = await self.get_proxy(proxy_id)
         if row is None:
             return False
-        self.state.proxies[proxy_id] = replace(
-            row, fingerprint=fingerprint, fingerprint_key_id=fingerprint_key_id, secret=secret
-        )
-        return True
-
-    async def set_proxy_fingerprint(self, proxy_id: UUID, fingerprint: str, key_id: str | None) -> bool:
-        row = await self.get_proxy(proxy_id)
-        taken = await self.proxy_by_fingerprint([fingerprint])
-        if row is None or (taken is not None and taken != proxy_id):
-            return False
-        self.state.proxies[proxy_id] = replace(row, fingerprint=fingerprint, fingerprint_key_id=key_id)
+        self.state.proxies[proxy_id] = replace(row, fingerprint=fingerprint, secret=secret)
         return True
 
     async def unbind_identity(self, identity_id: UUID) -> UUID | None:
@@ -2113,23 +2396,23 @@ class MemoryTx(StoreTx):
         return await self.get_proxy(proxy_id) if proxy_id is not None and self._own(identity_id) else None
 
     async def choose_proxy(
-        self, pool: str, max_identities: int | None, *, claim: bool, proxy_id: UUID | None = None
+        self,
+        pool: str,
+        max_identities: int | None,
+        *,
+        claim: bool,
+        proxy_id: UUID | None = None,
+        selection: ProxySelection | None = None,
     ) -> ProxyRow | None:
         group = await self.proxy_group(pool)
-        if claim and group is not None and group.capacity_accounting == "allocations":
+        managed = group is not None and group.capacity_accounting == "allocations"
+        if claim and managed:
             raise ValidationFailed("managed proxy requires allocator")
-        candidates = []
-        for proxy in self.state.proxies.values():
-            capacity = proxy.max_identities if max_identities is None else max_identities
-            load = self.state.proxy_load.get(proxy.id, 0) + proxy.reserved_count + proxy.draining_count
-            if (
-                proxy.space_id == self.space.id
-                and proxy.pool == pool
-                and proxy.issuable
-                and load < capacity
-                and (proxy_id is None or proxy.id == proxy_id)
-            ):
-                candidates.append(proxy)
+        if claim and selection is not None and selection.service_limit is not None and proxy_id is None:
+            raise ValidationFailed("claim с лимитом сервиса требует proxy_id")
+        candidates = [
+            proxy for proxy, _free in self._proxy_choices(pool, max_identities, selection, managed, proxy_id)
+        ]
         candidates.sort(
             key=lambda proxy: (
                 self.state.proxy_load.get(proxy.id, 0) + proxy.reserved_count + proxy.draining_count,
@@ -2143,6 +2426,90 @@ class MemoryTx(StoreTx):
         if claim:
             self.state.proxy_load[selected.id] = self.state.proxy_load.get(selected.id, 0) + 1
         return selected
+
+    async def proxy_free_slots(
+        self, pool: str, max_identities: int | None, *, selection: ProxySelection | None = None
+    ) -> int | None:
+        group = await self.proxy_group(pool)
+        managed = group is not None and group.capacity_accounting == "allocations"
+        total = 0
+        for _proxy, free in self._proxy_choices(pool, max_identities, selection, managed, None):
+            if free is None:
+                return None
+            total += free
+        return total
+
+    def _proxy_choices(
+        self,
+        pool: str,
+        max_identities: int | None,
+        selection: ProxySelection | None,
+        managed: bool,
+        proxy_id: UUID | None,
+    ) -> list[tuple[ProxyRow, int | None]]:
+        """Прокси, которые выдал бы `choose_proxy`, и их свободные места (`None` — без предела)."""
+        service_limit = selection.service_limit if selection is not None else None
+        service_accounts: dict[UUID, set[UUID]] = {}
+        if selection is not None and service_limit is not None:
+            occupied = (
+                (
+                    (row.identity_id, row.proxy_id)
+                    for row in self.state.proxy_allocations.values()
+                    if row.state != "released"
+                )
+                if managed
+                else self.state.bindings.items()
+            )
+            for identity_id, target in occupied:
+                identity = self._own(identity_id)
+                if identity is not None and identity.service == selection.service:
+                    service_accounts.setdefault(target, set()).add(identity_id)
+        result: list[tuple[ProxyRow, int | None]] = []
+        for proxy in self.state.proxies.values():
+            load = self.state.proxy_load.get(proxy.id, 0) + proxy.reserved_count + proxy.draining_count
+            capacity = proxy.max_identities if max_identities is None or service_limit is not None else None
+            limits = [
+                limit - used
+                for limit, used in (
+                    (capacity, load),
+                    (max_identities, load),
+                    (service_limit, len(service_accounts.get(proxy.id, ()))),
+                )
+                if limit is not None
+            ]
+            if (
+                proxy.space_id == self.space.id
+                and proxy.pool == pool
+                and proxy.issuable
+                and (proxy.resting_until is None or proxy.resting_until <= self._now)
+                and all(free > 0 for free in limits)
+                and (proxy_id is None or proxy.id == proxy_id)
+                and (selection is None or selection.matches(proxy))
+            ):
+                result.append((proxy, min(limits) if limits else None))
+        return result
+
+    async def proxy_down_bindings(self, service: str) -> list[ProxyDownBindingRow]:
+        rows = []
+        for identity_id, proxy_id in sorted(self.state.bindings.items()):
+            identity = self._own(identity_id)
+            proxy = self.state.proxies.get(proxy_id)
+            if (
+                identity is not None
+                and identity.service == service
+                and proxy is not None
+                and proxy.enabled
+                and proxy.status != ProxyStatus.ALIVE
+            ):
+                rows.append(
+                    ProxyDownBindingRow(
+                        identity_id,
+                        proxy_id,
+                        proxy.down_since,
+                        self.state.binding_allocations.get(identity_id),
+                    )
+                )
+        return rows
 
     async def bind_proxy(self, identity_id: UUID, proxy_id: UUID, previous: UUID | None) -> None:
         await require_legacy(self, proxy_id)
@@ -2169,7 +2536,7 @@ class MemoryTx(StoreTx):
         if previous == proxy_id:
             return previous, target
         load = self.state.proxy_load.get(proxy_id, 0)
-        if not target.issuable or load >= target.max_identities:
+        if not target.issuable or (target.max_identities is not None and load >= target.max_identities):
             return None
         self.state.proxy_load[proxy_id] = load + 1
         await self.bind_proxy(identity_id, proxy_id, previous)
@@ -2210,6 +2577,9 @@ class MemoryTx(StoreTx):
         status: str | None,
         capacity: str | None,
         enabled: bool | None = None,
+        kind: str | None = None,
+        country: str | None = None,
+        scheme: str | None = None,
     ) -> list[ProxyReadRow]:
         result = []
         for proxy in self.state.proxies.values():
@@ -2229,9 +2599,19 @@ class MemoryTx(StoreTx):
                 continue
             if enabled is not None and proxy.enabled != enabled:
                 continue
-            if capacity == "available" and occupied >= proxy.max_identities:
+            if kind is not None and proxy.kind != kind:
                 continue
-            if capacity == "full" and occupied < proxy.max_identities:
+            if country is not None and proxy.country != country:
+                continue
+            if scheme is not None and proxy.scheme != scheme:
+                continue
+            if (
+                capacity == "available"
+                and proxy.max_identities is not None
+                and occupied >= proxy.max_identities
+            ):
+                continue
+            if capacity == "full" and (proxy.max_identities is None or occupied < proxy.max_identities):
                 continue
             if capacity == "unbound" and bound_count != 0:
                 continue
@@ -2255,6 +2635,11 @@ class MemoryTx(StoreTx):
                     pinned_until=proxy.pinned_until,
                     pending_observation=proxy.pending_observation,
                     max_identities=proxy.max_identities,
+                    kind=proxy.kind,
+                    country=proxy.country,
+                    country_source=proxy.country_source,
+                    down_since=proxy.down_since,
+                    resting_until=proxy.resting_until,
                     bound_count=bound_count,
                     in_lease_count=in_lease_count,
                     created_at=proxy.created_at,
@@ -2311,6 +2696,7 @@ class MemoryTx(StoreTx):
 
     async def proxy_pool_capacities(self) -> list[ProxyPoolCapacityRow]:
         pools: dict[str, dict[str, int]] = {}
+        unlimited: set[str] = set()
         for proxy in self.state.proxies.values():
             if proxy.space_id != self.space.id:
                 continue
@@ -2334,7 +2720,10 @@ class MemoryTx(StoreTx):
             values["proxies"] += 1
             values["disabled"] += 0 if proxy.enabled else 1
             values[proxy.status if proxy.status in {"alive", "quarantined", "dead"} else "other"] += 1
-            values["max_identities"] += proxy.max_identities
+            if proxy.max_identities is None:
+                unlimited.add(proxy.pool)
+            else:
+                values["max_identities"] += proxy.max_identities
             config = await self.proxy_group(proxy.pool)
             values["bound_count"] += (
                 proxy.bound_count
@@ -2353,7 +2742,8 @@ class MemoryTx(StoreTx):
                 capacity_accounting=config.capacity_accounting
                 if (config := await self.proxy_group(pool))
                 else "bindings",
-                **values,
+                max_identities=None if pool in unlimited else values["max_identities"],
+                **{key: value for key, value in values.items() if key != "max_identities"},
             )
             for pool, values in sorted(pools.items())
         ]
@@ -2474,7 +2864,7 @@ class MemoryTx(StoreTx):
         return self.state.verifications.get((identity_id, factor)) if self._own(identity_id) else None
 
     async def save_verification(
-        self, identity_id: UUID, factor: str, values: dict[str, Any], evidence: StoredPayload | None = None
+        self, identity_id: UUID, factor: str, values: dict[str, Any], evidence: dict[str, Any] | None = None
     ) -> None:
         if self._own(identity_id) is None:
             return
@@ -2551,6 +2941,8 @@ class MemoryTx(StoreTx):
             )
         if isinstance(expected, list) and isinstance(container, list):
             return all(item in container for item in expected)
+        if isinstance(container, bool) != isinstance(expected, bool):
+            return False
         return bool(container == expected)
 
     def _matches_search(self, row: IdentityRow, flt: SearchFilter) -> bool:
@@ -2565,6 +2957,11 @@ class MemoryTx(StoreTx):
         for column, values in flt.regions.items():
             if getattr(row, column) not in values:
                 return False
+        if flt.account_status and (
+            account_status(row.lifecycle, row.standing, row.auth_state, row.availability)
+            not in flt.account_status
+        ):
+            return False
         if flt.any_region and not (
             {row.lifecycle, row.standing, row.auth_state, row.availability} & flt.any_region
         ):
@@ -2573,44 +2970,54 @@ class MemoryTx(StoreTx):
             value = getattr(row, source)
             if not any(self._contains(value, variant) for variant in variants):
                 return False
+        if flt.profile_conditions is not None:
+            groups = flt.profile_conditions.get(row.service)
+            if groups is None or not all(
+                any(
+                    variant.matches(row.profile)
+                    if isinstance(variant, ProfileEquality)
+                    else self._contains(row.profile, variant)
+                    for variant in group
+                )
+                for group in groups
+            ):
+                return False
         haystack = row.search_text.casefold()
         if not all(term.casefold() in haystack for term in flt.terms):
             return False
-        is_leased = bool(self._live(row.id))
-        if flt.leased is not None and is_leased != flt.leased:
+        if flt.leased is not None and bool(self._live(row.id)) != flt.leased:
             return False
-        has_open_challenge = any(
-            challenge.identity_id == row.id and challenge.resolved_at is None
-            for challenge in self.state.challenges.values()
-        )
-        needs_attention = (
-            row.auth_state == AuthState.CHALLENGE or bool(row.requirements) or has_open_challenge
-        )
-        if flt.attention is not None and needs_attention != flt.attention:
+        if flt.attention is not None:
+            needs_attention = (
+                row.auth_state == AuthState.CHALLENGE
+                or bool(row.requirements)
+                or any(
+                    challenge.identity_id == row.id and challenge.resolved_at is None
+                    for challenge in self.state.challenges.values()
+                )
+            )
+            if needs_attention != flt.attention:
+                return False
+        if flt.eligible is not None and self._search_is_eligible(row) != flt.eligible:
             return False
-        is_available = row.availability == Availability.AVAILABLE or (
-            row.availability in (Availability.PAUSED, Availability.COOLING)
-            and row.availability_until is not None
-            and row.availability_until <= self._now
-        )
-        is_eligible = (
-            row.lifecycle == Lifecycle.READY
-            and row.standing in ("good", "limited")
-            and row.auth_state == AuthState.AUTHENTICATED
-            and is_available
-        )
-        if flt.eligible is not None and is_eligible != flt.eligible:
-            return False
-        regions = [
-            (region, key, state)
-            for (owner, region, key), state in self.state.regions.items()
-            if owner == row.id
-        ]
-        has_override = any(
-            state.pinned_until is not None and state.pinned_until > self._now for _, _, state in regions
-        )
-        if flt.has_override is not None and has_override != flt.has_override:
-            return False
+        regions = []
+        if (
+            flt.has_override is not None
+            or flt.factor_state is not None
+            or flt.synced_from is not None
+            or flt.synced_to is not None
+            or flt.standing_changed_from is not None
+            or flt.standing_changed_to is not None
+        ):
+            regions = [
+                (region, key, state)
+                for (owner, region, key), state in self.state.regions.items()
+                if owner == row.id
+            ]
+        if flt.has_override is not None:
+            has_override = any(state.is_pinned(self._now) for _, _, state in regions)
+            if has_override != flt.has_override:
+                return False
         if flt.credential_unverified is not None:
             waiting = any(
                 record.lifecycle == "active"
@@ -2622,6 +3029,23 @@ class MemoryTx(StoreTx):
             )
             if waiting != flt.credential_unverified:
                 return False
+        if flt.credentials_rejected is not None:
+            rejected = any(
+                access_state(
+                    record.lifecycle,
+                    record.expires_at,
+                    record.last_verified_at,
+                    record.last_rejected_at,
+                    self._now,
+                )
+                == "rejected"
+                for (owner, _, _), (_, record) in self.state.credentials.items()
+                if owner == row.id
+            )
+            if rejected != flt.credentials_rejected:
+                return False
+        if flt.verified and self._verification_bucket(row.id) not in flt.verified:
+            return False
         if flt.session_unverified is not None:
             pending = any(
                 record.identity_id == row.id
@@ -2649,19 +3073,30 @@ class MemoryTx(StoreTx):
             tier_factors = flt.tier_factors.get(row.service)
             if tier_factors is None or not tier_factors.issubset(row.verified_factors):
                 return False
+        proxy_id = self.state.bindings.get(row.id)
+        proxy = self.state.proxies.get(proxy_id) if proxy_id is not None else None
+        if (
+            flt.proxy_country
+            and ((proxy.country if proxy is not None else None) or "none") not in flt.proxy_country
+        ):
+            return False
+        if flt.proxy_status:
+            if proxy is None and flt.has_proxy is not False:
+                return False
+            if proxy is not None and proxy.status not in flt.proxy_status:
+                return False
+        elif flt.has_proxy is not None and (proxy_id is not None) != flt.has_proxy:
+            return False
         if flt.proxy is not None:
-            proxy_id = self.state.bindings.get(row.id)
-            proxy = self.state.proxies.get(proxy_id) if proxy_id is not None else None
             wanted = flt.proxy.casefold()
-            if proxy is None or not (
-                wanted in proxy.host.casefold() or str(proxy.id).casefold().startswith(wanted)
+            if proxy is None or (
+                wanted not in proxy.host.casefold() and not str(proxy.id).casefold().startswith(wanted)
             ):
                 return False
-        is_linked = any(
+        if flt.linked is not None and flt.linked != any(
             identity_id == row.id or linked_id == row.id
             for (identity_id, _), linked_id in self.state.links.items()
-        )
-        if flt.linked is not None and is_linked != flt.linked:
+        ):
             return False
         if flt.without_link and any(
             source == row.id and role in flt.without_link for source, role in self.state.links
@@ -2675,11 +3110,11 @@ class MemoryTx(StoreTx):
             return False
         if flt.created_to is not None and row.created_at >= flt.created_to:
             return False
-        history = [item for item in self.state.history.values() if item.identity_id == row.id]
         if (flt.last_leased_from is not None or flt.last_leased_to is not None) and not any(
             (flt.last_leased_from is None or item.acquired_at >= flt.last_leased_from)
             and (flt.last_leased_to is None or item.acquired_at < flt.last_leased_to)
-            for item in history
+            for item in self.state.history.values()
+            if item.identity_id == row.id
         ):
             return False
         if (flt.synced_from is not None or flt.synced_to is not None) and not any(
@@ -2689,12 +3124,85 @@ class MemoryTx(StoreTx):
             for _, _, state in regions
         ):
             return False
-        return not (flt.standing_changed_from is not None or flt.standing_changed_to is not None) or any(
+        if (flt.standing_changed_from is not None or flt.standing_changed_to is not None) and not any(
             region == "standing"
             and (flt.standing_changed_from is None or state.changed_at >= flt.standing_changed_from)
             and (flt.standing_changed_to is None or state.changed_at < flt.standing_changed_to)
             for region, _, state in regions
+        ):
+            return False
+        if flt.auth_lost_from is not None or flt.auth_lost_to is not None:
+            auth = self.state.regions.get((row.id, "auth", "default"))
+            return (
+                row.auth_state != AuthState.AUTHENTICATED
+                and auth is not None
+                and (flt.auth_lost_from is None or auth.changed_at >= flt.auth_lost_from)
+                and (flt.auth_lost_to is None or auth.changed_at < flt.auth_lost_to)
+            )
+        return True
+
+    def _search_is_eligible(self, row: IdentityRow) -> bool:
+        return (
+            row.lifecycle == Lifecycle.READY
+            and row.standing in ("good", "limited")
+            and row.auth_state == AuthState.AUTHENTICATED
+            and (
+                row.availability == Availability.AVAILABLE
+                or (
+                    row.availability in (Availability.PAUSED, Availability.COOLING)
+                    and row.availability_until is not None
+                    and row.availability_until <= self._now
+                )
+            )
         )
+
+    def _account_facet_counts(self, facets: FacetFilters) -> tuple[int, dict[str, dict[str, int]]]:
+        total = 0
+        counts = {name: dict.fromkeys(choices, 0) for name, choices in facets.choices.items()}
+        countries = counts.get("proxy_country")
+        if countries is not None:
+            keys = facets.proxy_country_keys.union(
+                proxy.country
+                for proxy in self.state.proxies.values()
+                if proxy.space_id == self.space.id and proxy.country is not None
+            )
+            countries.update(dict.fromkeys(keys, 0))
+        for row in self.state.identities.values():
+            if row.space_id != self.space.id or not self._matches_search(row, facets.common):
+                continue
+            failed = {name for name, flt in facets.selected.items() if not self._matches_search(row, flt)}
+            total += not failed
+            if countries is not None and not failed - {"proxy_country"}:
+                proxy_id = self.state.bindings.get(row.id)
+                proxy = self.state.proxies.get(proxy_id) if proxy_id is not None else None
+                country = (proxy.country if proxy is not None else None) or "none"
+                countries[country] += 1
+            for name, choices in facets.choices.items():
+                if failed - {name}:
+                    continue
+                for value, flt in choices.items():
+                    if self._matches_search(row, flt):
+                        counts[name][value] += 1
+        return total, counts
+
+    def _verification_bucket(self, identity_id: UUID) -> str:
+        credentials = (
+            record.last_verified_at
+            for (owner, _, _), (_, record) in self.state.credentials.items()
+            if owner == identity_id and record.lifecycle != "revoked"
+        )
+        sessions = (
+            record.last_verified_at
+            for record in self.state.sessions.values()
+            if record.identity_id == identity_id and record.status != SessionStatus.REVOKED
+        )
+        latest = max((value for value in chain(credentials, sessions) if value is not None), default=None)
+        if latest is None:
+            return "never"
+        age = self._now - latest
+        if age <= timedelta(days=1):
+            return "day"
+        return "week" if age <= timedelta(days=7) else "older"
 
     def _is_target_of(self, identity_id: UUID, predicate: tuple[str, str | None]) -> bool:
         role, from_service = predicate
@@ -2720,13 +3228,94 @@ class MemoryTx(StoreTx):
                     counts[tag] = counts.get(tag, 0) + 1
         return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:limit]
 
+    async def aggregate_fields(self, service: str, flt: SearchFilter, spec: AggregateSpec) -> FieldAggregate:
+        accounts = [
+            row
+            for row in self.state.identities.values()
+            if row.space_id == self.space.id and row.service == service and self._matches_search(row, flt)
+        ]
+
+        def raw_value(row: IdentityRow, field: FieldInfo) -> Any:
+            if field.namespace is None:
+                document = getattr(row, field.source)
+            else:
+                data = self.state.data.get((row.id, field.namespace))
+                document = data.data if data else {}
+            return document_value(document, field.path)
+
+        def summarize(
+            rows: list[IdentityRow], key: GroupKey = None, *, other: bool = False
+        ) -> AggregateGroup:
+            measures = []
+            for info, action in spec.measures:
+                raw = [value for row in rows if (value := raw_value(row, info)) is not None]
+                if action == "count":
+                    measures.append(measure_result(action, len(raw), len(raw), 0))
+                    continue
+                values = [value for item in raw if (value := typed_scalar(item, info.kind)) is not None]
+                result: MeasureValue | None = None
+                if values:
+                    if action in ("sum", "avg"):
+                        # Сохраняем точность numeric при сложении независимо от контекста приложения.
+                        with localcontext(
+                            prec=NUMERIC_INTEGER_DIGITS + NUMERIC_FRACTION_DIGITS + len(str(len(values)))
+                        ):
+                            result = sum(
+                                (value for value in values if isinstance(value, Decimal)), Decimal(0)
+                            )
+                    else:
+                        result = min(values) if action == "min" else max(values)
+                measures.append(measure_result(action, result, len(values), len(raw) - len(values)))
+            return AggregateGroup(key, len(rows), tuple(measures), other)
+
+        total = summarize(accounts)
+        group_by = spec.group_by
+        if group_by is None:
+            return FieldAggregate(total, ())
+        buckets: dict[GroupKey | Decimal, list[IdentityRow]] = defaultdict(list)
+        if isinstance(group_by, str):
+            for row in accounts:
+                buckets[getattr(row, SYSTEM_GROUP_COLUMNS[group_by])].append(row)
+        else:
+            choices = tuple(enum_group_choices(group_by))
+            for row in accounts:
+                value = raw_value(row, group_by)
+                key: GroupKey | Decimal
+                if group_by.kind == "enum":
+                    key = next(
+                        (
+                            index
+                            for index, choice in choices
+                            if value == choice and isinstance(value, bool) == isinstance(choice, bool)
+                        ),
+                        None,
+                    )
+                elif group_by.kind == "text":
+                    key = value if isinstance(value, str) else None
+                elif group_by.kind == "bool":
+                    key = value if isinstance(value, bool) else None
+                else:
+                    key = typed_scalar(value, group_by.kind)
+                buckets[key].append(row)
+
+        ranked = sorted(buckets, key=lambda key: (-len(buckets[key]), key is None, key))
+        kept, overflow = ranked[:GROUP_LIMIT], ranked[GROUP_LIMIT:]
+        if None in overflow:
+            overflow.remove(None)
+            overflow.append(kept.pop())
+            kept.append(None)
+        groups = [summarize(buckets[key], spec.group_key(key)) for key in kept]
+        if overflow:
+            groups.append(summarize([row for key in overflow for row in buckets[key]], other=True))
+        return FieldAggregate(total, tuple(groups))
+
     async def search_identities(
         self,
         flt: SearchFilter,
         *,
         limit: int,
         after: tuple[Any, UUID] | None,
-        count_limit: int | None,
+        count_limit: int | Literal["exact"] | None,
     ) -> tuple[list[IdentityRow], int | None]:
         rows = [
             row
@@ -2741,7 +3330,9 @@ class MemoryTx(StoreTx):
             reverse=flt.sort_desc,
         )
         rows = non_null + nulls
-        count = None if count_limit is None else min(len(rows), count_limit + 1)
+        count = None if count_limit is None else len(rows)
+        if isinstance(count_limit, int):
+            count = min(len(rows), count_limit + 1)
         if after is not None:
             after_value, after_id = after
             if after_value is None:
@@ -2760,25 +3351,16 @@ class MemoryTx(StoreTx):
                     ):
                         remaining.append(row)
                 rows = remaining
-        return rows[:limit], count
+        page = rows[:limit]
+        if flt.profile_sort is not None:
+            page = [replace(row, profile_sort_value=self._search_sort_value(row, flt)) for row in page]
+        return page, count
 
     def _search_sort_value(self, row: IdentityRow, flt: SearchFilter) -> Any:
-        if flt.sort_by.startswith("profile:"):
-            return profile_sort_text(row.profile.get(flt.sort_by.partition(":")[2]))
+        if flt.profile_sort is not None:
+            return flt.profile_sort.value(row.service, row.profile)
         if flt.sort_by == "eligible":
-            return int(
-                row.lifecycle == "ready"
-                and row.standing in {"good", "limited"}
-                and row.auth_state == "authenticated"
-                and (
-                    row.availability == "available"
-                    or (
-                        row.availability in {"paused", "cooling"}
-                        and row.availability_until is not None
-                        and row.availability_until <= self._now
-                    )
-                )
-            )
+            return int(self._search_is_eligible(row))
         if flt.sort_by == "leased":
             return int(bool(self._live(row.id)))
         if flt.sort_by == "last_leased_at":
@@ -2811,7 +3393,39 @@ class MemoryTx(StoreTx):
         for row in rows:
             identity_id = row.get("identity_id")
             if isinstance(identity_id, UUID) and self._own(identity_id):
-                self.state.lease_logs.append(deepcopy(row) | {"space_id": self.space.id})
+                entry = deepcopy(row) | {"space_id": self.space.id, "id": self.state.next_lease_log_id}
+                self.state.next_lease_log_id += 1
+                self.state.lease_logs.append(entry)
+
+    async def lease_log_page(
+        self,
+        lease_id: UUID,
+        *,
+        limit: int,
+        after: int | None,
+        min_level: int | None,
+        since: datetime | None,
+        until: datetime | None,
+    ) -> list[LeaseLogRow]:
+        rows = [
+            LeaseLogRow(
+                id=row["id"],
+                lease_id=row["lease_id"],
+                identity_id=row["identity_id"],
+                ts=row["ts"],
+                level=row["level"],
+                message=row["message"],
+                fields=deepcopy(row.get("fields") or {}),
+            )
+            for row in self.state.lease_logs
+            if row["lease_id"] == lease_id
+            and row["space_id"] == self.space.id
+            and (after is None or row["id"] > after)
+            and (min_level is None or row["level"] >= min_level)
+            and (since is None or row["ts"] >= since)
+            and (until is None or row["ts"] < until)
+        ]
+        return sorted(rows, key=lambda row: row.id)[:limit]
 
     async def regions_for(self, ids: Sequence[UUID]) -> dict[UUID, list[tuple[str, str, RegionState]]]:
         """I6.2: тот же пакетный контракт, что у PostgreSQL."""
@@ -3137,6 +3751,37 @@ class MemoryTx(StoreTx):
         rows.sort(key=lambda item: (item.acquired_at, item.lease_id), reverse=True)
         return [self._lease_read_row(row) for row in rows[:limit]]
 
+    async def lease_pool_rows(self, since: datetime) -> list[LeasePoolRow]:
+        groups: dict[tuple[str, str], list[LeaseHistoryRow]] = defaultdict(list)
+        for row in self.state.history.values():
+            identity = self._own(row.identity_id)
+            if identity is None or self.state.history_spaces.get(row.lease_id) != self.space.id:
+                continue
+            if row.acquired_at >= since or row.released_at is None or row.released_at >= since:
+                groups[row.pool, identity.service].append(row)
+        return [
+            LeasePoolRow(
+                pool=pool,
+                service=service,
+                active=sum(row.released_at is None for row in rows),
+                acquired=sum(row.acquired_at >= since for row in rows),
+                last_acquired_at=max(row.acquired_at for row in rows),
+            )
+            for (pool, service), rows in sorted(groups.items())
+        ]
+
+    async def update_space(self, *, title: str | None, timezone: str | None) -> tuple[SpaceRef, SpaceRef]:
+        before = self.state.spaces.get(self.space.slug)
+        if before is None or before.id != self.space.id:
+            raise NotFound("space", self.space.slug)
+        after = replace(
+            before,
+            title=before.title if title is None else title,
+            timezone=before.timezone if timezone is None else timezone,
+        )
+        self.state.spaces[self.space.slug] = after
+        return before, after
+
     async def identities_page(self, service: str, after: UUID | None, limit: int) -> list[IdentityRow]:
         rows = [
             row
@@ -3151,7 +3796,7 @@ class MemoryTx(StoreTx):
         identity_id: UUID,
         kind: str,
         hint: str,
-        context: StoredPayload,
+        context: dict[str, Any],
         expires_at: datetime | None,
     ) -> bool:
         if self._own(identity_id) is None or await self.open_challenge_of(identity_id) is not None:
@@ -3162,8 +3807,6 @@ class MemoryTx(StoreTx):
             kind,
             hint,
             context,
-            None,
-            None,
             None,
             self._now,
             expires_at,
@@ -3193,19 +3836,14 @@ class MemoryTx(StoreTx):
     async def answer_challenge(
         self,
         challenge_id: UUID,
-        nonce: bytes | None = None,
-        ciphertext: bytes | None = None,
-        *,
-        plaintext: str | None = None,
+        answer: str,
     ) -> bool:
         row = await self.get_challenge(challenge_id)
         if row is None or row.resolved_at is not None:
             return False
         self.state.challenges[challenge_id] = replace(
             row,
-            answer_nonce=nonce,
-            answer_ciphertext=ciphertext,
-            answer_payload=plaintext,
+            answer_payload=answer,
             answered_at=self._now,
         )
         return True
@@ -3214,9 +3852,7 @@ class MemoryTx(StoreTx):
         row = await self.get_challenge(challenge_id)
         if row is None or row.resolved_at is not None:
             return False
-        self.state.challenges[challenge_id] = replace(
-            row, resolved_at=self._now, answer_nonce=None, answer_ciphertext=None, answer_payload=None
-        )
+        self.state.challenges[challenge_id] = replace(row, resolved_at=self._now, answer_payload=None)
         return True
 
     async def expired_challenges(self, limit: int) -> list[ChallengeRow]:
@@ -3230,15 +3866,17 @@ class MemoryTx(StoreTx):
         ]
         return sorted(rows, key=lambda row: row.expires_at or self._now)[:limit]
 
-    async def get_credentials(self, identity_id: UUID) -> StoredPayload | None:
+    async def get_credentials(self, identity_id: UUID) -> dict[str, Any] | None:
         found = await self.get_credential(identity_id, "default", "default")
         return found[0] if found is not None else None
 
-    async def get_session(self, identity_id: UUID, slot: str) -> tuple[StoredPayload, str] | None:
+    async def get_session(self, identity_id: UUID, slot: str) -> tuple[dict[str, Any], str] | None:
         record = self._current_session(identity_id, slot) if self._own(identity_id) else None
         return (record.payload, record.status) if record is not None else None
 
-    async def get_session_record(self, identity_id: UUID, slot: str) -> tuple[StoredPayload, str, int] | None:
+    async def get_session_record(
+        self, identity_id: UUID, slot: str
+    ) -> tuple[dict[str, Any], str, int] | None:
         record = self._current_session(identity_id, slot) if self._own(identity_id) else None
         return (record.payload, record.status, record.revision) if record is not None else None
 
@@ -3298,7 +3936,7 @@ class MemoryTx(StoreTx):
         row = self.state.webhook_endpoints.get(endpoint_id)
         return row if row is not None and row.space_id == self.space.id else None
 
-    async def update_webhook_secret(self, endpoint_id: UUID, secret: StoredPayload) -> bool:
+    async def update_webhook_secret(self, endpoint_id: UUID, secret: dict[str, Any]) -> bool:
         row = await self.get_webhook_endpoint(endpoint_id)
         if row is None:
             return False
@@ -3455,7 +4093,7 @@ class MemoryTx(StoreTx):
         return NotificationChannelSecretRow(channel.id, deepcopy(channel.config), secret)
 
     async def update_notification_channel(
-        self, channel_id: UUID, values: dict[str, Any], secret: StoredPayload | None
+        self, channel_id: UUID, values: dict[str, Any], secret: dict[str, Any] | None
     ) -> bool:
         item = self.state.notification_channels.get(channel_id)
         if item is None:
@@ -3465,7 +4103,7 @@ class MemoryTx(StoreTx):
             return False
         self.state.notification_channels[channel_id] = (
             replace(channel, **values),
-            secret or old_secret,
+            old_secret if secret is None else secret,
             space_id,
         )
         return True
@@ -3714,17 +4352,11 @@ class MemoryTx(StoreTx):
             if item_run == run_id and item["state"] in {"pending", "running"}
         ]
         running = [item for item in open_items if item["state"] == "running"]
-        unreadable_keys = {
-            key
-            for key, item in self.state.import_items.items()
-            if key[0] == run_id and item.get("error_code") == UNREADABLE_IMPORT_ITEM
-        }
         terminal = None
         if run.cancel_requested_at is not None and not running:
             terminal = "cancelled"
         elif not open_items:
-            # нерасшифрованные записи — не «успех»: прогон failed, сами записи остаются (R2-S09)
-            terminal = "failed" if unreadable_keys else "succeeded"
+            terminal = "succeeded"
         row = replace(
             run,
             state=terminal or run.state,
@@ -3739,8 +4371,7 @@ class MemoryTx(StoreTx):
         )
         self.state.import_runs[run_id] = row
         if terminal:
-            keep = unreadable_keys if terminal == "failed" else set()
-            for key in [key for key in self.state.import_items if key[0] == run_id and key not in keep]:
+            for key in [key for key in self.state.import_items if key[0] == run_id]:
                 del self.state.import_items[key]
         return deepcopy(row)
 
@@ -4141,6 +4772,16 @@ class MemoryStore(Store):
         self._own_clock = True
         return clock
 
+    async def account_facet_counts(
+        self,
+        space: SpaceRef,
+        facets: FacetFilters,
+        *,
+        timeout_ms: int,
+    ) -> tuple[int, dict[str, dict[str, int]] | None]:
+        async with self._lock:
+            return MemoryTx(self, space, self.clock.now())._account_facet_counts(facets)
+
     @asynccontextmanager
     async def transaction(
         self, space: SpaceRef, *, session: Any | None = None, proxy_configuration: bool = False
@@ -4258,6 +4899,9 @@ class MemoryStore(Store):
             if idempotency_key is not None:
                 for row in self._state.runtime_services.values():
                     if row.idempotency_key == idempotency_key:
+                        if row.idempotency_fingerprint is None:
+                            row = replace(row, idempotency_fingerprint=fingerprint)
+                            self._state.runtime_services[row.name] = row
                         return deepcopy(row), False
             existing = self._state.runtime_services.get(definition.name)
             if existing is not None:
@@ -4286,6 +4930,27 @@ class MemoryStore(Store):
         async with self._lock:
             row = self._state.runtime_services.get(name)
             return deepcopy(row) if row is not None else None
+
+    async def get_service_view(self, service: str, owner: str | None) -> ServiceViewRow | None:
+        async with self._lock:
+            return deepcopy(self._state.service_views.get((service, owner)))
+
+    async def put_service_view(
+        self, service: str, owner: str | None, config: dict[str, Any], *, expected_revision: int, actor: str
+    ) -> ServiceViewRow:
+        async with self._lock:
+            if service not in self._state.services and service not in self._state.runtime_services:
+                raise NotFound("service", service)
+            current = self._state.service_views.get((service, owner))
+            if (current.revision if current is not None else 0) != expected_revision:
+                raise ConcurrentModification(
+                    "service_view", service if owner is None else f"{service}:{owner}"
+                )
+            row = ServiceViewRow(
+                service, owner, deepcopy(config), expected_revision + 1, actor, self.clock.now()
+            )
+            self._state.service_views[(service, owner)] = row
+            return deepcopy(row)
 
     async def list_service_definitions(
         self, *, template: str | None = None, enabled: bool | None = None
@@ -5052,22 +5717,41 @@ class MemoryStore(Store):
                 for rollup_key in rollup_keys:
                     del self._state.rollups[rollup_key]
                 result[name] = len(rollup_keys)
+            if "field_hours" in names:
+                cutoff = now - retention["field_hours"]
+                stale_hours = [key for key in self._state.field_hour_coverage if key[1] < cutoff]
+                for coverage_key in stale_hours:
+                    del self._state.field_hour_coverage[coverage_key]
+                for hour_key in [key for key in self._state.field_hours if key[3] < cutoff]:
+                    del self._state.field_hours[hour_key]
+                result["field_hours"] = len(stale_hours)
+            if "field_samples" in names:
+                cutoff = now - retention["field_samples"]
+                stale_samples = [key for key in self._state.field_sample_coverage if key[2] < cutoff]
+                for sample_coverage in stale_samples:
+                    del self._state.field_sample_coverage[sample_coverage]
+                for sample_key in [key for key in self._state.field_samples if key[4] < cutoff]:
+                    del self._state.field_samples[sample_key]
+                result["field_samples"] = len(stale_samples)
+            if "field_changes" in names:
+                cutoff = now - retention["field_changes"]
+                latest: dict[tuple[UUID, UUID, str], tuple[datetime, int]] = {}
+                for change in self._state.field_changes.values():
+                    field_key = (change.space_id, change.identity_id, change.field)
+                    position = (change.changed_at, change.id)
+                    latest[field_key] = max(latest.get(field_key, position), position)
+                # последняя строка поля остаётся: без неё неизвестен текущий остаток
+                stale = [
+                    change.id
+                    for change in self._state.field_changes.values()
+                    if change.changed_at < cutoff
+                    and (change.changed_at, change.id)
+                    != latest[(change.space_id, change.identity_id, change.field)]
+                ]
+                for change_id in stale:
+                    del self._state.field_changes[change_id]
+                result["field_changes"] = len(stale)
             return result
-
-    async def stale_proxy_fingerprints(
-        self, active_key_id: str, limit: int, after: UUID | None
-    ) -> list[tuple[str, ProxyRow]]:
-        async with self._lock:
-            spaces = {space.id: space.slug for space in self._state.spaces.values()}
-            rows = sorted(
-                (
-                    row
-                    for row in self._state.proxies.values()
-                    if row.fingerprint_key_id != active_key_id and (after is None or row.id > after)
-                ),
-                key=lambda row: row.id,
-            )
-            return [(spaces[row.space_id], row) for row in rows[:limit]]
 
     async def renew_leases(self, tokens: Sequence[UUID], ttl_seconds: float) -> dict[UUID, LeaseRenewal]:
         async with self._lock:
@@ -5211,262 +5895,6 @@ class MemoryStore(Store):
                 )
             return issues
 
-    def _rotation_views(self) -> dict[str, tuple[Any, Callable[[Any], bytes]]]:
-        state = self._state
-        return {
-            "credentials": (
-                _PayloadView(state.credentials, 0),
-                lambda key: credential_associated_data(key[0], key[1], key[2]),
-            ),
-            "sessions": (
-                _AttributePayloadView(state.sessions, "payload"),
-                lambda key: associated_data(
-                    "ih_sessions", state.sessions[key].identity_id, state.sessions[key].slot
-                ),
-            ),
-            "challenges": (
-                _AttributePayloadView(state.challenges, "context"),
-                lambda key: associated_data("ih_challenges", state.challenges[key].identity_id, str(key)),
-            ),
-            "verifications": (
-                _AttributePayloadView(state.verifications, "evidence", skip_none=True),
-                lambda key: associated_data("ih_verifications", key[0], key[1]),
-            ),
-            "proxies": (
-                _AttributePayloadView(state.proxies, "secret"),
-                lambda key: associated_data("ih_proxies", key),
-            ),
-            "webhooks": (
-                _AttributePayloadView(state.webhook_endpoints, "secret"),
-                lambda key: associated_data("ih_webhook_endpoints", key),
-            ),
-            "notification_channels": (
-                _PayloadView(state.notification_channels, 1),
-                lambda key: associated_data("ih_notification_channels", key),
-            ),
-            "profiles": (
-                state.profile_secrets,
-                lambda key: associated_data("ih_identities", key, "profile"),
-            ),
-            "import_items": (
-                _ItemPayloadView(state.import_items, "payload"),
-                lambda key: associated_data("ih_import_items", key[0], str(key[1])),
-            ),
-        }
-
-    async def rotate_key(
-        self, envelope: Any, *, table: str, limit: int, after: tuple[Any, ...] | None = None
-    ) -> RotationBatch:
-        active = envelope.active_key_id
-        size = max(1, limit)
-        async with self._lock:
-            view, aad = self._rotation_views()[table]
-            stale = sorted(
-                (
-                    (_rotation_cursor(key), key, payload)
-                    for key, payload in list(view.items())
-                    if isinstance(payload, EncryptedPayload) and payload.key_id != active
-                ),
-                key=lambda item: item[0],
-            )
-            page = [item for item in stale if after is None or item[0] > after][:size]
-            rotated = 0
-            unreadable: list[UnreadableSecret] = []
-            for cursor, key, payload in page:
-                try:
-                    view[key] = envelope.rewrap(payload, aad(key), upgrade=table != "challenges")
-                except DecryptionFailed:
-                    if table == "credentials":
-                        label = credential_label(*key)
-                    elif table == "sessions":
-                        record = self._state.sessions[key]
-                        label = f"{record.identity_id}/{record.slot}"
-                    else:
-                        label = "/".join(cursor)
-                    unreadable.append(UnreadableSecret(table, label))
-                    continue
-                rotated += 1
-        last = page[-1][0] if len(page) >= size else None
-        return RotationBatch(rotated, tuple(unreadable), last)
-
-    async def rekey_secret_value_fingerprints(
-        self,
-        envelope: Any,
-        fingerprints: Any,
-        *,
-        table: str,
-        limit: int,
-        after: tuple[Any, ...] | None = None,
-    ) -> RotationBatch:
-        if table not in {"credentials", "sessions"}:
-            raise ValidationFailed("value fingerprints exist only for credentials and sessions")
-        size = max(1, limit)
-        async with self._lock:
-            entries: list[tuple[tuple[str, ...], Any, StoredPayload, Any]]
-            if table == "credentials":
-                entries = [
-                    (_rotation_cursor(key), key, payload, row)
-                    for key, (payload, row) in self._state.credentials.items()
-                ]
-            else:
-                entries = [
-                    (_rotation_cursor(key), key, row.payload, row)
-                    for key, row in self._state.sessions.items()
-                ]
-            page = [entry for entry in sorted(entries) if after is None or entry[0] > after][:size]
-            updated = 0
-            unreadable: list[UnreadableSecret] = []
-            for _cursor, key, payload, row in page:
-                aad = (
-                    credential_associated_data(row.identity_id, row.kind, row.name)
-                    if table == "credentials"
-                    else associated_data("ih_sessions", row.identity_id, row.slot)
-                )
-                try:
-                    value = (
-                        payload.value
-                        if isinstance(payload, PlaintextPayload)
-                        else envelope.open_json(payload, aad)
-                    )
-                except DecryptionFailed:
-                    label = (
-                        credential_label(row.identity_id, row.kind, row.name)
-                        if table == "credentials"
-                        else f"{row.identity_id}/{row.slot}"
-                    )
-                    unreadable.append(UnreadableSecret(table, label))
-                    continue
-                canonical = json.dumps(
-                    pydantic_core.to_jsonable_python(value),
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                )
-                fingerprint = fingerprints.tag(canonical)
-                if row.value_fingerprint == fingerprint:
-                    continue
-                if table == "credentials":
-                    self._state.credentials[key] = (payload, replace(row, value_fingerprint=fingerprint))
-                else:
-                    self._state.sessions[key] = replace(row, value_fingerprint=fingerprint)
-                updated += 1
-        last = page[-1][0] if len(page) >= size else None
-        return RotationBatch(updated, tuple(unreadable), last)
-
-    async def inactive_key_usage(self, active: str) -> dict[str, dict[str, int]]:
-        usage: dict[str, dict[str, int]] = {}
-        async with self._lock:
-            for name, (view, _aad) in self._rotation_views().items():
-                counts: dict[str, int] = defaultdict(int)
-                for _key, payload in list(view.items()):
-                    if isinstance(payload, EncryptedPayload) and payload.key_id != active:
-                        counts[payload.key_id] += 1
-                if counts:
-                    usage[name] = dict(counts)
-        return usage
-
-    async def convert_secret_storage(
-        self,
-        envelope: Any,
-        *,
-        table: str,
-        to: str,
-        limit: int,
-        space: str | None = None,
-    ) -> SecretConversionBatch:
-        async with self._lock:
-            slug_by_space = {ref.id: ref.slug for ref in self._state.spaces.values()}
-            pending: list[tuple[Any, StoredPayload, str]] = []
-            view, aad_of = self._rotation_views()[table]
-            rows = sorted(view.items(), key=lambda item: _rotation_cursor(item[0]))
-            for key, payload in rows:
-                space_id = self._secret_space_id(table, key)
-                slug = slug_by_space[space_id]
-                if space is not None and slug != space:
-                    continue
-                if (to == "plaintext") != isinstance(payload, EncryptedPayload):
-                    continue
-                converted = self._converted_payload(envelope, payload, aad_of(key), to)
-                pending.append((key, converted, slug))
-                if len(pending) == limit:
-                    break
-            for key, payload, _slug in pending:
-                if table == "challenges":
-                    row = self._state.challenges[key]
-                    aad = aad_of(key)
-                    if isinstance(row.context, EncryptedPayload) and row.answer_ciphertext is not None:
-                        answer = envelope.open_sibling(
-                            row.context, aad, row.answer_nonce, row.answer_ciphertext, "answer"
-                        ).decode()
-                        row = replace(
-                            row,
-                            answer_nonce=None,
-                            answer_ciphertext=None,
-                            answer_payload=answer,
-                        )
-                    elif isinstance(row.context, PlaintextPayload) and row.answer_payload is not None:
-                        assert isinstance(payload, EncryptedPayload)
-                        nonce, ciphertext = envelope.seal_sibling(
-                            payload, aad, row.answer_payload.encode(), "answer"
-                        )
-                        row = replace(
-                            row,
-                            answer_nonce=nonce,
-                            answer_ciphertext=ciphertext,
-                            answer_payload=None,
-                        )
-                    self._state.challenges[key] = row
-                view[key] = payload
-            counts: dict[str, int] = defaultdict(int)
-            for _key, _payload, slug in pending:
-                counts[slug] += 1
-            return SecretConversionBatch(len(pending), dict(counts))
-
-    @staticmethod
-    def _converted_payload(envelope: Any, payload: StoredPayload, aad: bytes, to: str) -> StoredPayload:
-        if to == "plaintext":
-            assert isinstance(payload, EncryptedPayload)
-            value = envelope.open_json(payload, aad)
-            if not isinstance(value, dict):
-                raise ValidationFailed("секрет должен быть JSON-объектом")
-            return PlaintextPayload(value)
-        assert isinstance(payload, PlaintextPayload)
-        return cast(EncryptedPayload, envelope.seal(pydantic_core.to_json(payload.value), aad))
-
-    async def plaintext_secret_counts(self, *, space: str | None = None) -> dict[str, int]:
-        async with self._lock:
-            space_ids = {ref.id for ref in self._state.spaces.values() if space is None or ref.slug == space}
-            counts = {
-                table: sum(
-                    isinstance(payload, PlaintextPayload) and self._secret_space_id(table, key) in space_ids
-                    for key, payload in view.items()
-                )
-                for table, (view, _aad) in self._rotation_views().items()
-            }
-        return {name: count for name, count in counts.items() if count}
-
-    def _secret_space_id(self, table: str, key: Any) -> UUID:
-        state = self._state
-        if table == "credentials":
-            return state.identities[state.credentials[key][1].identity_id].space_id
-        if table == "sessions":
-            return state.identities[state.sessions[key].identity_id].space_id
-        if table == "challenges":
-            return state.identities[state.challenges[key].identity_id].space_id
-        if table == "verifications":
-            return state.identities[key[0]].space_id
-        if table == "proxies":
-            return state.proxies[key].space_id
-        if table == "webhooks":
-            return state.webhook_endpoints[key].space_id
-        if table == "notification_channels":
-            return state.notification_channels[key][2]
-        if table == "profiles":
-            return state.identities[key].space_id
-        if table == "import_items":
-            return state.import_runs[key[0]].space_id
-        raise ValidationFailed(f"unknown secret table: {table}")
-
     async def metrics_snapshot(self, slugs: frozenset[str] | None = None) -> MetricsSnapshot:
         async with self._lock:
             external_ids = [event.id for event, _, external in self._state.events if external]
@@ -5528,54 +5956,3 @@ class MemoryStore(Store):
                     "notifications": any(row.get("error") is not None for row in notification_rows),
                 },
             )
-
-
-def _rotation_cursor(key: Any) -> tuple[str, ...]:
-    """Первичный ключ записи как кортеж строк: порядок обхода и идентификатор в отчёте ротации."""
-    return tuple(str(part) for part in (key if isinstance(key, tuple) else (key,)))
-
-
-class _ItemPayloadView:
-    """Изменяемое представление payload внутри записей-словарей (элементы импорта)."""
-
-    def __init__(self, source: dict[Any, dict[str, Any]], field_name: str) -> None:
-        self.source = source
-        self.field_name = field_name
-
-    def items(self) -> list[tuple[Any, StoredPayload]]:
-        return [(key, row[self.field_name]) for key, row in self.source.items()]
-
-    def __setitem__(self, key: Any, value: StoredPayload) -> None:
-        self.source[key][self.field_name] = value
-
-
-class _PayloadView:
-    """Минимальное изменяемое отображение payload внутри tuple-записей для rotate_key."""
-
-    def __init__(self, source: dict[Any, tuple[Any, ...]], index: int) -> None:
-        self.source = source
-        self.index = index
-
-    def items(self) -> list[tuple[Any, StoredPayload]]:
-        return [(key, row[self.index]) for key, row in self.source.items()]
-
-    def __setitem__(self, key: Any, value: StoredPayload) -> None:
-        row = list(self.source[key])
-        row[self.index] = value
-        self.source[key] = tuple(row)
-
-
-class _AttributePayloadView:
-    """Изменяемое представление dataclass-поля с зашифрованным payload."""
-
-    def __init__(self, source: dict[Any, Any], attribute: str, *, skip_none: bool = False) -> None:
-        self.source = source
-        self.attribute = attribute
-        self.skip_none = skip_none
-
-    def items(self) -> list[tuple[Any, StoredPayload]]:
-        rows = [(key, getattr(row, self.attribute)) for key, row in self.source.items()]
-        return [(key, value) for key, value in rows if value is not None]
-
-    def __setitem__(self, key: Any, value: StoredPayload) -> None:
-        self.source[key] = replace(self.source[key], **{self.attribute: value})

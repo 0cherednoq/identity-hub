@@ -5,12 +5,12 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Collection
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
 
 from identity_hub._space import SpaceBase
-from identity_hub.errors import SpaceMismatch
+from identity_hub.errors import SpaceMismatch, ValidationFailed
 
 if TYPE_CHECKING:
     from identity_hub.hub import IdentityHub
@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 __all__ = [
     "FactorCount",
     "OverviewMixin",
+    "PoolActivity",
+    "PoolActivityItem",
     "PoolCapacity",
     "RequirementCount",
     "ServiceOverview",
@@ -110,15 +112,43 @@ class PoolCapacity:
     state: str
 
 
+@dataclass(frozen=True, slots=True)
+class PoolActivityItem:
+    """Пул по арендам: открытые сейчас, взятые за период и время последнего взятия."""
+
+    pool: str
+    service: str
+    active: int
+    acquired: int
+    last_acquired_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class PoolActivity:
+    """Пулы пространства, встреченные в живых арендах и в истории аренд с `since`."""
+
+    generated_at: datetime
+    since: datetime
+    pools: tuple[PoolActivityItem, ...]
+
+
+# предел периода списка пулов: как у отчётов аналитики (D-138)
+_MAX_POOL_PERIOD = timedelta(days=366)
+
+
 def _space_info(ref: SpaceRef) -> SpaceInfo:
     return SpaceInfo(ref.id, ref.slug, ref.title, ref.timezone)
 
 
 async def list_spaces(
-    hub: IdentityHub, allowed_spaces: Collection[str] | None = None
+    hub: IdentityHub, allowed_spaces: Collection[str] | None = None, *, literal_scope: bool = False
 ) -> tuple[SpaceInfo, ...]:
     """List spaces after applying the caller's authorization scope."""
-    allowed = None if allowed_spaces is None or "*" in allowed_spaces else frozenset(allowed_spaces)
+    allowed = (
+        None
+        if allowed_spaces is None or (not literal_scope and "*" in allowed_spaces)
+        else frozenset(allowed_spaces)
+    )
     refs = await hub._store.list_spaces(allowed)
     return tuple(_space_info(ref) for ref in refs)
 
@@ -128,11 +158,12 @@ async def spaces_matrix(
     allowed_spaces: Collection[str] | None = None,
     *,
     service: str | None = None,
+    literal_scope: bool = False,
 ) -> SpacesMatrix:
     """Build current overviews only for already-authorized spaces."""
     if service is not None:
         hub.service(service)
-    spaces = await list_spaces(hub, allowed_spaces)
+    spaces = await list_spaces(hub, allowed_spaces, literal_scope=literal_scope)
     overviews: list[SpaceOverview] = []
     for space in spaces:
         handle = hub.space(space.slug, space.title, space_id=space.id)
@@ -246,6 +277,23 @@ class OverviewMixin(SpaceBase):
             added_24h=total("added_24h"),
             added_7d=total("added_7d"),
             services=services,
+        )
+
+    async def _pool_activity(self, *, period: timedelta = timedelta(days=7)) -> PoolActivity:
+        """Pools seen in open leases and in lease history over ``period``."""
+        if not isinstance(period, timedelta) or not timedelta(0) < period <= _MAX_POOL_PERIOD:
+            raise ValidationFailed("period: больше нуля и не больше 366 дней")
+        async with self._tx(own=True) as tx:
+            now = await tx.now()
+            since = now - period
+            rows = await tx.lease_pool_rows(since)
+        return PoolActivity(
+            generated_at=now,
+            since=since,
+            pools=tuple(
+                PoolActivityItem(row.pool, row.service, row.active, row.acquired, row.last_acquired_at)
+                for row in rows
+            ),
         )
 
     async def _pool_capacity(self, pool: Pool) -> PoolCapacity:

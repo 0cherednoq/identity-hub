@@ -48,7 +48,6 @@ class BrowserCheckerTemplate:
 
 hub = IdentityHub(
     sessionmaker=sessions,
-    secrets=secrets,
     service_templates=[BrowserCheckerTemplate()],
 )
 await hub.start()
@@ -138,15 +137,16 @@ TELEGRAM = Service(
 | Поле | По умолчанию | Назначение |
 |---|---|---|
 | `name`, `title` | обязательны | Имя (идентификатор) и заголовок для админки |
-| `credentials` | пустая модель | Схема данных для входа: пароль, телефон, API-ключи. По умолчанию шифруется; режим хранения задаёт хаб. |
-| `session` | пустая модель | Схема сессии одного слота: токен, cookie, auth_key. По умолчанию шифруется; режим хранения задаёт хаб. |
+| `credentials` | пустая модель | Схема данных для входа: пароль, телефон, API-ключи. |
+| `session` | пустая модель | Схема сессии одного слота: токен, cookie, auth_key. |
 | `session_slots` | `{}` | Схемы отдельных слотов (`{"api": TokenSession}`); остальные слоты используют `session`. |
 | `session_auth_cookies` | `∅` | Имена cookie, по минимальному сроку которых автоматически задаётся `expires_at` у `BrowserSession`. |
-| `profile` | пустая модель | Персона аккаунта: имя, страна, пол, возраст. Хранится открыто (или частично шифруется). |
+| `profile` | пустая модель | Персона аккаунта: имя, страна, пол, возраст. Хранится открыто. |
 | `attributes` | пустая модель | Технические параметры: device_id, user-agent, версия приложения. Открыто. |
 | `filterable_profile` | `∅` | Поля профиля для фильтра пулов, включая вложенные пути (`country`, `fingerprint.browser`) |
 | `searchable_profile` | `∅` | Поля профиля, попадающие в полнотекстовый поиск |
-| `profile_encrypted` | `False` | Шифровать профиль; открытыми остаются только `filterable_profile` |
+| `login_field` | `None` | Имя поля схемы credentials для логина в списке доступов |
+| `password_field` | `None` | Имя поля схемы credentials для пароля в списке доступов |
 | `operations` | `{}` | Виды операций и их правила допуска и квоты → [лимиты](08-limits.md) |
 | `throttles` | `{}` | Именованные GCRA-лимиты частоты запросов → [лимиты](08-limits.md#троттлинг-частоты) |
 | `max_holders` | `1` | Сколько воркеров могут держать аккаунт одновременно: `None` (без лимита) или `N` — для платформ, где сессией пользуются несколько процессов (обычный случай); `1` — где сессия живёт в одном месте, как в Telegram. Умолчание `1` — безопасное, а не рекомендуемое → [аренда](07-leases.md#несколько-держателей-одного-аккаунта) |
@@ -159,15 +159,11 @@ TELEGRAM = Service(
 | `verifications`, `tiers` | `()` | Факторы и уровни верификации → [верификация](06-verification.md) |
 | `quarantine_threshold` | `5.0` | Порог `error_score` для автоматического карантина |
 | `importers` | `()` | Ваши читатели файлов для `imports.run_files` |
+| `sources` | `()` | Источники аккаунтов для `imports.read_source`. Именованный параметр |
 | `default_accept` | `None` | Политика проверки новых импортированных аккаунтов через `hub.workers.acceptance` |
 | `disable_rejected_credentials` | `False` | Сразу переводить отмеченную адаптером отклонённую пару credentials в `disabled` |
 
 Пустая модель запрещает лишние поля: если сервис не объявил `session`, передать сессию нельзя.
-
-Формат хранения выбирается на уровне процесса, не сервиса:
-`IdentityHub(..., secret_storage="encrypted" | "plaintext")`. Значение по умолчанию —
-`plaintext`; смешанная база читается независимо от настройки процесса. Подробности, SQL и
-перевод существующих строк — в разделе [Секреты](03-accounts.md#секреты).
 
 Разные виды авторизации одного аккаунта можно типизировать независимо:
 
@@ -182,6 +178,77 @@ service = Service(
 
 `default` в этом примере проверяется как `BrowserSession`, `api` — как `TokenSession`; любой
 необъявленный слот сохраняет совместимое прежнее поведение и использует общую `session`.
+
+## Каталог полей и данные сервиса
+
+`Service.data` сопоставляет имя неймспейса с Pydantic-моделью или с `DataNamespace(model, version=...)`.
+Краткая форма с моделью использует версию 1.
+
+```python
+from typing import Annotated
+
+from pydantic import BaseModel
+
+from identity_hub import DataField, DataNamespace, Service
+
+
+class Wallet(BaseModel):
+    coins: Annotated[int, DataField("Монетки", unit="шт.", aggregate={"sum"}, history=True)]
+
+
+farm = Service(name="farm", title="Ферма", data={"farm.wallet": DataNamespace(Wallet, version=2)})
+```
+
+`Service.fields` строится при создании сервиса и включает системные поля, профиль, атрибуты и
+объявленные данные. `DataField` задаёт подпись, единицу, описание, агрегаты и признак истории.
+Подпись без `DataField` берётся из `Field(title=...)` или из имени поля.
+Каталог ищет поле по полному ключу, например `data.farm.wallet.coins`. Путь внутри документа
+хранится отдельно.
+
+Схемы credentials, сессий, профиля, атрибутов и `Service.data` поддерживают поля `bytes` и
+`Base64Bytes`. При чтении из Python API такие поля возвращают байты. Для `Base64Bytes` на входе
+действуют правила Pydantic: поле принимает закодированное значение. Хранимый JSON представляет байты
+объектом вида `{"$identity_hub.base64": "AP/+"}` со стандартным Base64. Эта форма объекта зарезервирована
+для двоичных значений. Каталог показывает такие поля как `binary` без фильтрации и сортировки.
+Размер считается по хранимому JSON с учётом Base64: до 512 KiB для секретов и до 64 KiB для профиля,
+атрибутов и данных. Для больших файлов в схеме можно хранить ссылку.
+
+### Итоги по полям
+
+```python
+from identity_hub import Measure
+
+result = await space.fields.aggregate(
+    "farm",
+    measures=(Measure("data.farm.wallet.coins", "sum"),),
+    group_by="standing",
+    query="tag:daily",
+)
+print(result.total.accounts, result.total.measures[0].value)
+```
+
+Передайте строку поиска или `SearchQuery` в `query` и те же `AccountSearchOptions` в `options`,
+что и для списка аккаунтов. Условия действуют на один сервис, заданный первым аргументом.
+Противоречащий ему фильтр `service:` оставляет выборку пустой.
+
+Числовые поля из профиля, атрибутов и объявленных данных поддерживают `sum`, `avg`, `min` и `max`,
+если операция указана в `DataField(aggregate=...)`. Для дат и времени так же доступны `min` и `max`.
+`count` доступен для любого поля этих источников и считает все значения, отличные от `NULL`.
+Числовые итоги возвращаются как `Decimal`, среднее округляется до 34 значащих цифр по правилу
+half-even. Даты возвращаются как `date`, время как `datetime` в UTC, при отсутствии смещения
+в хранимом значении используется UTC.
+
+У каждой меры `with_value` содержит число прочитанных значений, `invalid` — число непустых
+значений, которые не удалось прочитать в нужном типе. Для `count` значение `invalid` всегда равно
+нулю. При отсутствии значений `count` равен нулю, остальные меры возвращают `None`.
+
+Группировать можно по `lifecycle`, `standing`, `auth`, `availability`, `service` и полям каталога
+типов `enum`, `text`, `bool`, `integer`, `date` из профиля, атрибутов и объявленных данных.
+Пропущенные, пустые (`NULL`) и битые ключи попадают в группу с `key=None` и `other=False`.
+Среди максимум 50 отдельных групп для неё резервируется место. Группы идут по убыванию числа
+аккаунтов, при равенстве — по ключу (для `enum` по порядку объявления, `None` в конце).
+Последняя группа «прочие» имеет `key=None` и `other=True`, если остались группы за пределом 50.
+Без `group_by` список групп пуст. Один запрос может использовать до пяти неймспейсов.
 
 ## Стандартные форматы
 
@@ -207,8 +274,7 @@ SHOP = Service(
 `session_auth_cookies` применяется при регистрации, импорте, `lease.save_session()` и
 `secrets.replace_session()`. Если передан свой `expires_at`, он имеет приоритет. Сессионная
 auth-cookie или отсутствие подходящих cookie оставляет срок пустым. Вложенный фильтр задаётся
-так: `pool.lease(profile={"fingerprint.browser": "chrome"})`. Для `profile_encrypted=True`
-используйте плоское открытое поле: частичное раскрытие вложенной модели не поддерживается.
+так: `pool.lease(profile={"fingerprint.browser": "chrome"})`.
 
 | Модель и формат | Выгрузка / загрузка | Явные потери |
 |---|---|---|
@@ -330,10 +396,50 @@ TELEGRAM = Service(
 Подробно: [вход](05-login.md), [пробы](04-states.md#синхронизация-статусов-с-платформой),
 [классификатор ошибок](08-limits.md#классификатор-ошибок).
 
+## Источники аккаунтов
+
+`Service.sources` перечисляет способы прочитать аккаунты. Источник реализует `AccountSource`:
+`title` — название в интерфейсе, `accepts` — подсказки выбора файла (например, `(".zip",)`),
+`options` — схема Pydantic для параметров или `None`. Метод `read(upload, options)` асинхронно
+отдаёт `ImportRecord` и `ImportProblem`. `Upload.files` хранит пути с исходными именами,
+в том числе путь к целому архиву. Пустой кортеж подходит для источника, которому достаточно
+параметров. Последним в списке появляется источник «Файлы», если объявлены `Service.importers`.
+Его подсказки форматов пусты, потому что прежний интерфейс определяет поддержку по самому пути.
+
+Тяжёлую синхронную работу источник передаёт в `await run_source_sync(функция, *аргументы)`.
+Этот вызов выполняет один шаг в рабочем потоке. Для постепенной выдачи записей выполняйте
+отдельный шаг на запись или файл. После отмены уже начавшийся синхронный шаг может закончиться
+в потоке, поэтому открывайте ресурсы для такого шага внутри рабочей функции.
+
+```python
+from collections.abc import AsyncIterator
+
+from pydantic import BaseModel
+
+from identity_hub import ImportRecord, Service, Upload
+
+
+class Selection(BaseModel):
+    ref: str
+
+
+class ExampleSource:
+    title = "Один аккаунт"
+    accepts = ()
+    options = Selection
+
+    async def read(self, upload: Upload, options: BaseModel | None) -> AsyncIterator[ImportRecord]:
+        assert isinstance(options, Selection)
+        yield ImportRecord(external_ref=options.ref)
+
+
+example = Service(name="example", title="Example", sources=(ExampleSource(),))
+```
+
 ## Регистрация в хабе и изменение сервиса
 
 ```python
-hub = IdentityHub(sessionmaker=sessions, secrets=EnvSecretsProvider(), services=[TELEGRAM, MAIL])
+hub = IdentityHub(sessionmaker=sessions, services=[TELEGRAM, MAIL])
 await hub.start()   # upsert имён сервисов в БД — вызвать до первой регистрации аккаунта
 ```
 

@@ -18,11 +18,10 @@ from identity_hub.errors import (
     IdentityHubError,
     NotFound,
     SchemaIncompatible,
-    SecretConfigurationError,
     StorageError,
     ValidationFailed,
 )
-from identity_hub.events import EventDraft, scrub
+from identity_hub.events import EventDraft, event_data
 from identity_hub.store.base import IdentityRow, SpaceRef, StoreTx
 
 if TYPE_CHECKING:
@@ -41,7 +40,7 @@ _REF_FIELDS = ("external_ref", "normalized_ref", "labels")
 
 
 # ошибки, которые не относятся к одной сущности пачки: они отменяют пачку целиком (D-224)
-_BATCH_FATAL = (DatabaseBusy, StorageError, SchemaIncompatible, SecretConfigurationError)
+_BATCH_FATAL = (DatabaseBusy, StorageError, SchemaIncompatible)
 
 
 def _batch_order(key: Any) -> Any:
@@ -97,7 +96,7 @@ class SpaceBase:
         Проверка — первая блокировка транзакции (`lock_identity_revision`, `FOR UPDATE` строки
         identity): параллельная команда с той же ревизией ждёт коммита и получает
         `RevisionConflict`. Её повторяет каждая транзакция команды, в том числе вспомогательные
-        чтения до шифрования: ревизия между ними не меняется, а конфликт виден раньше. Своя
+        чтения до подготовки данных: ревизия между ними не меняется, а конфликт виден раньше. Своя
         транзакция (`own=True`) при `using(session)` проверку не делает: строку может держать
         транзакция пользователя. Команда, которая пишет в своей транзакции, вызывает
         `_check_expected` сама.
@@ -210,8 +209,7 @@ class SpaceBase:
 
     async def _emit(self, tx: StoreTx, *drafts: EventDraft) -> list[UUID]:
         """Записать события в транзакции операции; данные очищаются от секретов (S-8)."""
-        strict = self.hub.strict_events
-        clean = [replace(d, data=scrub(d.data, strict=strict)) for d in drafts]
+        clean = [replace(d, data=event_data(d.data)) for d in drafts]
         if self.hub.redact_refs_in_events:
             clean = [replace(d, data=_without_refs(d.data)) for d in clean]
         for draft in clean:

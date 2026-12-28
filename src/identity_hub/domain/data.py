@@ -12,6 +12,7 @@ import pydantic_core
 from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
 
+from identity_hub.domain.payloads import model_from_payload
 from identity_hub.errors import ValidationFailed
 from identity_hub.service import Service
 
@@ -23,7 +24,6 @@ __all__ = [
     "json_depth",
     "normalize_tag",
     "short_id",
-    "split_profile",
     "validate_json_payload",
     "validate_labels",
     "validate_model",
@@ -106,32 +106,21 @@ def validate_tags(tags: Iterable[str]) -> list[str]:
     return sorted({normalize_tag(t) for t in raw})
 
 
-def validate_model(schema: type[BaseModel], data: Mapping[str, Any] | BaseModel, what: str) -> BaseModel:
+def validate_model(
+    schema: type[BaseModel], data: Mapping[str, Any] | BaseModel, what: str, *, stored: bool = False
+) -> BaseModel:
     """Проверка данных схемой сервиса до обращения к БД (FR-2.4, FR-3.1, FR-3.2)."""
     if isinstance(data, schema):
         return data
-    raw = data.model_dump() if isinstance(data, BaseModel) else data
+    raw = data.model_dump(round_trip=True) if isinstance(data, BaseModel) else data
     try:
-        return schema.model_validate(raw)
+        return model_from_payload(schema, raw) if stored else schema.model_validate(raw)
     except PydanticValidationError as exc:
         errors = [f"{what}.{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()]
         # в сообщении — имена полей без значений: по нему чинят файл импорта (R2-F24)
         fields = list(dict.fromkeys(f"{what}.{'.'.join(map(str, e['loc']))}" for e in exc.errors()))
         shown = ", ".join(fields[:5]) + ("…" if len(fields) > 5 else "")
         raise ValidationFailed(f"{what} не соответствует схеме {schema.__name__}: {shown}", errors) from None
-
-
-def split_profile(service: Service, profile: BaseModel) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Профиль → (открытая часть в ih_identities.profile, шифруемая часть или None).
-
-    При `profile_encrypted` открыты только фильтруемые поля (FR-3.2).
-    """
-    data = profile.model_dump(mode="json", exclude_none=True)
-    if not service.profile_encrypted:
-        return data, None
-    open_part = {k: v for k, v in data.items() if k in service.filterable_profile}
-    secret = {k: v for k, v in data.items() if k not in service.filterable_profile}
-    return open_part, secret
 
 
 def short_id(identity_id: UUID) -> str:
@@ -153,11 +142,10 @@ def build_search_text(
     del identity_id
     parts: list[str] = [external_ref]
     searchable = service.searchable_profile
-    if service.profile_encrypted:
-        searchable = searchable & service.filterable_profile
     for field_name in sorted(searchable):
         value = profile.get(field_name)
-        if value not in (None, ""):
+        field = service.fields.get(f"profile.{field_name}")
+        if value not in (None, "") and (field is None or field.kind != "binary"):
             parts.append(str(value))
     for key in sorted(labels):
         parts.append(f"{key}:{_label_text(labels[key])}")

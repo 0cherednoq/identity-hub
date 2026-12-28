@@ -19,7 +19,6 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from identity_hub.crypto.envelope import EncryptedPayload
 from identity_hub.domain.idempotency import fingerprint, namespace
 from identity_hub.domain.regions import RegionState
 from identity_hub.errors import IdempotencyConflict
@@ -155,7 +154,7 @@ class StoreConformanceSuite:
         self, store_under_test: Store, conformance_space: SpaceRef
     ) -> None:
         row = _identity()
-        payload = EncryptedPayload("k", b"dek", b"nonce", b"cipher")
+        payload = {"value": "test"}
         async with _tx(store_under_test, conformance_space) as transaction:
             assert await transaction.insert_identity(row)
             stored = await transaction.get_identity(row.id)

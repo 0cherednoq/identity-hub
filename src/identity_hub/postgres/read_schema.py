@@ -5,7 +5,7 @@
 таблиц `ih_*`: физические ORM-модели остаются приватными и могут меняться, а read-схема
 версионируется отдельно (`READ_SCHEMA_VERSION`).
 
-В схеме нет секретных и служебных колонок: шифротекстов, ключей и nonce, token аренды,
+В схеме нет секретных и служебных колонок: значений доступов, token аренды,
 fingerprint прокси, fencing, ключей идемпотентности, версий оптимистической блокировки и
 отложенных наблюдений. У `credentials` и `sessions` это значит: только метаданные записи — вид,
 имя, открытая часть, жизненный цикл, срок и исход последней проверки. Публичные имена совпадают
@@ -164,6 +164,11 @@ READ_TABLES: Mapping[str, tuple[str, Mapping[str, str]]] = {
             "checked_at": "checked_at",
             "pinned_until": "pinned_until",
             "max_identities": "max_identities",
+            "kind": "kind",
+            "country": "country",
+            "country_source": "country_source",
+            "down_since": "down_since",
+            "resting_until": "resting_until",
             "bound_count": "bound_count",
             "reserved_count": "reserved_count",
             "draining_count": "draining_count",
@@ -191,6 +196,12 @@ READ_TABLES: Mapping[str, tuple[str, Mapping[str, str]]] = {
             "space_id": "space_id",
             "name": "name",
             "capacity_accounting": "capacity_accounting",
+            "title": "title",
+            "access": "access",
+            "provider_url": "provider_url",
+            "default_kind": "default_kind",
+            "created_at": "created_at",
+            "updated_at": "updated_at",
             "revision": "revision",
         },
     ),
@@ -257,6 +268,28 @@ READ_TABLES: Mapping[str, tuple[str, Mapping[str, str]]] = {
             "created_at": "created_at",
         },
     ),
+    # журнал полей с history=True: свои графики и итоги приложения; числовые строки переживают
+    # удаление аккаунта, поэтому join с identities — внешний
+    "field_changes": (
+        "ih_field_changes",
+        {
+            "id": "id",
+            "space_id": "space_id",
+            "service": "service",
+            "identity_id": "identity_id",
+            "field": "field",
+            "changed_at": "changed_at",
+            "kind": "kind",
+            "old_num": "old_num",
+            "new_num": "new_num",
+            "delta": "delta",
+            "old_text": "old_text",
+            "new_text": "new_text",
+            "actor": "actor",
+            "lease_id": "lease_id",
+            "reason": "reason",
+        },
+    ),
 }
 
 
@@ -302,6 +335,7 @@ class ReadSchema:
         self.identity_links: Table = built["identity_links"]
         self.credentials: Table = built["credentials"]
         self.sessions: Table = built["sessions"]
+        self.field_changes: Table = built["field_changes"]
 
     def __repr__(self) -> str:
         return f"ReadSchema(version={self.version}, db_schema={self.db_schema!r})"

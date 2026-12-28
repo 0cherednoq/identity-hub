@@ -16,7 +16,6 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
-from identity_hub.crypto import StaticSecretsProvider
 from identity_hub.hub import IdentityHub, SpaceHandle
 
 # учёт вызовов методов Store при полном прогоне (F5.3b): IH_STORE_COVERAGE=1
@@ -92,9 +91,6 @@ async def db(prepared_db: AsyncEngine) -> AsyncIterator[AsyncEngine]:
     yield prepared_db
 
 
-TEST_KEYS = {"k1": b"\x11" * 32, "k2": b"\x22" * 32}
-
-
 @pytest.fixture
 def sessionmaker(db: AsyncEngine) -> async_sessionmaker[AsyncSession]:
     return async_sessionmaker(db, expire_on_commit=False)
@@ -106,11 +102,8 @@ async def hub(sessionmaker: async_sessionmaker[AsyncSession]) -> IdentityHub:
 
     instance = IdentityHub(
         sessionmaker,
-        StaticSecretsProvider(TEST_KEYS, "k1"),
-        [FAKE_TG, FAKE_EXCHANGE],
+        services=[FAKE_TG, FAKE_EXCHANGE],
         admin_base_url="https://admin.test",
-        strict_events=True,
-        secret_storage="encrypted",
     )
     await instance.start()
     return instance

@@ -2,19 +2,16 @@
 
 from __future__ import annotations
 
-import json
+import warnings
 import weakref
 from collections import Counter
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Self, overload
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-
-import pydantic_core
-from pydantic import BaseModel
 
 from identity_hub._space import SpaceBase, logger
 from identity_hub.acceptance import AcceptanceWorker
@@ -23,6 +20,7 @@ from identity_hub.api.admin import Admin
 from identity_hub.api.analytics import Analytics
 from identity_hub.api.auth import Auth
 from identity_hub.api.data import IdentityData
+from identity_hub.api.fields import Fields
 from identity_hub.api.identities import Identities
 from identity_hub.api.imports import Imports
 from identity_hub.api.links import IdentityLinks
@@ -34,9 +32,6 @@ from identity_hub.api.sync import Sync
 from identity_hub.api.verifications import Verifications
 from identity_hub.auth import LoginMixin
 from identity_hub.clock import Clock, SystemClock
-from identity_hub.crypto import Envelope, PlaintextPayload, StoredPayload, reveal
-from identity_hub.crypto.envelope import MAX_SECRET_BYTES
-from identity_hub.crypto.fingerprint import FingerprintKeyring
 from identity_hub.dispatch.dispatcher import Dispatcher
 from identity_hub.dispatch.notifications import NotificationDispatcher, TelegramTransport
 from identity_hub.dispatch.webhooks import WebhookDispatcher, WebhookPolicy
@@ -53,6 +48,7 @@ from identity_hub.errors import (
     describe_error,
 )
 from identity_hub.events import EventDraft
+from identity_hub.field_totals import FieldTotals
 from identity_hub.heartbeat import HeartbeatBatcher
 from identity_hub.identities import IdentitiesMixin
 from identity_hub.identity_data import IdentityDataMixin
@@ -68,10 +64,11 @@ from identity_hub.metrics import (
     RollupMetricsBuffer,
 )
 from identity_hub.pool import PoolsMixin
-from identity_hub.protocols import SecretsProvider, TCreds, TSession
+from identity_hub.protocols import TCreds, TSession
 from identity_hub.provider_worker import ProviderOperationsWorker
 from identity_hub.proxies import ProxiesMixin, ProxyHealthPolicy
 from identity_hub.proxy_recovery import ProxyRecovery
+from identity_hub.read.access import AccessMixin
 from identity_hub.read.admin_state import AdminStateMixin
 from identity_hub.read.analytics import AnalyticsMixin
 from identity_hub.read.background import BackgroundSnapshot
@@ -94,6 +91,7 @@ from identity_hub.service_definitions import (
     ServiceTemplate,
     validate_template,
 )
+from identity_hub.service_views import ServiceViews
 from identity_hub.snapshots import StateSnapshots
 from identity_hub.state import StateMixin
 from identity_hub.store.base import ServiceRow, SpaceRef, Store
@@ -106,11 +104,13 @@ if TYPE_CHECKING:
 
     from identity_hub.lease import Lease
     from identity_hub.postgres.read_schema import ReadSchema
+    from identity_hub.proxy_rules import SavedProxyRules
     from identity_hub.read.overview import SpaceInfo, SpacesMatrix
 
 __all__ = ["IdentityHub", "Retention", "SpaceBase", "SpaceHandle", "Spaces"]
 
-PLAINTEXT_SECRET_WARNING = "секреты хранятся открытыми"
+# длина `ih_spaces.title`
+_MAX_SPACE_TITLE = 200
 
 
 @dataclass(frozen=True)
@@ -130,15 +130,18 @@ class Retention:
     state_snapshots: timedelta = timedelta(days=365)
     metric_batches: timedelta = timedelta(days=7)  # квитанции записи метрик (защита от повтора пачки)
     closed_challenges: timedelta = timedelta(days=30)  # закрытые вопросы платформы
+    field_changes: timedelta = timedelta(days=365)  # журнал полей; последняя строка поля остаётся
+    field_hours: timedelta = timedelta(days=730)  # приросты полей по часам
+    field_samples: timedelta = timedelta(days=730)  # срезы остатков полей на начало часа
 
 
 class IdentityHub:
-    """Один на приложение (Dishka `Scope.APP`): хранилище, шифрование, реестр сервисов."""
+    """Один на приложение (Dishka `Scope.APP`): хранилище, реестр сервисов."""
 
     def __init__(
         self,
         sessionmaker: async_sessionmaker[AsyncSession] | None = None,
-        secrets: SecretsProvider | None = None,
+        secrets: object = None,
         services: Iterable[Service[Any, Any]] = (),
         *,
         service_templates: Iterable[ServiceTemplate] = (),
@@ -146,7 +149,7 @@ class IdentityHub:
         retention: Retention | None = None,
         db_schema: str | None = None,
         clock: Clock | None = None,
-        strict_events: bool = False,
+        strict_events: bool | None = None,
         redact_refs_in_events: bool = False,
         store: Store | None = None,
         proxy_health: ProxyHealthPolicy | None = None,
@@ -158,15 +161,23 @@ class IdentityHub:
         metrics: MetricsHook | None = None,
         timezone: str = "UTC",
         migrate: str = "check",
-        secret_storage: str = "plaintext",
+        secret_storage: str | None = None,
     ) -> None:
         if migrate not in ("check", "auto", "off"):
             raise ValidationFailed("migrate: check, auto или off")
         if migrate == "auto" and store is not None:
             raise ValidationFailed("migrate='auto' работает только с PostgreSQL (sessionmaker), не со store")
-        if secret_storage not in ("encrypted", "plaintext"):
-            raise ValidationFailed("secret_storage: encrypted или plaintext")
-        self._secret_storage = secret_storage
+        if secret_storage not in (None, "plaintext"):
+            raise ValidationFailed(
+                "шифрование удалено; уберите secret_storage и переведите базу на версии 1.x"
+            )
+        for option, value in (
+            ("secrets", secrets),
+            ("secret_storage", secret_storage),
+            ("strict_events", strict_events),
+        ):
+            if value is not None:
+                warnings.warn(f"{option} устарел; уберите этот параметр", DeprecationWarning, stacklevel=2)
         self._migrate = migrate
         if store is None:
             if sessionmaker is None:
@@ -174,14 +185,7 @@ class IdentityHub:
             from identity_hub.postgres.store import PgStore
 
             store = PgStore(sessionmaker, db_schema=db_schema)
-        if secrets is None:
-            raise ValidationFailed(
-                "нужен SecretsProvider (мастер-ключи): создайте ключ командой `identity-hub keygen`, "
-                "сохраните его в IDENTITY_HUB_KEK и передайте secrets=EnvSecretsProvider()"
-            )
         self._store = store
-        self._envelope = Envelope(secrets)
-        self._fingerprints = FingerprintKeyring(secrets)  # ключи отпечатков, не KEK (IMP-04, D-207)
         self._heartbeats = HeartbeatBatcher(store)  # пакетный heartbeat аренд процесса (IMP-02, D-211)
         # живые аренды этого процесса по lease_id: отзыв будит их heartbeat сразу (D-213)
         self._live_leases: weakref.WeakValueDictionary[UUID, Lease[Any, Any]] = weakref.WeakValueDictionary()
@@ -232,8 +236,9 @@ class IdentityHub:
         self.dispatcher.add_pump(self._rollups.run_due)
         self._state_snapshots = StateSnapshots(self)
         self.dispatcher.add_pump(self._state_snapshots.run_due)
+        self._field_totals = FieldTotals(self)
+        self.dispatcher.add_pump(self._field_totals.run_due)
         self.events = self.dispatcher  # hub.events.subscribe(name, fn, types=...) — ТЗ §11
-        self.strict_events = strict_events  # SecretLeak вместо вырезания секретов в событиях
         # external_ref и labels (телефон, email) не уходят в события и вебхуки (D-152)
         self.redact_refs_in_events = redact_refs_in_events
         self.db_schema = db_schema
@@ -246,58 +251,15 @@ class IdentityHub:
         for template in service_templates:
             self.register_service_template(template)
         self._runtime_service_revisions: dict[str, int] = {}
+        self._proxy_rules_cache: dict[str, tuple[float, SavedProxyRules]] = {}
         self.service_definitions = ServiceDefinitions(self)
+        self.views = ServiceViews(self)  # сохранённые виды списка аккаунтов (D-386)
         self._spaces: dict[str, SpaceRef] = {}
         self._lease_losses: Counter[tuple[str, str]] = Counter()
         self._closed = False
         # когда пул последний раз сообщал proxy.pool.exhausted (монотонные часы, R1-12)
         self._proxy_exhausted_at: dict[tuple[str, str, str], float] = {}
         self._proxy_recovery = ProxyRecovery(self)
-
-    def _seal_stored_model(self, model: BaseModel | Mapping[str, Any], aad: bytes) -> StoredPayload:
-        """Подготовить любой секрет (credentials/session/proxy/profile/…) в выбранном формате (D-323)."""
-        if self._secret_storage == "encrypted":
-            return self._envelope.seal_model(model, aad)
-        encoded = pydantic_core.to_json(reveal(model))
-        if len(encoded) > MAX_SECRET_BYTES:
-            raise ValidationFailed(f"секрет больше {MAX_SECRET_BYTES // 1024} KiB")
-        value = pydantic_core.from_json(encoded)
-        if not isinstance(value, dict):
-            raise ValidationFailed("секрет должен быть JSON-объектом")
-        return PlaintextPayload(value)
-
-    def _open_stored_model[M: BaseModel](self, schema: type[M], payload: StoredPayload, aad: bytes) -> M:
-        """Прочитать строку независимо от текущего режима хаба (смешанная база допустима)."""
-        if isinstance(payload, PlaintextPayload):
-            return schema.model_validate(payload.value)
-        return self._envelope.open_model(schema, payload, aad)
-
-    def _seal_stored_json(self, value: Any, aad: bytes) -> StoredPayload:
-        """То же для сырого JSON-объекта (стейджинг импорта): без схемы модели (D-323)."""
-        if self._secret_storage == "encrypted":
-            return self._envelope.seal(pydantic_core.to_json(value), aad)
-        if len(pydantic_core.to_json(value)) > MAX_SECRET_BYTES:
-            raise ValidationFailed(f"секрет больше {MAX_SECRET_BYTES // 1024} KiB")
-        if not isinstance(value, dict):
-            raise ValidationFailed("секрет должен быть JSON-объектом")
-        return PlaintextPayload(value)
-
-    def _open_stored_json(self, payload: StoredPayload, aad: bytes) -> Any:
-        if isinstance(payload, PlaintextPayload):
-            return payload.value
-        return self._envelope.open_json(payload, aad)
-
-    def _value_fingerprint(self, model: BaseModel | Mapping[str, Any]) -> str:
-        """HMAC канонического JSON значения credentials/session; наружу не возвращается."""
-        value = pydantic_core.to_jsonable_python(reveal(model))
-        canonical = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        return self._fingerprints.tag(canonical)
-
-    def _value_fingerprint_tags(self, model: BaseModel | Mapping[str, Any]) -> set[str]:
-        """Теги значения всеми ключами кольца — для дедупликации во время ротации."""
-        value = pydantic_core.to_jsonable_python(reveal(model))
-        canonical = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        return set(self._fingerprints.tags(canonical).values())
 
     # --------------------------------------------------------- сервисы
 
@@ -370,6 +332,9 @@ class IdentityHub:
     async def resolve_service(self, name: str | Service[Any, Any]) -> Service[Any, Any]:
         """Resolve a static service or refresh a runtime service by durable revision."""
         key = name.name if isinstance(name, Service) else name
+        return await self._resolve_service(key)
+
+    async def _resolve_service(self, key: str, *, include_disabled: bool = False) -> Service[Any, Any]:
         if key in self._static_service_names:
             return self._services[key]
         row = await self._store.get_service_definition(key)
@@ -377,6 +342,8 @@ class IdentityHub:
             raise NotFound("service", key)
         if not row.enabled:
             self._drop_runtime_service(key)
+            if include_disabled:
+                return self._build_runtime_service(RuntimeServiceDefinition.from_row(row))
             raise OperationNotAllowed(
                 "service", [Blocker("disabled", "runtime service definition is disabled")]
             )
@@ -418,14 +385,6 @@ class IdentityHub:
         from identity_hub.postgres.read_schema import ReadSchema
 
         return ReadSchema(self.db_schema)
-
-    def equivalence_tag(self, value: str) -> str:
-        """HMAC-SHA-256 значения активным ключом отпечатков (IMP-04, D-208), hex.
-
-        Чтобы сравнивать чувствительные данные (секрет команды, код подтверждения), не храня их и
-        не давая подобрать по SHA-256. Тег — тоже чувствительное значение: не пишите его в логи.
-        """
-        return self._fingerprints.tag(value)
 
     @property
     def services(self) -> tuple[Service[Any, Any], ...]:
@@ -480,9 +439,6 @@ class IdentityHub:
             ]
         )
         self._started = True
-        plaintext = await self._store.plaintext_secret_counts()
-        if self._secret_storage == "plaintext" or plaintext:
-            logger.warning("%s: %s", PLAINTEXT_SECRET_WARNING, plaintext or "режим plaintext")
 
     async def flush_metrics(self) -> int:
         """Записать накопленные метрики в rollups; возвращает число записанных значений.
@@ -565,11 +521,12 @@ class IdentityHub:
         allowed_spaces: Collection[str] | None = None,
         *,
         service: str | None = None,
+        literal_scope: bool = False,
     ) -> SpacesMatrix:
         """Return current overview rows for authorized spaces."""
         from identity_hub.read.overview import spaces_matrix
 
-        return await spaces_matrix(self, allowed_spaces, service=service)
+        return await spaces_matrix(self, allowed_spaces, service=service, literal_scope=literal_scope)
 
     async def service_catalog(
         self, allowed_spaces: Collection[str] | None = None
@@ -579,10 +536,12 @@ class IdentityHub:
 
         return await service_catalog(self, allowed_spaces)
 
-    async def background_snapshot(self, allowed_spaces: Collection[str] | None = None) -> BackgroundSnapshot:
+    async def background_snapshot(
+        self, allowed_spaces: Collection[str] | None = None, *, literal_scope: bool = False
+    ) -> BackgroundSnapshot:
         from identity_hub.read.background import background_snapshot
 
-        return await background_snapshot(self, allowed_spaces)
+        return await background_snapshot(self, allowed_spaces, literal_scope=literal_scope)
 
     # --------------------------------------------------------- агрегаты событий
 
@@ -642,12 +601,66 @@ class Spaces:
             raise AlreadyExists("space", slug)
         return await self.ensure(slug, title)
 
+    async def update(
+        self,
+        slug: str,
+        *,
+        title: str | None = None,
+        timezone: str | None = None,
+        actor: str,
+        reason: str | None = None,
+    ) -> SpaceHandle:
+        """Переименовать пространство и сменить его часовой пояс; `None` — оставить как есть.
+
+        Slug не меняется. Пояс — имя IANA (`Europe/Moscow`). Изменение пишет событие
+        `space.updated` с автором; без изменений событие не пишется. Нет пространства — `NotFound`.
+        """
+        if not isinstance(actor, str) or not actor.strip():
+            raise ValidationFailed("spaces.update требует автора")
+        if reason is not None and (not isinstance(reason, str) or not reason.strip()):
+            raise ValidationFailed("reason: непустая строка или None")
+        if title is not None:
+            if not isinstance(title, str) or not title.strip():
+                raise ValidationFailed("title: непустая строка")
+            title = title.strip()
+            if len(title) > _MAX_SPACE_TITLE:
+                raise ValidationFailed(f"title: не длиннее {_MAX_SPACE_TITLE} символов")
+        if timezone is not None:
+            try:
+                ZoneInfo(timezone)
+            except (ZoneInfoNotFoundError, ValueError, TypeError) as exc:
+                raise ValidationFailed(f"unknown IANA timezone: {timezone}") from exc
+        space = self._hub.space(slug)
+        async with space._tx(own=True) as tx:
+            before, after = await tx.update_space(title=title, timezone=timezone)
+            changed = [
+                name for name in ("title", "timezone") if getattr(before, name) != getattr(after, name)
+            ]
+            if changed:
+                await space._emit(
+                    tx,
+                    EventDraft(
+                        "space.updated",
+                        actor=actor.strip(),
+                        data={
+                            "changed_fields": changed,
+                            "title": after.title,
+                            "timezone": after.timezone,
+                            "previous": {name: getattr(before, name) for name in changed},
+                            **({"reason": reason.strip()} if reason is not None else {}),
+                        },
+                    ),
+                )
+        self._hub._spaces[slug] = after
+        return self._hub.space(slug, after.title, space_id=after.id)
+
 
 class SpaceHandle(
     AdminStateMixin,
     AnalyticsMixin,
     AdminAuditMixin,
     CardsMixin,
+    AccessMixin,
     DeliveriesReadMixin,
     EventsReadMixin,
     HumanQueueMixin,
@@ -720,6 +733,11 @@ class SpaceHandle(
     def data(self) -> IdentityData:
         """Версионируемые данные приложения по неймспейсам identity (IMP-23)."""
         return IdentityData(self)
+
+    @cached_property
+    def fields(self) -> Fields:
+        """Каталог полей сервиса."""
+        return Fields(self)
 
     @cached_property
     def verifications(self) -> Verifications:

@@ -3,7 +3,6 @@ from __future__ import annotations
 import pytest
 
 from identity_hub.clock import FakeClock
-from identity_hub.crypto import StaticSecretsProvider
 from identity_hub.errors import LeaseUnavailable
 from identity_hub.hub import IdentityHub, SpaceHandle
 from identity_hub.identities import RegisterResult
@@ -16,12 +15,10 @@ from tests.fixtures.services import FAKE_EXCHANGE
 def _hub(metrics: MetricsHook | None = None) -> IdentityHub:
     clock = FakeClock()
     return IdentityHub(
-        secrets=StaticSecretsProvider({"test": b"0123456789abcdef0123456789abcdef"}, "test"),
         services=[FAKE_EXCHANGE],
         store=MemoryStore(clock),
         clock=clock,
         metrics=metrics,
-        strict_events=True,
     )
 
 

@@ -179,7 +179,7 @@ async def test_bound_count_is_recomputed_from_bindings(prepared_db: AsyncEngine,
                 {"identity": identity_id, "space": space_id, "proxy": busy},
             )
 
-    await migrate(prepared_db, db_schema=schema)
+    await migrate(prepared_db, db_schema=schema, revision="0016")
 
     async with prepared_db.connect() as conn:
         counts = dict(

@@ -181,7 +181,7 @@ async def _other_account_leases(
 
 async def test_downgrade_refuses_live_non_exclusive_lease(db: AsyncEngine, holders_schema: str) -> None:
     schema = holders_schema
-    await migrate(db, db_schema=schema)
+    await migrate(db, db_schema=schema, revision="0049")  # 0050 с данными не откатывается
     async with db.begin() as conn:
         space = await _seed(conn, schema)
         identity = await _identity(conn, schema, space, "box")

@@ -1,50 +1,58 @@
 """Импорт аккаунтов (ТЗ FR-2.4–2.7, G-4.4).
 
-Записи валидируются и шифруются схемами сервиса **до** обращения к БД, пишутся пачками
+Записи проверяются схемами сервиса **до** обращения к БД, пишутся пачками
 (по умолчанию 500) в отдельных транзакциях; пачки независимы. Отчёт: created / updated / skipped / failed.
 """
 
 from __future__ import annotations
 
 import inspect
-from collections.abc import AsyncIterable, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
+from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-import pydantic_core
 from pydantic import BaseModel
 
 from identity_hub._ids import new_id
 from identity_hub._space import SpaceBase, logger, require_actor_and_reason
 from identity_hub.acceptance import AcceptPolicy
-from identity_hub.crypto import associated_data, credential_associated_data, reveal
-from identity_hub.crypto.envelope import DecryptionFailed
 from identity_hub.domain.credentials import CredentialInput
+from identity_hub.domain.data import normalize_tag
+from identity_hub.domain.payloads import payload_dict, payload_input, restore_binary, reveal
 from identity_hub.domain.regions import Observation
 from identity_hub.enums import AuthState, ChangeSource, Lifecycle, SessionStatus
-from identity_hub.errors import IdentityHubError, ValidationFailed, describe_error
+from identity_hub.errors import IdentityHubError, NotFound, ValidationFailed, describe_error
 from identity_hub.events import EventDraft
 from identity_hub.service import Service
+from identity_hub.sources import _close_source, _file_importer, _iter_file_records
 from identity_hub.store.base import (
-    UNREADABLE_IMPORT_ITEM,
+    IdentityRow,
     ImportItemResult,
     NewCredentialRow,
     NewIdentityRows,
     NewImportItem,
     NewImportRun,
     NewSessionRow,
+    SpaceRef,
+    StoreTx,
 )
 
 if TYPE_CHECKING:
     from identity_hub.hub import IdentityHub
-    from identity_hub.protocols import FileImporter
+    from identity_hub.identities import PreparedCredential, PreparedIdentity
 
 __all__ = [
     "BatchHook",
+    "ImportCheckRecord",
+    "ImportCheckReport",
+    "ImportFieldError",
+    "ImportProblem",
     "ImportRecord",
     "ImportReport",
     "ImportRunner",
@@ -86,6 +94,15 @@ class ImportRecord:
     verifications: Mapping[str, str] = field(default_factory=dict)
     # записи credentials кроме default — только новому аккаунту (IMP-09, D-217)
     credential_records: Sequence[CredentialInput] = field(default=(), repr=False)
+    clear: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class ImportProblem:
+    """Ошибка чтения с местом в источнике: имя файла, путь или номер строки."""
+
+    source: str
+    message: str
 
 
 class OnExisting(StrEnum):
@@ -93,6 +110,7 @@ class OnExisting(StrEnum):
     UPDATE_SESSION = "update_session"
     MERGE = "merge"
     FAIL = "fail"
+    UPDATE = "update"
 
 
 @dataclass
@@ -113,12 +131,128 @@ class ImportReport:
         return len(self.created) + len(self.updated) + len(self.skipped) + len(self.failed)
 
 
+@dataclass(frozen=True, slots=True)
+class ImportFieldError:
+    """Ошибка поля; пустой путь означает ошибку записи целиком."""
+
+    path: str
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class ImportCheckRecord:
+    """Результат подготовки записи. Причина совпадает с кратким отказом в отчёте импорта."""
+
+    external_ref: str
+    match: Literal["new", "existing", "duplicate", "other_space"] | None
+    identity_id: UUID | None = None
+    errors: tuple[ImportFieldError, ...] = ()
+    reason: str | None = None
+    changed_fields: tuple[str, ...] = ()
+
+
+@dataclass(slots=True)
+class ImportCheckReport:
+    """Результаты записей в порядке чтения и проблемы, отданные самим источником."""
+
+    records: list[ImportCheckRecord] = field(default_factory=list)
+    problems: list[ImportProblem] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class _ImportCandidate:
+    unique_ref: str
+    explicit_id: UUID | None
+    links: Mapping[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class _ImportMatch:
+    identity_id: UUID
+    by_ref: bool
+    other_space: bool = False
+
+    def rejection(self, mode: OnExisting) -> str | None:
+        if self.other_space:
+            return "аккаунт платформы уже в другом пространстве (FR-2.2)"
+        if mode is OnExisting.FAIL:
+            return "уже существует"
+        return None
+
+
 @dataclass
 class _Prepared:
     record: ImportRecord
-    prepared: Any  # identities.PreparedIdentity
+    prepared: PreparedIdentity
     proxy: Any = None  # NewProxy
     managed_proxy: bool = False
+    current: IdentityRow | None = None
+
+    def candidate(self) -> _ImportCandidate:
+        return _ImportCandidate(self.prepared.row.unique_ref, self.record.id, self.record.links)
+
+
+_UPDATE_FIELDS = ("attributes", "labels", "note", "profile", "tags")
+_NO_UPDATE = "нет изменений"
+
+
+@dataclass
+class _UpdatePlan:
+    values: dict[str, Any]
+    credentials: list[PreparedCredential] = field(repr=False)
+    sessions: list[str]
+
+    def related_fields(self) -> set[str]:
+        return {name for name in ("credentials", "sessions") if getattr(self, name)}
+
+    @property
+    def fields(self) -> set[str]:
+        return self.values.keys() | self.related_fields()
+
+
+def _has_value(value: Any) -> bool:
+    return value is not None and value != "" and value != {} and value != []
+
+
+def _update_fields(
+    svc: Service, record: ImportRecord, current: IdentityRow | None
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any], set[str], str | None]:
+    clear: dict[str, set[str]] = {}
+    for path in record.clear:
+        if path == "note":
+            continue
+        name, _, key = path.partition(".")
+        if name not in {"attributes", "profile", "labels", "tags"} or not key:
+            raise ValidationFailed(
+                "clear: ожидается note, profile.<ключ>, attributes.<ключ>, labels.<ключ> или tags.<тег>"
+            )
+        clear.setdefault(name, set()).add(key)
+
+    mappings: dict[str, dict[str, Any] | None] = {}
+    for name in ("attributes", "profile", "labels"):
+        incoming = {k: v for k, v in (getattr(record, name) or {}).items() if _has_value(v)}
+        removed = clear.get(name, set())
+        if current is not None and not incoming and not removed and name != "labels":
+            mappings[name] = None  # Схема поля понадобится, только если его меняют.
+            continue
+        existing: Mapping[str, Any] = getattr(current, name) if current is not None else {}
+        if current is not None and name != "labels":
+            # Хранимые байты возвращаются в форму, которую принимает схема сервиса.
+            existing = payload_input(getattr(svc, name), existing)
+        merged = {**existing, **incoming}
+        mappings[name] = {k: v for k, v in merged.items() if k not in removed}
+    tags = {normalize_tag(tag) for tag in record.tags or () if tag}
+    if current is not None:
+        tags.update(current.tags)
+    removed_tags = {normalize_tag(tag) for tag in clear.get("tags", ())}
+    note = None if "note" in record.clear else record.note or (current.note if current else None)
+    return (
+        mappings["attributes"],
+        mappings["profile"],
+        mappings["labels"] or {},
+        tags - removed_tags,
+        note,
+    )
 
 
 class ImportingMixin(SpaceBase):
@@ -126,7 +260,7 @@ class ImportingMixin(SpaceBase):
         self,
         *,
         service: Service | str,
-        records: Iterable[ImportRecord] | AsyncIterable[ImportRecord],
+        records: Iterable[ImportRecord | ImportProblem] | AsyncIterable[ImportRecord | ImportProblem],
         batch_size: int = 500,
         on_existing: OnExisting | str = OnExisting.SKIP,
         merge_sessions: str = "keep",
@@ -135,7 +269,7 @@ class ImportingMixin(SpaceBase):
         on_batch_committed: BatchHook | None = None,
         actor: str = "import",
         run_id: UUID | None = None,
-        max_identities: int = 3,
+        max_identities: int | None = 3,
         on_batch: BatchHook | None = None,
         proxy_binding: Literal["policy", "trusted"] = "policy",
         proxy_binding_reason: str | None = None,
@@ -160,30 +294,34 @@ class ImportingMixin(SpaceBase):
         mode = OnExisting(on_existing)
         if merge_sessions not in {"keep", "replace"}:
             raise ValidationFailed("merge_sessions: keep или replace")
-        if max_identities < 1:
+        if max_identities is not None and max_identities < 1:
             raise ValidationFailed("max_identities ≥ 1")
         report = ImportReport()
         batch: list[ImportRecord] = []
-        async for record in _aiter(records):
-            batch.append(record)
-            if len(batch) >= batch_size:
-                await self._import_batch(
-                    svc,
-                    batch,
-                    mode,
-                    verify_sessions,
-                    on_batch_committed,
-                    actor,
-                    report,
-                    run_id,
-                    max_identities,
-                    merge_sessions,
-                    on_batch=on_batch,
-                    accept=accept_policy,
-                    proxy_binding=proxy_binding,
-                    proxy_binding_reason=proxy_binding_reason,
-                )
-                batch = []
+        async with _record_stream(records) as stream:
+            async for record in stream:
+                if isinstance(record, ImportProblem):
+                    report.failed.append((record.source, record.message))
+                    continue
+                batch.append(record)
+                if len(batch) >= batch_size:
+                    await self._import_batch(
+                        svc,
+                        batch,
+                        mode,
+                        verify_sessions,
+                        on_batch_committed,
+                        actor,
+                        report,
+                        run_id,
+                        max_identities,
+                        merge_sessions,
+                        on_batch=on_batch,
+                        accept=accept_policy,
+                        proxy_binding=proxy_binding,
+                        proxy_binding_reason=proxy_binding_reason,
+                    )
+                    batch = []
         if batch:
             await self._import_batch(
                 svc,
@@ -226,12 +364,12 @@ class ImportingMixin(SpaceBase):
             if problem is not None:
                 report.failed.append((path.name, problem))
                 continue
-            importer = next((i for i in svc.importers if i.can_import(path)), None)
+            importer = _file_importer(svc.importers, path)
             if importer is None:
                 report.failed.append((path.name, "нет импортёра для файла"))
                 continue
             try:
-                records = await _read_records(importer, path)
+                records = [record async for record in _iter_file_records(importer, path)]
             except Exception as exc:
                 # текст ошибки чтения содержит путь и фрагменты файла: в отчёт — только тип
                 logger.warning("импортёр не прочитал файл %s: %s", path.name, describe_error(exc))
@@ -249,6 +387,7 @@ class ImportingMixin(SpaceBase):
         records: Iterable[ImportRecord],
         source: str,
         on_existing: OnExisting | str = OnExisting.SKIP,
+        merge_sessions: Literal["keep", "replace"] = "keep",
         verify_sessions: bool = False,
         labels: Mapping[str, str | int | float | bool] | None = None,
         actor: str = "import",
@@ -256,19 +395,25 @@ class ImportingMixin(SpaceBase):
         proxy_binding: Literal["policy", "trusted"] = "policy",
         proxy_binding_reason: str | None = None,
     ) -> UUID:
-        """Persist a resumable import without retaining the source file."""
+        """Сохранить возобновляемый импорт без исходного файла."""
         actor, proxy_binding_reason = _proxy_binding_options(proxy_binding, actor, proxy_binding_reason)
         svc = await self.hub.resolve_service(service)
         mode = OnExisting(on_existing)
+        if merge_sessions not in {"keep", "replace"}:
+            raise ValidationFailed("merge_sessions: keep или replace")
         batch_labels = dict(labels or {})
-        staged = [
-            replace(
-                record,
-                id=record.id or new_id(),
-                labels={**dict(record.labels), **batch_labels},
+        explicit_ids: set[UUID] = set()
+        staged: list[ImportRecord] = []
+        for record in records:
+            if record.id is not None:
+                explicit_ids.add(record.id)
+            staged.append(
+                replace(
+                    record,
+                    id=record.id or new_id(),
+                    labels={**(record.labels or {}), **batch_labels},
+                )
             )
-            for record in records
-        ]
         if not staged:
             from identity_hub.errors import ValidationFailed
 
@@ -283,20 +428,26 @@ class ImportingMixin(SpaceBase):
 
             raise ValidationFailed("import contains duplicate external_ref values")
         import_id = run_id or new_id()
-        items = [
-            NewImportItem(
-                position=position,
-                payload=self.hub._seal_stored_json(
-                    {
-                        **_record_payload(record),
-                        "_proxy_binding": {"mode": proxy_binding, "reason": proxy_binding_reason},
-                    },
-                    _import_aad(import_id, position),
-                ),
-            )
-            for position, record in enumerate(staged, start=1)
-        ]
         async with self._tx() as tx:
+            existing_ids = (
+                {row.id for row in await tx.get_identities(list(explicit_ids))}
+                if mode is OnExisting.UPDATE and explicit_ids
+                else set()
+            )
+            items = [
+                NewImportItem(
+                    position=position,
+                    payload=payload_dict(
+                        {
+                            **_record_payload(record, mode),
+                            "_proxy_binding": {"mode": proxy_binding, "reason": proxy_binding_reason},
+                            "_merge_sessions": merge_sessions,
+                            **({"_update_existing": True} if record.id in existing_ids else {}),
+                        }
+                    ),
+                )
+                for position, record in enumerate(staged, start=1)
+            ]
             created = await tx.create_import_run(
                 NewImportRun(
                     id=import_id,
@@ -321,6 +472,238 @@ class ImportingMixin(SpaceBase):
         async with self._tx() as tx:
             return await tx.request_import_cancel(run_id) is not None
 
+    def _prepare_import_record(
+        self,
+        svc: Service,
+        record: ImportRecord,
+        seen: set[str],
+        verify_sessions: bool,
+        max_identities: int | None,
+        proxy_binding: Literal["policy", "trusted"],
+        mode: OnExisting,
+        current: IdentityRow | None = None,
+    ) -> _Prepared | None:
+        from identity_hub.identities import prepare_identity
+
+        key = svc.normalize_external_ref(record.external_ref)
+        if key in seen:
+            return None
+        seen.add(key)  # повтор определяется по нормализованной ссылке (IMP-08)
+        if record.clear and mode is not OnExisting.UPDATE:
+            raise ValidationFailed("clear доступен только при on_existing=update")
+        attributes: Mapping[str, Any] | None
+        profile: Mapping[str, Any] | None
+        labels: Mapping[str, Any]
+        tags: Iterable[str]
+        if mode is OnExisting.UPDATE:
+            attributes, profile, labels, tags, note = _update_fields(svc, record, current)
+            sessions = {slot: value for slot, value in (record.sessions or {}).items() if _has_value(value)}
+            credentials = record.credentials or None
+        else:
+            attributes, profile, labels, tags, note = (
+                record.attributes,
+                record.profile,
+                record.labels,
+                record.tags,
+                record.note,
+            )
+            sessions = dict(record.sessions)
+            credentials = record.credentials
+        auth = AuthState.NO_SESSION
+        if "default" in sessions and not verify_sessions:
+            auth = AuthState.AUTHENTICATED
+        prepared = prepare_identity(
+            self,
+            svc,
+            external_ref=record.external_ref,
+            _normalized_ref=key,
+            identity_id=record.id,
+            credentials=credentials,
+            credential_records=record.credential_records,
+            sessions=sessions,
+            attributes=attributes,
+            profile=profile,
+            labels=labels,
+            tags=tags,
+            note=note,
+            lifecycle=Lifecycle.PROVISIONING,  # FR-2.5
+            auth_state=auth,
+            _existing=current,
+        )
+        if current is None:
+            for factor in record.verifications:
+                svc.verification(factor)
+        proxy = None
+        if record.proxy and current is None:
+            policy = svc.proxy_policy
+            if (
+                policy is not None
+                and policy.binding is not None
+                and policy.binding.mode == "deferred"
+                and proxy_binding != "trusted"
+            ):
+                raise ValidationFailed("proxy binding: confirmation_required")
+            pool = svc.proxy_policy.group if svc.proxy_policy else "import"
+            proxy = self._prepare_proxy(  # type: ignore[attr-defined]
+                record.proxy, pool, None, None, None, None, None, max_identities, None
+            )
+        return _Prepared(record, prepared, proxy, current=current)
+
+    async def _check_import(
+        self,
+        *,
+        service: Service | str,
+        records: Iterable[ImportRecord | ImportProblem] | AsyncIterable[ImportRecord | ImportProblem],
+        on_existing: OnExisting | str,
+    ) -> ImportCheckReport:
+        svc = await self.hub.resolve_service(service)
+        mode = OnExisting(on_existing)
+        report = ImportCheckReport()
+        candidates: dict[int, _ImportCandidate] = {}
+        matches: dict[str, _ImportMatch] = {}
+        seen: set[str] = set()
+        async with _record_stream(records) as stream:
+            async for record in stream:
+                if isinstance(record, ImportProblem):
+                    report.problems.append(record)
+                    continue
+                ref = record.external_ref
+                fields: tuple[str, ...] = ()
+                try:
+                    if mode is OnExisting.UPDATE:
+                        item, fields = await self._check_update_record(svc, record, seen, matches)
+                    else:
+                        item = self._prepare_import_record(svc, record, seen, False, 3, "policy", mode)
+                except Exception as exc:
+                    report.records.append(
+                        ImportCheckRecord(ref, None, errors=_field_errors(exc), reason=_record_error(exc))
+                    )
+                    continue
+                if item is None:
+                    report.records.append(ImportCheckRecord(ref, "duplicate", reason="дубликат в пачке"))
+                    continue
+                candidate = item.candidate()
+                # Для поиска после чтения нужны только ключи и связи, а не подготовленные секреты.
+                candidates[len(report.records)] = replace(candidate, links=dict(candidate.links))
+                report.records.append(ImportCheckRecord(ref, "new", changed_fields=fields))
+        if not candidates:
+            return report
+        async with self._check_import_tx() as tx:
+            if mode is not OnExisting.UPDATE:
+                matches = await self._find_import_matches(tx, svc, candidates.values())
+            unlinkable = await self._unresolved_links(tx, svc, candidates.values(), matches)
+        for index, candidate in candidates.items():
+            row = report.records[index]
+            match = matches.get(candidate.unique_ref)
+            if match is not None:
+                reason = match.rejection(mode)
+                errors = (
+                    ()
+                    if reason is None
+                    else (ImportFieldError("external_ref" if match.by_ref else "id", reason),)
+                )
+                if reason is None and mode is OnExisting.UPDATE and not row.changed_fields:
+                    reason = _NO_UPDATE if match.by_ref else "уже существует по id"
+                report.records[index] = replace(
+                    row,
+                    match="other_space" if match.other_space else "existing",
+                    identity_id=None if match.other_space else match.identity_id,
+                    errors=errors,
+                    reason=reason,
+                )
+            elif (role := unlinkable.get(candidate.unique_ref)) is not None:
+                report.records[index] = replace(
+                    row,
+                    errors=(ImportFieldError(f"links.{role}", "связанный аккаунт не найден"),),
+                    reason=_missing_link_reason(role),
+                )
+        return report
+
+    async def _check_update_record(
+        self, svc: Service, record: ImportRecord, seen: set[str], matches: dict[str, _ImportMatch]
+    ) -> tuple[_Prepared | None, tuple[str, ...]]:
+        key = svc.normalize_external_ref(record.external_ref)
+        if key in seen:
+            return None, ()
+        candidate = _ImportCandidate(key, record.id, record.links)
+        async with self._check_import_tx() as tx:
+            matches.update(await self._find_import_matches(tx, svc, [candidate]))
+            current = None
+            match = matches.get(key)
+            if match is not None and match.by_ref and not match.other_space:
+                current = await self._identity(tx, match.identity_id)
+            item = self._prepare_import_record(
+                svc, record, seen, False, 3, "policy", OnExisting.UPDATE, current
+            )
+            if item is None or current is None:
+                return item, ()
+            plan = await self._plan_update(tx, current, item)
+            return item, tuple(sorted(plan.fields))
+
+    @asynccontextmanager
+    async def _check_import_tx(self) -> AsyncIterator[StoreTx]:
+        try:
+            space = await self.hub._space_ref(self.slug, self._title, self._space_id)
+        except NotFound:
+            if not self._create:
+                raise
+            # Поиск по ref видит все пространства. Для ещё не созданного хватит временного ключа.
+            space = SpaceRef(self._space_id or new_id(), self.slug, self._title or self.slug)
+        async with self.hub._store.transaction(space) as tx:
+            yield tx
+
+    async def _find_import_matches(
+        self, tx: StoreTx, svc: Service, ready: Iterable[_ImportCandidate]
+    ) -> dict[str, _ImportMatch]:
+        existing = await _find_import_refs(tx, ((svc.name, item.unique_ref) for item in ready))
+        ids = [item.explicit_id for item in ready if item.explicit_id is not None]
+        by_id = await tx.existing_identities(ids)
+        matches: dict[str, _ImportMatch] = {}
+        for item in ready:
+            found = existing.get((svc.name, item.unique_ref))
+            if found is not None:
+                matches[item.unique_ref] = _ImportMatch(
+                    found[0], by_ref=True, other_space=found[1] != tx.space.id
+                )
+            elif item.explicit_id is not None and item.explicit_id in by_id:
+                matches[item.unique_ref] = _ImportMatch(item.explicit_id, by_ref=False)
+        return matches
+
+    def _prepare_import_batch(
+        self,
+        svc: Service,
+        batch: list[ImportRecord],
+        mode: OnExisting,
+        verify_sessions: bool,
+        report: ImportReport,
+        max_identities: int | None,
+        proxy_binding: Literal["policy", "trusted"],
+        current: Mapping[str, IdentityRow],
+    ) -> list[_Prepared]:
+        ready: list[_Prepared] = []
+        seen: set[str] = set()
+        for record in batch:
+            try:
+                item = self._prepare_import_record(
+                    svc,
+                    record,
+                    seen,
+                    verify_sessions,
+                    max_identities,
+                    proxy_binding,
+                    mode,
+                    current.get(record.external_ref),
+                )
+            except Exception as exc:
+                # Ошибка записи не мешает обработке остальных (R2-F05).
+                report.failed.append((record.external_ref, _record_error(exc)))
+                continue
+            if item is None:
+                report.skipped.append((record.external_ref, "дубликат в пачке"))
+            else:
+                ready.append(item)
+        return ready
+
     async def _import_batch(
         self,
         svc: Service,
@@ -331,7 +714,7 @@ class ImportingMixin(SpaceBase):
         actor: str,
         report: ImportReport,
         run_id: UUID | None,
-        max_identities: int = 3,
+        max_identities: int | None = 3,
         merge_sessions: str = "keep",
         *,
         on_batch: BatchHook | None = None,
@@ -339,63 +722,13 @@ class ImportingMixin(SpaceBase):
         proxy_binding: Literal["policy", "trusted"] = "policy",
         proxy_binding_reason: str | None = None,
     ) -> None:
-        from identity_hub.identities import prepare_identity
-
         ready: list[_Prepared] = []
-        seen: set[str] = set()
-        for record in batch:  # валидация и шифрование — до транзакции (FR-2.4, T-5)
-            try:
-                key = svc.normalize_external_ref(record.external_ref)
-            except Exception as exc:
-                report.failed.append((record.external_ref, _record_error(exc)))
-                continue
-            if key in seen:  # дубль считается после нормализации (IMP-08)
-                report.skipped.append((record.external_ref, "дубликат в пачке"))
-                continue
-            seen.add(key)
-            try:
-                sessions = dict(record.sessions)
-                auth = AuthState.NO_SESSION
-                if "default" in sessions and not verify_sessions:
-                    auth = AuthState.AUTHENTICATED
-                prepared = prepare_identity(
-                    self,
-                    svc,
-                    external_ref=record.external_ref,
-                    identity_id=record.id,
-                    credentials=record.credentials,
-                    credential_records=record.credential_records,
-                    sessions=sessions,
-                    attributes=record.attributes,
-                    profile=record.profile,
-                    labels=record.labels,
-                    tags=record.tags,
-                    note=record.note,
-                    lifecycle=Lifecycle.PROVISIONING,  # FR-2.5
-                    auth_state=auth,
-                )
-                for factor in record.verifications:
-                    svc.verification(factor)
-                proxy = None
-                if record.proxy:
-                    policy = svc.proxy_policy
-                    if (
-                        policy is not None
-                        and policy.binding is not None
-                        and policy.binding.mode == "deferred"
-                        and proxy_binding != "trusted"
-                    ):
-                        raise ValidationFailed("proxy binding: confirmation_required")
-                    pool = svc.proxy_policy.group if svc.proxy_policy else "import"
-                    proxy = self._prepare_proxy(  # type: ignore[attr-defined]
-                        record.proxy, pool, None, None, None, None, None, max_identities, None
-                    )
-                ready.append(_Prepared(record, prepared, proxy))
-            except Exception as exc:
-                # любая ошибка записи — её собственный отказ: пачка и отчёт остаются целыми (R2-F05)
-                report.failed.append((record.external_ref, _record_error(exc)))
-        if not ready:
-            return
+        if mode is not OnExisting.UPDATE:
+            ready = self._prepare_import_batch(
+                svc, batch, mode, verify_sessions, report, max_identities, proxy_binding, {}
+            )
+            if not ready:
+                return
 
         created: list[UUID] = []
         created_items: list[_Prepared] = []
@@ -405,28 +738,38 @@ class ImportingMixin(SpaceBase):
         revisions: dict[UUID, int] = {}
         try:
             async with self._tx(own=True) as tx:
-                refs = [(svc.name, p.prepared.row.unique_ref) for p in ready]
-                existing = await tx.find_by_refs(refs)
-                by_id = await tx.existing_identities([p.prepared.row.id for p in ready if p.record.id])
+                if mode is OnExisting.UPDATE:
+                    ready, matches = await self._prepare_update_batch(
+                        tx, svc, batch, verify_sessions, report, max_identities, proxy_binding
+                    )
+                    if not ready:
+                        return
+                else:
+                    matches = await self._find_import_matches(tx, svc, [item.candidate() for item in ready])
+                candidates = [item.candidate() for item in ready]
                 if mode in {OnExisting.UPDATE_SESSION, OnExisting.MERGE}:
                     # обновляемые identity — одной блокировкой по возрастанию id (IMP-14): иначе
                     # две пачки с общими ref держат FOR SHARE и взаимно ждут повышения до UPDATE
                     await tx.lock_identities(
-                        [found[0] for found in existing.values() if found[1] == tx.space.id]
+                        [
+                            match.identity_id
+                            for match in matches.values()
+                            if match.by_ref and not match.other_space
+                        ]
                     )
                 inserted: dict[str, UUID] = {}
                 to_link: list[_Prepared] = []
                 fresh: list[_Prepared] = []  # новые аккаунты пачки: вставляются вместе
-                unlinkable = await self._unresolved_links(tx, svc, ready, existing, by_id)
+                unlinkable = await self._unresolved_links(tx, svc, candidates, matches)
                 for item in ready:
                     row = item.prepared.row
-                    found = existing.get((svc.name, row.unique_ref))
-                    if found is not None or row.id in by_id:
+                    match = matches.get(row.unique_ref)
+                    if match is not None:
                         await self._existing_record(
                             tx,
                             svc,
                             item,
-                            found,
+                            match,
                             mode,
                             verify_sessions,
                             updated,
@@ -434,6 +777,7 @@ class ImportingMixin(SpaceBase):
                             failed,
                             report,
                             merge_sessions,
+                            actor,
                         )
                         continue
                     if row.unique_ref in unlinkable:
@@ -441,7 +785,7 @@ class ImportingMixin(SpaceBase):
                         failed.append(
                             (
                                 row.external_ref,
-                                f"связь {unlinkable[row.unique_ref]}: связанный аккаунт не найден",
+                                _missing_link_reason(unlinkable[row.unique_ref]),
                             )
                         )
                         continue
@@ -499,6 +843,12 @@ class ImportingMixin(SpaceBase):
                     if item.record.links:
                         to_link.append(item)
                 await self._import_links(tx, svc, to_link, inserted)
+                # первые значения полей с историей всей пачки — одним запросом
+                from identity_hub.identities import initial_field_changes
+
+                await tx.insert_field_changes_many(
+                    initial_field_changes([item.prepared for item in created_items], actor=actor)
+                )
                 if created_items:
                     # события всей пачки одним вызовом: счётчики поднимаются одним запросом
                     await self._emit(
@@ -553,7 +903,10 @@ class ImportingMixin(SpaceBase):
             logger.warning("пачка импорта отклонена целиком: %s", describe_error(exc))
             detail = f": {exc}" if isinstance(exc, IdentityHubError) else ""
             reason = f"пачка отклонена: {describe_error(exc)}{detail}"[:500]
-            report.failed.extend((p.record.external_ref, reason) for p in ready)
+            if mode is OnExisting.UPDATE and not ready:
+                report.failed.extend((record.external_ref, reason) for record in batch)
+            else:
+                report.failed.extend((p.record.external_ref, reason) for p in ready)
             return
         report.created.extend(created)
         report.updated.extend(updated)
@@ -564,12 +917,42 @@ class ImportingMixin(SpaceBase):
         if hook is not None and created:
             await self._run_hook(hook, created, report)
 
+    async def _prepare_update_batch(
+        self,
+        tx: StoreTx,
+        svc: Service,
+        batch: list[ImportRecord],
+        verify_sessions: bool,
+        report: ImportReport,
+        max_identities: int | None,
+        proxy_binding: Literal["policy", "trusted"],
+    ) -> tuple[list[_Prepared], dict[str, _ImportMatch]]:
+        candidates: dict[str, _ImportCandidate] = {}
+        keys: dict[str, str] = {}
+        for record in batch:
+            try:
+                key = svc.normalize_external_ref(record.external_ref)
+            except Exception:
+                continue  # Общая подготовка вернёт ошибку записи.
+            keys[record.external_ref] = key
+            candidates.setdefault(key, _ImportCandidate(key, record.id, record.links))
+        matches = await self._find_import_matches(tx, svc, candidates.values())
+        local = {key: m.identity_id for key, m in matches.items() if m.by_ref and not m.other_space}
+        await tx.lock_identities(list(local.values()))
+        rows = {row.id: row for row in await tx.get_identities(list(local.values()))}
+        current = {
+            ref: rows[identity_id] for ref, key in keys.items() if (identity_id := local.get(key)) in rows
+        }
+        return self._prepare_import_batch(
+            svc, batch, OnExisting.UPDATE, verify_sessions, report, max_identities, proxy_binding, current
+        ), matches
+
     async def _existing_record(
         self,
         tx: Any,
         svc: Service,
         item: _Prepared,
-        found: tuple[UUID, UUID] | None,
+        match: _ImportMatch,
         mode: OnExisting,
         verify_sessions: bool,
         updated: list[UUID],
@@ -577,52 +960,80 @@ class ImportingMixin(SpaceBase):
         failed: list[tuple[str, str]],
         report: ImportReport,
         merge_sessions: str,
+        actor: str,
     ) -> None:
         ref = item.record.external_ref
-        if found is not None and found[1] != tx.space.id:
-            failed.append((ref, "аккаунт платформы уже в другом пространстве (FR-2.2)"))
+        if (reason := match.rejection(mode)) is not None:
+            failed.append((ref, reason))
             return
-        if mode is OnExisting.FAIL:
-            failed.append((ref, "уже существует"))
+        if mode is OnExisting.UPDATE:
+            if not match.by_ref:
+                skipped.append((ref, "уже существует по id"))
+                return
+            current = item.current
+            if current is None:
+                failed.append((ref, "аккаунт не найден"))
+                return
+            plan = await self._plan_update(tx, current, item)
+            if not plan.fields:
+                skipped.append((ref, _NO_UPDATE))
+                return
+            await self._write_update(tx, current, item.prepared, plan, verify_sessions, actor)
+            updated.append(current.id)
+            report.updated_refs[item.prepared.row.unique_ref] = current.id
             return
         if mode is OnExisting.MERGE:
-            if found is None:
+            if not match.by_ref:
                 skipped.append((ref, "уже существует по id"))
                 return
             changed, details = await self._merge_existing(
                 tx,
-                svc,
-                found[0],
+                match.identity_id,
                 item,
                 merge_sessions=merge_sessions,
             )
             report.merge_details.extend((ref, detail) for detail in details)
             if changed:
-                updated.append(found[0])
-                report.updated_refs[item.prepared.row.unique_ref] = found[0]
+                updated.append(match.identity_id)
+                report.updated_refs[item.prepared.row.unique_ref] = match.identity_id
             else:
                 skipped.append((ref, details[0] if details else "полный дубликат"))
             return
-        if mode is OnExisting.SKIP or found is None or not item.prepared.sessions:
+        if mode is OnExisting.SKIP or not match.by_ref or not item.prepared.sessions:
             skipped.append((ref, "уже существует"))
             return
-        identity_id = found[0]
+        identity_id = match.identity_id
+        await self._write_import_sessions(
+            tx, identity_id, item.prepared, item.prepared.sessions, verify_sessions
+        )
+        updated.append(identity_id)
+        report.updated_refs[item.prepared.row.unique_ref] = identity_id
+
+    async def _write_import_sessions(
+        self,
+        tx: StoreTx,
+        identity_id: UUID,
+        prepared: PreparedIdentity,
+        slots: Iterable[str],
+        verify_sessions: bool,
+        *,
+        check_fencing: bool = False,
+    ) -> None:
         fencing = await tx.current_fencing(identity_id, lock=True)
-        for slot, payload in item.prepared.sessions.items():
-            # шифротекст привязан к id записи импорта через AAD — перешифровать под существующий id
-            session = self.hub._open_stored_json(payload, _aad(item.prepared.row.id, slot))
-            resealed = self.hub._seal_stored_json(session, _aad(identity_id, slot))
-            await tx.put_session(
+        for slot in slots:
+            written = await tx.put_session(
                 identity_id,
                 slot,
-                resealed,
+                prepared.sessions[slot],
                 fencing=fencing or 0,
-                expires_at=item.prepared.session_expirations.get(slot),
-                value_fingerprint=item.prepared.session_fingerprints.get(slot),
+                expires_at=prepared.session_expirations.get(slot),
+                value_fingerprint=prepared.session_fingerprints.get(slot),
             )
+            if written is None and check_fencing:
+                raise ValidationFailed("update session lost its fencing boundary")
         from identity_hub.state import DEFAULT_SLOT, apply_region_change
 
-        if DEFAULT_SLOT in item.prepared.sessions:
+        if DEFAULT_SLOT in slots:
             # verify_sessions: новая сессия не считается рабочей, пока её не проверит вход или проба —
             # как у создаваемых записей (R2-F07)
             target = AuthState.NO_SESSION if verify_sessions else AuthState.AUTHENTICATED
@@ -639,49 +1050,70 @@ class ImportingMixin(SpaceBase):
                     actor="import",
                 ),
             )
-        updated.append(identity_id)
-        report.updated_refs[item.prepared.row.unique_ref] = identity_id
+
+    async def _plan_update(self, tx: StoreTx, current: IdentityRow, item: _Prepared) -> _UpdatePlan:
+        prepared = item.prepared
+        values = {
+            name: getattr(prepared.row, name)
+            for name in _UPDATE_FIELDS
+            if getattr(current, name) != getattr(prepared.row, name)
+        }
+        credentials, _ = await self._plan_merge_credentials(tx, current.id, prepared)
+        sessions: list[str] = []
+        for slot, payload in prepared.sessions.items():
+            stored = await tx.get_session_record(current.id, slot)
+            if stored is None or stored[:2] != (payload, SessionStatus.ACTIVE):
+                sessions.append(slot)
+        return _UpdatePlan(values, credentials, sessions)
+
+    async def _write_update(
+        self,
+        tx: StoreTx,
+        current: IdentityRow,
+        prepared: PreparedIdentity,
+        plan: _UpdatePlan,
+        verify_sessions: bool,
+        actor: str,
+    ) -> None:
+        from identity_hub.identities import _write_identity_changes
+
+        await self._write_merge_credentials(tx, current.id, plan.credentials)
+        if plan.sessions:
+            await self._write_import_sessions(
+                tx, current.id, prepared, plan.sessions, verify_sessions, check_fencing=True
+            )
+        await _write_identity_changes(
+            self, tx, current, plan.values, actor, related_fields=plan.related_fields()
+        )
 
     async def _unresolved_links(
         self,
-        tx: Any,
+        tx: StoreTx,
         svc: Service,
-        ready: list[_Prepared],
-        existing: Mapping[tuple[str, str], tuple[UUID, UUID]],
-        by_id: Any,
+        ready: Iterable[_ImportCandidate],
+        matches: Mapping[str, _ImportMatch],
     ) -> dict[str, str]:
         """Записи пачки, чью связь не с кем создать: `unique_ref → роль`.
 
         Цель связи — identity в БД этого пространства или запись той же пачки, которая сама
         будет создана. Отказ записи может лишить цели другую запись, поэтому проход повторяется.
         """
-        pending = [
-            item
-            for item in ready
-            if item.record.links
-            and existing.get((svc.name, item.prepared.row.unique_ref)) is None
-            and item.prepared.row.id not in by_id
-        ]
+        creatable = {item.unique_ref for item in ready if item.unique_ref not in matches}
+        pending = [item for item in ready if item.links and item.unique_ref in creatable]
         if not pending:
             return {}
-        wanted = {self._link_ref(svc, target) for item in pending for target in item.record.links.values()}
-        known = await tx.find_by_refs(sorted(wanted))
+        wanted = {self._link_ref(svc, target) for item in pending for target in item.links.values()}
+        known = await _find_import_refs(tx, sorted(wanted))
         in_db = {key for key, found in known.items() if found[1] == tx.space.id}
-        creatable = {
-            item.prepared.row.unique_ref
-            for item in ready
-            if existing.get((svc.name, item.prepared.row.unique_ref)) is None
-            and item.prepared.row.id not in by_id
-        }
         rejected: dict[str, str] = {}
         changed = True
         while changed:
             changed = False
             for item in pending:
-                ref = item.prepared.row.unique_ref
+                ref = item.unique_ref
                 if ref in rejected:
                     continue
-                for role, target in item.record.links.items():
+                for role, target in item.links.items():
                     key = self._link_ref(svc, target)
                     in_batch = key[0] == svc.name and key[1] in creatable and key[1] not in rejected
                     if key not in in_db and not in_batch:
@@ -693,7 +1125,6 @@ class ImportingMixin(SpaceBase):
     async def _merge_existing(
         self,
         tx: Any,
-        svc: Service,
         identity_id: UUID,
         item: _Prepared,
         *,
@@ -701,107 +1132,94 @@ class ImportingMixin(SpaceBase):
     ) -> tuple[bool, list[str]]:
         """Добавить существующей identity новые значения, не меняя её состояния (D-319)."""
         prepared = item.prepared
-        temporary_id = prepared.row.id
-        changed = False
-        details: list[str] = []
-        existing_credentials = await tx.list_credentials(identity_id)
-        names_by_kind: dict[str, set[str]] = {}
-        for row in existing_credentials:
-            names_by_kind.setdefault(row.kind, set()).add(row.name)
-
-        credential_values: list[tuple[str, str, Any, dict[str, Any] | None, datetime | None, str]] = []
-        if prepared.credentials is not None and prepared.credential_fingerprint is not None:
-            credential_values.append(
-                (
-                    "default",
-                    "default",
-                    prepared.credentials,
-                    None,
-                    None,
-                    prepared.credential_fingerprint,
-                )
-            )
-        credential_values.extend(
-            (
-                record.kind,
-                record.name,
-                record.payload,
-                record.public_value,
-                record.expires_at,
-                record.value_fingerprint,
-            )
-            for record in prepared.credential_records
-        )
-        for kind, wanted_name, payload, public_value, expires_at, fingerprint in credential_values:
-            source_aad = credential_associated_data(temporary_id, kind, wanted_name)
-            model = self.hub._open_stored_model(svc.credential_schema(kind), payload, source_aad)
-            tags = self.hub._value_fingerprint_tags(model)
-            duplicate = next(
-                (
-                    row
-                    for row in existing_credentials
-                    if row.kind == kind
-                    and row.value_fingerprint is not None
-                    and row.value_fingerprint in tags
-                ),
-                None,
-            )
-            if duplicate is not None:
-                details.append(f"credentials {kind}/{duplicate.name}: дубликат")
-                continue
-            names = names_by_kind.setdefault(kind, set())
-            name = (
-                wanted_name if wanted_name not in names else self._merge_credential_name(fingerprint, names)
-            )
-            target_aad = credential_associated_data(identity_id, kind, name)
-            stored = self.hub._seal_stored_model(model, target_aad)
-            row = await tx.put_credential(
-                identity_id,
-                kind,
-                name,
-                stored,
-                public_value=public_value,
-                expires_at=expires_at,
-                value_fingerprint=fingerprint,
-            )
-            existing_credentials.append(row)
-            names.add(name)
-            changed = True
-            details.append(f"credentials {kind}/{name}: добавлено")
+        credentials, details = await self._plan_merge_credentials(tx, identity_id, prepared)
+        await self._write_merge_credentials(tx, identity_id, credentials)
+        changed = bool(credentials)
 
         fencing = await tx.current_fencing(identity_id, lock=True)
         for slot, payload in prepared.sessions.items():
-            source_aad = associated_data("ih_sessions", temporary_id, slot)
-            model = self.hub._open_stored_model(svc.session_schema(slot), payload, source_aad)
-            tags = self.hub._value_fingerprint_tags(model)
+            fingerprint = prepared.session_fingerprints[slot]
             history = await tx.session_history(identity_id, slot)
             current = next((row for row in reversed(history) if row.status != SessionStatus.REVOKED), None)
             if (
                 current is not None
                 and current.value_fingerprint is not None
-                and current.value_fingerprint in tags
+                and current.value_fingerprint == fingerprint
             ):
                 details.append(f"session {slot}: дубликат")
                 continue
             if current is not None and current.status == SessionStatus.ACTIVE and merge_sessions == "keep":
                 details.append(f"session {slot}: активная сохранена")
                 continue
-            target_aad = associated_data("ih_sessions", identity_id, slot)
-            stored = self.hub._seal_stored_model(model, target_aad)
             written = await tx.put_session(
                 identity_id,
                 slot,
-                stored,
+                payload,
                 fencing=fencing or 0,
                 expires_at=prepared.session_expirations.get(slot),
                 mode="replace" if current is not None else "in_place",
-                value_fingerprint=prepared.session_fingerprints.get(slot),
+                value_fingerprint=fingerprint,
             )
             if written is None:
                 raise ValidationFailed("merge session lost its fencing boundary")
             changed = True
             details.append(f"session {slot}: добавлена")
         return changed, details
+
+    async def _plan_merge_credentials(
+        self, tx: StoreTx, identity_id: UUID, prepared: PreparedIdentity
+    ) -> tuple[list[PreparedCredential], list[str]]:
+        from identity_hub.identities import PreparedCredential
+
+        values: list[PreparedCredential] = []
+        if prepared.credentials is not None and prepared.credential_fingerprint is not None:
+            values.append(
+                PreparedCredential(
+                    "default", "default", prepared.credentials, None, None, prepared.credential_fingerprint
+                )
+            )
+        values.extend(prepared.credential_records)
+        if not values:
+            return [], []
+
+        names_by_kind: dict[str, set[str]] = {}
+        fingerprints: dict[tuple[str, str], str] = {}
+        for row in await tx.list_credentials(identity_id):
+            names_by_kind.setdefault(row.kind, set()).add(row.name)
+            if row.value_fingerprint is not None:
+                fingerprints.setdefault((row.kind, row.value_fingerprint), row.name)
+
+        additions: list[PreparedCredential] = []
+        details: list[str] = []
+        for value in values:
+            kind, name = value.kind, value.name
+            key = kind, value.value_fingerprint
+            if (duplicate := fingerprints.get(key)) is not None:
+                details.append(f"credentials {kind}/{duplicate}: дубликат")
+                continue
+            names = names_by_kind.setdefault(kind, set())
+            if name in names:
+                name = self._merge_credential_name(value.value_fingerprint, names)
+            additions.append(replace(value, name=name))
+            names.add(name)
+            fingerprints[key] = name
+            details.append(f"credentials {kind}/{name}: добавлено")
+        return additions, details
+
+    @staticmethod
+    async def _write_merge_credentials(
+        tx: StoreTx, identity_id: UUID, credentials: Iterable[PreparedCredential]
+    ) -> None:
+        for value in credentials:
+            await tx.put_credential(
+                identity_id,
+                value.kind,
+                value.name,
+                value.payload,
+                public_value=value.public_value,
+                expires_at=value.expires_at,
+                value_fingerprint=value.value_fingerprint,
+            )
 
     @staticmethod
     def _merge_credential_name(fingerprint: str, occupied: set[str]) -> str:
@@ -844,7 +1262,7 @@ class ImportingMixin(SpaceBase):
             for item in fresh
             if item.prepared.row.id not in accepted
         }
-        remaining: dict[UUID, int] = {}
+        remaining: dict[UUID, int | None] = {}
         managed: dict[UUID, bool] = {}
         for item in fresh:
             identity = item.prepared.row
@@ -858,14 +1276,18 @@ class ImportingMixin(SpaceBase):
                 occupied = proxy.bound_count
                 if managed[proxy_id]:
                     occupied += proxy.reserved_count + proxy.draining_count
-                remaining[proxy_id] = proxy.max_identities - occupied
+                remaining[proxy_id] = (
+                    proxy.max_identities - occupied if proxy.max_identities is not None else None
+                )
                 if managed[proxy_id] and not proxy.issuable:
                     remaining[proxy_id] = 0
             item.managed_proxy = managed[proxy_id]
-            if remaining[proxy_id] < 1:
-                rejected[identity.unique_ref] = "прокси: нет свободной ёмкости (max_identities)"
-            else:
-                remaining[proxy_id] -= 1
+            capacity = remaining[proxy_id]
+            if capacity is not None:
+                if capacity < 1:
+                    rejected[identity.unique_ref] = "прокси: нет свободной ёмкости (max_identities)"
+                else:
+                    remaining[proxy_id] = capacity - 1
         # Отказ ёмкости у цели связи отклоняет зависимые записи, сохраняя независимые.
         changed = True
         while changed:
@@ -1034,26 +1456,18 @@ class ImportRunner:
     async def _process(self, handle: ImportingMixin, run: Any, claimed: list[Any]) -> list[ImportItemResult]:
         records: list[tuple[Any, ImportRecord]] = []
         results: list[ImportItemResult] = []
-        binding_options: set[tuple[str, str | None]] = set()
+        import_options: set[tuple[str, str | None, str]] = set()
         for item in claimed:
             try:
-                raw = self.hub._open_stored_json(item.payload, _import_aad(run.id, item.position))
+                raw = item.payload
                 options = raw.get("_proxy_binding", {"mode": "policy", "reason": None})
                 mode, reason = options["mode"], options["reason"]
                 _proxy_binding_options(mode, run.actor, reason)
+                merge_sessions = raw.get("_merge_sessions", "keep")
+                if merge_sessions not in {"keep", "replace"}:
+                    raise ValidationFailed("merge_sessions: keep или replace")
                 records.append((item, _payload_record(raw)))
-                binding_options.add((mode, reason))
-            except DecryptionFailed:
-                # ключа нет или шифртекст повреждён: запись остаётся в БД, прогон завершится failed
-                results.append(
-                    ImportItemResult(
-                        item.position,
-                        item.claim_token,
-                        "failed",
-                        error_code=UNREADABLE_IMPORT_ITEM,
-                        error="staged payload cannot be decrypted",
-                    )
-                )
+                import_options.add((mode, reason, merge_sessions))
             except Exception as exc:
                 results.append(
                     ImportItemResult(
@@ -1070,6 +1484,8 @@ class ImportRunner:
                 existing = await tx.get_identity(record.id) if record.id is not None else None
                 if (
                     existing is not None
+                    and not item.payload.get("_update_existing")
+                    and (run.on_existing == OnExisting.UPDATE or not record.clear)
                     and existing.service == run.service
                     and existing.normalized_ref
                     == (await handle.hub.resolve_service(run.service)).normalize_external_ref(
@@ -1089,14 +1505,15 @@ class ImportRunner:
                     pending.append((item, record))
         if not pending:
             return results
-        if len(binding_options) != 1:
-            raise ValidationFailed("staged import has inconsistent proxy binding options")
-        proxy_binding, proxy_binding_reason = next(iter(binding_options))
+        if len(import_options) != 1:
+            raise ValidationFailed("параметры записей фонового импорта различаются")
+        proxy_binding, proxy_binding_reason, merge_sessions = next(iter(import_options))
         report = await handle._import_many(
             service=run.service,
             records=[record for _, record in pending],
             batch_size=len(pending),
             on_existing=run.on_existing,
+            merge_sessions=merge_sessions,
             verify_sessions=run.verify_sessions,
             actor=run.actor,
             run_id=run.id,
@@ -1148,19 +1565,33 @@ MAX_ITEM_CLAIMS = 3
 """На каком по счёту захвате элемент фонового импорта, обработка которого падает, помечается `failed`."""
 
 
+async def _find_import_refs(
+    tx: StoreTx, refs: Iterable[tuple[str, str]]
+) -> dict[tuple[str, str], tuple[UUID, UUID]]:
+    result: dict[tuple[str, str], tuple[UUID, UUID]] = {}
+    for chunk in batched(refs, 5000):
+        result.update(await tx.find_by_refs(chunk))
+    return result
+
+
+def _missing_link_reason(role: str) -> str:
+    return f"связь {role}: связанный аккаунт не найден"
+
+
+def _field_errors(exc: Exception) -> tuple[ImportFieldError, ...]:
+    if not isinstance(exc, ValidationFailed):
+        return (ImportFieldError("", _record_error(exc)),)
+    errors = exc.errors or [str(exc)]
+    result = []
+    for error in errors:
+        path, sep, message = str(error).partition(": ")
+        result.append(ImportFieldError(path, message) if sep else ImportFieldError("", path))
+    return tuple(result)
+
+
 def _record_error(exc: Exception) -> str:
     """Причина отказа записи для отчёта: сообщение библиотеки или только тип чужого исключения."""
     return str(exc) if isinstance(exc, IdentityHubError) else describe_error(exc)
-
-
-async def _read_records(importer: FileImporter, path: Path) -> list[ImportRecord]:
-    """`read` импортёра: async-генератор, `Iterable` или корутина со списком (R2-F27)."""
-    result: Any = importer.read(path)
-    if inspect.isawaitable(result):
-        result = await result
-    if hasattr(result, "__aiter__"):
-        return [record async for record in result]
-    return list(result)
 
 
 def _check_file(path: Path, base_dir: str | Path | None, max_bytes: int | None) -> tuple[Path, str | None]:
@@ -1238,26 +1669,35 @@ def _proxy_binding_options(mode: str, actor: str, reason: str | None) -> tuple[s
     return actor, None
 
 
-def _record_payload(record: ImportRecord) -> dict[str, Any]:
+def _record_payload(record: ImportRecord, mode: OnExisting) -> dict[str, Any]:
     return {
         "external_ref": record.external_ref,
         "id": str(record.id) if record.id is not None else None,
-        "attributes": dict(record.attributes),
-        "profile": dict(record.profile),
+        "attributes": dict(record.attributes or {}),
+        "profile": dict(record.profile or {}),
         "labels": dict(record.labels),
-        "tags": sorted(record.tags),
+        "tags": sorted(record.tags or ()),
         "note": record.note,
         "credentials": dict(record.credentials) if record.credentials is not None else None,
-        "sessions": {key: _session_payload(value) for key, value in record.sessions.items()},
+        "sessions": {
+            key: _session_payload(value)
+            for key, value in (record.sessions or {}).items()
+            if mode is not OnExisting.UPDATE or _has_value(value)
+        },
         "links": dict(record.links),
         "proxy": record.proxy,
         "verifications": dict(record.verifications),
-        # секреты записей — в том же зашифрованном payload, что и credentials (D-217)
+        **({"clear": sorted(record.clear)} if record.clear else {}),
+        # секреты записей — в том же payload, что и credentials (D-217)
         "credential_records": [
             {
                 "kind": item.kind,
                 "name": item.name,
-                "value": pydantic_core.to_jsonable_python(reveal(item.value)),
+                "value": reveal(
+                    item.value.model_dump(round_trip=True)
+                    if isinstance(item.value, BaseModel)
+                    else item.value
+                ),
                 "public_value": dict(item.public_value) if item.public_value is not None else None,
                 "expires_at": item.expires_at.isoformat() if item.expires_at is not None else None,
             }
@@ -1267,6 +1707,7 @@ def _record_payload(record: ImportRecord) -> dict[str, Any]:
 
 
 def _payload_record(value: Mapping[str, Any]) -> ImportRecord:
+    value = restore_binary(dict(value))
     raw_id = value.get("id")
     return ImportRecord(
         external_ref=str(value["external_ref"]),
@@ -1281,6 +1722,7 @@ def _payload_record(value: Mapping[str, Any]) -> ImportRecord:
         links={str(key): str(item) for key, item in (value.get("links") or {}).items()},
         proxy=value.get("proxy"),
         verifications={str(key): str(item) for key, item in (value.get("verifications") or {}).items()},
+        clear=frozenset(value.get("clear") or ()),
         credential_records=tuple(
             CredentialInput(
                 kind=str(item["kind"]),
@@ -1300,38 +1742,37 @@ def _session_payload(value: BaseModel | Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(value, Cookies):
         value = BrowserSession(cookies=value)
     if isinstance(value, BaseModel):
-        converted = pydantic_core.to_jsonable_python(reveal(value.model_dump()))
+        converted = reveal(value.model_dump(round_trip=True))
         if not isinstance(converted, dict):
             raise ValidationFailed("сессия импорта должна сериализоваться в JSON-объект")
         return converted
     return dict(value)
 
 
-def _import_aad(run_id: UUID, position: int) -> bytes:
-    return associated_data("ih_import_items", run_id, str(position))
-
-
-def _aad(identity_id: UUID, slot: str) -> bytes:
-    from identity_hub.crypto import associated_data
-
-    return associated_data("ih_sessions", identity_id, slot)
-
-
-def _to_json(value: Any) -> bytes:
-    import pydantic_core
-
-    return pydantic_core.to_json(value)
-
-
-async def _aiter(
-    records: Iterable[ImportRecord] | AsyncIterable[ImportRecord],
-) -> AsyncIterable[ImportRecord]:
+@asynccontextmanager
+async def _record_stream(
+    records: Iterable[ImportRecord | ImportProblem] | AsyncIterable[ImportRecord | ImportProblem],
+) -> AsyncIterator[AsyncIterator[ImportRecord | ImportProblem]]:
     if isinstance(records, AsyncIterable):
-        async for record in records:
-            yield record
+        stream = aiter(records)
+        try:
+            yield stream
+        except BaseException:
+            # Отмена возможна и между чтениями, пока потребитель записывает пачку.
+            try:
+                await _close_source(stream)
+            except Exception as exc:
+                logger.warning("поток импорта не закрыт: %s", describe_error(exc))
+            raise
     else:
-        for record in records:
-            yield record
+        yield _aiter_sync(records)
+
+
+async def _aiter_sync(
+    records: Iterable[ImportRecord | ImportProblem],
+) -> AsyncIterator[ImportRecord | ImportProblem]:
+    for record in records:
+        yield record
 
 
 def _identity_rows(prepared: Any, now: datetime) -> NewIdentityRows:

@@ -425,7 +425,7 @@ await space.pools.revoke(identity_id, reason="зависший воркер", ac
 | Член | Что это |
 |---|---|
 | `lease.identity_id`, `lease.identity` | id и снимок аккаунта без секретов |
-| `await lease.credentials()`, `await lease.session(slot)` | расшифрованные секреты (`credentials()` — запись `default`) |
+| `await lease.credentials()`, `await lease.session(slot)` | значения доступов (`credentials()` — запись `default`) |
 | `await lease.session_revision(slot)` | ревизия текущей сессии или `0`, если слот пуст |
 | `await lease.save_session(session, slot, mode="in_place"\|"replace")` | записать сессию: обновить текущую запись слота или создать новую, отозвав прежнюю (`D-219`) |
 | `await lease.credential(kind, name)`, `await lease.active_credential(kind)`, `await lease.active_credentials()` | точечное значение; первая пригодная как `CredentialCandidate(kind, name, value)`; все пригодные значения `(kind, name) → модель` (`D-216`, `D-321`) |
@@ -444,6 +444,21 @@ await space.pools.revoke(identity_id, reason="зависший воркер", ac
 `ih_lease_logs`. Сообщение и поля `extra` очищаются так же, как данные событий, а размер
 ограничен (`LeaseLogPolicy.max_field_chars`, `max_entry_bytes`). Всё равно не логируйте
 `lease.proxy.reveal()` и секреты: обычные обработчики логов их не вырезают.
+
+Записи читаются по аренде страницами в порядке записи:
+
+```python
+page = await space.admin.lease_logs(lease_id, min_level=logging.ERROR, limit=100)
+for item in page.items:                      # LeaseLogItem: id, ts, level, level_name, message, fields
+    print(item.ts, item.level_name, item.message)
+if page.next_after is not None:
+    page = await space.admin.lease_logs(lease_id, after=page.next_after)
+```
+
+`since` и `until` (время с часовым поясом) отбирают записи по времени на воркере, полуинтервал
+`[since, until)`. `limit` от 1 до 200, по умолчанию 100. Аренда другого пространства и аренда без
+записей дают пустую страницу: существование чужой аренды не раскрывается. Записи живут
+`Retention.lease_logs` (30 дней по умолчанию).
 
 ## Несколько держателей одного аккаунта
 
@@ -563,8 +578,15 @@ async with checks.lease(for_operation="probe", among=[account_id]) as lease:
 await space.admin.lease_history(identity_id, limit=50)       # аренды аккаунта: кто, сколько, чем кончилась
 await space.admin.lease_stats(identity_id, since=...)        # число, длительность, загрузка
 await space.admin.lease_dashboard(group_by="pool")           # сводка по пулам: p95, доля потерь, живые аренды
+await space.admin.pool_activity(period=timedelta(days=7))    # пулы по арендам: сейчас, за период, последняя
 await pool.capacity()                            # доступно после резерва (значение ограничено threshold + 1)
 await pool.capacity_detail()                     # PoolCapacity(free, reserved, available), точные значения
 ```
+
+`pool_activity` возвращает `PoolActivity(generated_at, since, pools)`. Каждый `PoolActivityItem`
+содержит `pool`, `service`, `active` (открытые аренды сейчас), `acquired` (взятые с `since`) и
+`last_acquired_at`. Пулы объявляет код воркеров, библиотека узнаёт о них только по арендам:
+**пул, по которому за период не было аренд, в списке не виден.** Период больше нуля и не больше
+366 дней; история аренд хранится `Retention.lease_history` (90 дней по умолчанию).
 
 Дальше: [лимиты](08-limits.md).

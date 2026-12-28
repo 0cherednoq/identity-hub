@@ -13,8 +13,8 @@ import pytest
 from pydantic import SecretStr
 
 from identity_hub.context import LeaseContext, _current
-from identity_hub.domain.redaction import REDACTED, redact_inline_secrets, sanitize_text
-from identity_hub.events import SecretLeak, scrub
+from identity_hub.domain.redaction import REDACTED, redact_inline_secrets, redact_outbound, sanitize_text
+from identity_hub.events import event_data
 from identity_hub.logging import LeaseLogPolicy, LeaseLogSink
 
 pytestmark = pytest.mark.unit
@@ -34,8 +34,9 @@ pytestmark = pytest.mark.unit
         ("session=abcdef-SESSION-KEY expired", "abcdef-SESSION-KEY"),
     ],
 )
-def test_sanitize_text_removes_inline_secrets(raw: str, leaked: str) -> None:
-    clean = sanitize_text(raw)
+def test_redact_text_removes_inline_secrets(raw: str, leaked: str) -> None:
+    assert sanitize_text(raw) == raw
+    clean = redact_inline_secrets(raw)
     assert clean is not None and leaked not in clean
     assert REDACTED in clean
 
@@ -110,15 +111,13 @@ PLAIN_KEYS = [
 
 @pytest.mark.parametrize("key", SECRET_KEYS)
 def test_scrub_redacts_secret_key_names(key: str) -> None:
-    assert scrub({key: "LEAK"}) == {key: REDACTED}
-    assert scrub({"nested": {"list": [{key: "LEAK"}]}}) == {"nested": {"list": [{key: REDACTED}]}}
-    with pytest.raises(SecretLeak):
-        scrub({key: "LEAK"}, strict=True)
+    assert redact_outbound({key: "LEAK"}) == {key: REDACTED}
+    assert redact_outbound({"nested": {"list": [{key: "LEAK"}]}}) == {"nested": {"list": [{key: REDACTED}]}}
 
 
 @pytest.mark.parametrize("key", PLAIN_KEYS)
 def test_scrub_keeps_keys_that_only_resemble_secrets(key: str) -> None:
-    assert scrub({key: "value"}, strict=True) == {key: "value"}
+    assert redact_outbound({key: "value"}) == {key: "value"}
 
 
 def test_scrub_checks_strings_everywhere_including_lists() -> None:
@@ -127,24 +126,20 @@ def test_scrub_checks_strings_everywhere_including_lists() -> None:
         "note": "прокси socks5://u:LEAK-proxypass@h:1",
         "items": ["ok", "Authorization: Bearer LEAK-bearer", ["token=LEAK-nested"]],
     }
-    out = scrub(data)
+    out = redact_outbound(data)
     assert "LEAK" not in json.dumps(out, ensure_ascii=False)
     assert out["items"][0] == "ok"
-    with pytest.raises(SecretLeak):
-        scrub({"items": ["token=LEAK"]}, strict=True)
 
 
 def test_scrub_replaces_unknown_objects_with_type_name() -> None:
-    out = scrub({"obj": _Ctx("u", "LEAK-dataclass"), "typed": SecretStr("x"), "raw": b"x"})
-    assert out == {"obj": "<_Ctx>", "typed": REDACTED, "raw": REDACTED}
-    with pytest.raises(SecretLeak):
-        scrub({"obj": _Ctx("u", "LEAK")}, strict=True)
+    out = event_data({"obj": _Ctx("u", "LEAK-dataclass"), "typed": SecretStr("x"), "raw": b"x"})
+    assert out == {"obj": "<_Ctx>", "typed": "x", "raw": "<bytes>"}
 
 
 def test_scrub_keeps_plain_scalars() -> None:
     uid = uuid4()
     data = {"count": 3, "ratio": 0.5, "ok": True, "none": None, "id": uid, "wait": timedelta(seconds=90)}
-    assert scrub(data, strict=True) == {
+    assert event_data(data) == {
         "count": 3,
         "ratio": 0.5,
         "ok": True,
@@ -172,7 +167,7 @@ def _log(sink: LeaseLogSink, ctx: LeaseContext, message: str, *args: Any, **extr
         _current.reset(token)
 
 
-def test_sink_scrubs_fields_and_message() -> None:
+def test_sink_keeps_fields_and_message() -> None:
     sink, ctx = LeaseLogSink(), _context()
     _log(
         sink,
@@ -185,8 +180,8 @@ def test_sink_scrubs_fields_and_message() -> None:
         attempt=3,
     )
     (entry,) = sink.drain(ctx.lease_id)
-    assert "LEAK" not in entry.message and "LEAK" not in json.dumps(entry.fields)
-    assert entry.fields["attempt"] == 3 and entry.fields["proxy"] == REDACTED
+    assert "LEAK-msg" in entry.message and "LEAK-nested" in json.dumps(entry.fields)
+    assert entry.fields["attempt"] == 3 and entry.fields["proxy"] == "socks5://u:LEAK-extra@h:1"
 
 
 def test_sink_limits_field_and_entry_size() -> None:

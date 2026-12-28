@@ -9,7 +9,7 @@ from identity_hub.errors import ProxyAssignmentConflict, ValidationFailed
 from identity_hub.events import EventDraft
 from identity_hub.proxy_allocator import revise_policy
 from identity_hub.proxy_finalization import finalize
-from identity_hub.proxy_issuance import request_base, request_snapshot
+from identity_hub.proxy_issuance import has_managed_group, request_base, request_snapshot
 
 if TYPE_CHECKING:
     from identity_hub._space import SpaceBase
@@ -43,14 +43,14 @@ async def reconcile(
     subject = binding.allocation_id if binding else rows[0].id
     assert subject is not None
     current_service = await space.hub.resolve_service(identity.service)
-    fresh = pool._for_service(current_service)
+    fresh = await pool._for_service(current_service, tx=tx)
     primary = await tx.proxy_group(fresh.proxy_policy.group) if fresh.proxy_policy else None
     if request_base(fresh, primary) != request_base(pool, primary):
         raise ProxyAssignmentConflict("policy_changed", subject)
     if (
         fresh.proxy_policy is not None
         and fresh.proxy_policy.binding is not None
-        and (primary is None or primary.capacity_accounting != "allocations")
+        and not await has_managed_group(tx, fresh._proxy_rules.rules.groups or (), primary)
     ):
         raise ValidationFailed("proxy binding policy requires allocations accounting")
     changed = []

@@ -12,10 +12,8 @@ from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel
-from pydantic_core import to_jsonable_python
 
-from identity_hub._space import SpaceBase, require_actor_and_reason
-from identity_hub.crypto import associated_data, credential_associated_data, reveal
+from identity_hub._space import SpaceBase
 from identity_hub.domain.credentials import (
     ACTIVE,
     DISABLED,
@@ -26,7 +24,9 @@ from identity_hub.domain.credentials import (
     validity_code,
 )
 from identity_hub.domain.data import validate_json_payload, validate_model
-from identity_hub.domain.idempotency import SECRETS_FAMILY, keyed_fingerprint, namespace
+from identity_hub.domain.fingerprint import value_fingerprint as hash_payload
+from identity_hub.domain.idempotency import SECRETS_FAMILY, command_fingerprint, namespace
+from identity_hub.domain.payloads import json_value, model_from_payload, payload_dict, reveal
 from identity_hub.domain.regions import Command
 from identity_hub.enums import AuthState
 from identity_hub.errors import NotFound, TransitionNotAllowed, ValidationFailed
@@ -69,12 +69,12 @@ class SecretsAdminMixin(SpaceBase):
         idempotency_key: str | None = None,
         reset_auth: bool = False,
     ) -> None:
-        """Заменить credentials (валидация схемой сервиса, шифрование до транзакции)."""
+        """Заменить credentials (валидация схемой сервиса до транзакции)."""
         async with self._tx(own=True) as tx:
             service = await self.hub.resolve_service((await self._identity(tx, identity_id)).service)
         model = validate_model(service.credentials, credentials, "credentials")
-        payload = self.hub._seal_stored_model(model, associated_data("ih_credentials", identity_id))
-        value_fingerprint = self.hub._value_fingerprint(model)
+        payload = payload_dict(model)
+        value_fingerprint = hash_payload(model)
         command = {"identity_id": identity_id, "reset_auth": reset_auth}
         async with self._tx(checked=idempotency_key is None) as tx:
             if not await self._claim_secret_command(
@@ -122,8 +122,8 @@ class SecretsAdminMixin(SpaceBase):
         )
         if expires_at is None:
             expires_at = service.session_expiry(model)
-        payload = self.hub._seal_stored_model(model, associated_data("ih_sessions", identity_id, slot))
-        value_fingerprint = self.hub._value_fingerprint(model)
+        payload = payload_dict(model)
+        value_fingerprint = hash_payload(model)
         command = {"identity_id": identity_id, "slot": slot, "expires_at": expires_at, "mode": mode}
         if expected_session_revision is not None:  # без условия отпечаток команды прежний
             command["expected_session_revision"] = expected_session_revision
@@ -169,31 +169,26 @@ class SecretsAdminMixin(SpaceBase):
     ) -> bool:
         """Занять ключ команды с секретами (D-208); `False` — повтор уже выполненной команды.
 
-        Отпечаток — по HMAC-тегам секрета ключом отпечатков: ни секрет, ни тег не хранятся.
+        Отпечаток учитывает значение доступа.
         Ключ берётся первым (порядок блокировок, п. 0), затем сверяется `expected_revision`.
         """
         if key is None:
             return True
         if not key or len(key) > 256:
             raise ValidationFailed("idempotency_key: от 1 до 256 символов")
-        keyring = self.hub._fingerprints
-        keyed = keyed_fingerprint(
+        fingerprint = command_fingerprint(
             operation,
             command,
-            {"value": to_jsonable_python(reveal(model.model_dump()))},
-            tags=keyring.tags,
-            active_key_id=keyring.active_key_id,
+            {"value": json_value(model.model_dump())},
         )
         claim = await tx.claim_idempotency_key(
             IdempotencyRequest(
                 namespace=namespace(tx.space.id, SECRETS_FAMILY),
                 key=key,
                 operation=operation,
-                fingerprint=keyed.fingerprint,
+                fingerprint=fingerprint,
                 ttl=self.hub.retention.operation_keys,
                 owner_identity_id=command["identity_id"],
-                fingerprint_key_id=keyed.key_id,
-                alternates=keyed.alternates,
             )
         )
         await self._check_expected(tx)
@@ -204,85 +199,36 @@ class SecretsAdminMixin(SpaceBase):
         if key is not None:
             await tx.complete_idempotency_key(namespace(tx.space.id, SECRETS_FAMILY), key, "succeeded")
 
-    async def _reveal_secret(
-        self, identity_id: UUID, field: str, *, actor: str, reason: str
-    ) -> dict[str, Any]:
-        """Раскрыть секрет для админки: `credentials`, `session[:slot]`, `profile`, `evidence:<factor>`.
-
-        Событие аудита пишется в той же транзакции, что и чтение (S-7): без записи нет и раскрытия.
-        """
-        actor, reason = require_actor_and_reason(actor, reason, "раскрытие секрета")
+    async def _reveal_secret(self, identity_id: UUID, field: str) -> dict[str, Any]:
+        """Прочитать значение указанной записи вне аренды."""
         kind, _, key = field.partition(":")
-        audit: dict[str, str] = {}  # вид и имя записи credentials — в событие, значение — нет
         async with self._tx(own=True) as tx:
             row = await self._identity(tx, identity_id)
             service = await self.hub.resolve_service(row.service)
             if kind == "credentials":
                 payload = await tx.get_credentials(identity_id)
-                value = (
-                    self.hub._open_stored_model(
-                        service.credentials, payload, associated_data("ih_credentials", identity_id)
-                    )
-                    if payload
-                    else None
-                )
+                value = model_from_payload(service.credentials, payload) if payload is not None else None
             elif kind == "credential" and "/" in key:
                 cred_kind, _, cred_name = key.partition("/")
                 schema = service.credential_schema(cred_kind)
                 record = await tx.get_credential(identity_id, cred_kind, cred_name)
-                value = (
-                    self.hub._open_stored_model(
-                        schema, record[0], credential_associated_data(identity_id, cred_kind, cred_name)
-                    )
-                    if record
-                    else None
-                )
-                audit = {"kind": cred_kind, "name": cred_name}
+                value = model_from_payload(schema, record[0]) if record else None
             elif kind == "session":
                 slot = key or "default"
                 found = await tx.get_session(identity_id, slot)
-                value = (
-                    self.hub._open_stored_model(
-                        service.session_schema(slot),
-                        found[0],
-                        associated_data("ih_sessions", identity_id, slot),
-                    )
-                    if found
-                    else None
-                )
-            elif kind == "profile":
-                secret = await tx.get_profile_secret(identity_id)
-                value = (
-                    self.hub._open_stored_json(
-                        secret, associated_data("ih_identities", identity_id, "profile")
-                    )
-                    if secret
-                    else None
-                )
+                value = model_from_payload(service.session_schema(slot), found[0]) if found else None
             elif kind == "evidence" and key:
                 spec = service.verification(key)
                 ver = await tx.load_verification(identity_id, key)
                 value = (
-                    self.hub._open_stored_model(
-                        spec.evidence, ver.evidence, associated_data("ih_verifications", identity_id, key)
-                    )
-                    if spec.evidence and ver and ver.evidence
+                    spec.evidence.model_validate(ver.evidence)
+                    if spec.evidence is not None and ver is not None and ver.evidence is not None
                     else None
                 )
             else:
                 raise ValidationFailed(f"неизвестное поле секрета {field!r}")
             if value is None:
                 raise NotFound("secret", f"{identity_id}/{field}")
-            await self._emit(
-                tx,
-                EventDraft(
-                    "identity.secret.revealed",
-                    actor=actor,
-                    service=row.service,
-                    identity_id=identity_id,
-                    data={"field": field, "reason": reason, **audit},
-                ),
-            )
         revealed: dict[str, Any] = reveal(value)
         return revealed
 
@@ -309,8 +255,8 @@ class CredentialsMixin(SpaceBase):
         public = dict(public_value) if public_value is not None else None
         if public is not None:
             validate_json_payload(public, "public_value")  # открытая часть: только JSON, с лимитом размера
-        payload = self.hub._seal_stored_model(model, credential_associated_data(identity_id, kind, name))
-        value_fingerprint = self.hub._value_fingerprint(model)
+        payload = payload_dict(model)
+        value_fingerprint = hash_payload(model)
         async with self._tx() as tx:
             await prepare_proxy(tx, identity_id)
             row = await self._identity(tx, identity_id)

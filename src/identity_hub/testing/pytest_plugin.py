@@ -20,9 +20,7 @@ except ImportError:  # pragma: no cover - зависит от окружения
     pytest_asyncio = None  # type: ignore[assignment]
 
 from identity_hub.clock import FakeClock
-from identity_hub.crypto import StaticSecretsProvider
 from identity_hub.hub import IdentityHub, SpaceHandle
-from identity_hub.protocols import SecretsProvider
 from identity_hub.service import Service
 from identity_hub.testing.factories import make_identity, make_service
 from identity_hub.testing.memory import MemoryStore
@@ -31,7 +29,6 @@ __all__ = [
     "identity_hub",
     "identity_hub_clock",
     "identity_hub_make_identity",
-    "identity_hub_secrets",
     "identity_hub_service",
     "identity_hub_services",
     "identity_hub_space",
@@ -42,11 +39,6 @@ __all__ = [
 @pytest.fixture
 def identity_hub_clock() -> FakeClock:
     return FakeClock()
-
-
-@pytest.fixture
-def identity_hub_secrets() -> SecretsProvider:
-    return StaticSecretsProvider({"testing": b"\x49" * 32}, "testing")
 
 
 @pytest.fixture
@@ -88,15 +80,12 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
 async def identity_hub(
     identity_hub_store: MemoryStore,
     identity_hub_clock: FakeClock,
-    identity_hub_secrets: SecretsProvider,
     identity_hub_services: Sequence[Service],
 ) -> IdentityHub:
     hub = IdentityHub(
-        secrets=identity_hub_secrets,
         services=identity_hub_services,
         store=identity_hub_store,
         clock=identity_hub_clock,
-        strict_events=True,
     )
     await hub.start()
     return hub

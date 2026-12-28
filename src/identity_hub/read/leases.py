@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from identity_hub._space import SpaceBase
@@ -101,6 +102,28 @@ class LeaseDashboard:
 class LeaseHistoryPage:
     items: tuple[LeaseReadRow, ...]
     next_before: tuple[datetime, UUID] | None
+
+
+@dataclass(frozen=True, slots=True)
+class LeaseLogItem:
+    """Запись журнала воркера по аренде: время на воркере, уровень `logging`, текст и поля `extra`."""
+
+    id: int
+    lease_id: UUID
+    identity_id: UUID
+    ts: datetime
+    level: int
+    level_name: str
+    message: str
+    fields: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class LeaseLogPage:
+    """Страница журнала аренды по возрастанию `id`; `next_after` — курсор следующей страницы."""
+
+    items: tuple[LeaseLogItem, ...]
+    next_after: int | None
 
 
 def _matches(row: LeaseReadRow, filters: LeaseFilters) -> bool:
@@ -312,3 +335,45 @@ class LeasesMixin(SpaceBase):
         items = tuple(rows[:limit])
         next_before = (items[-1].acquired_at, items[-1].lease_id) if len(rows) > limit and items else None
         return LeaseHistoryPage(items, next_before)
+
+    async def _lease_log_page(
+        self,
+        lease_id: UUID,
+        *,
+        limit: int = 100,
+        after: int | None = None,
+        min_level: int | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> LeaseLogPage:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+            raise ValidationFailed("limit: от 1 до 200")
+        if after is not None and (isinstance(after, bool) or not isinstance(after, int) or after < 0):
+            raise ValidationFailed("after: целое число не меньше 0")
+        if min_level is not None and (
+            isinstance(min_level, bool) or not isinstance(min_level, int) or min_level < 0
+        ):
+            raise ValidationFailed("min_level: уровень logging, целое число не меньше 0")
+        for name, value in (("since", since), ("until", until)):
+            if value is not None and value.utcoffset() is None:
+                raise ValidationFailed(f"{name}: нужно время с часовым поясом")
+        if since is not None and until is not None and since >= until:
+            raise ValidationFailed("since должно быть раньше until")
+        async with self._tx(own=True) as tx:
+            rows = await tx.lease_log_page(
+                lease_id, limit=limit + 1, after=after, min_level=min_level, since=since, until=until
+            )
+        items = tuple(
+            LeaseLogItem(
+                id=row.id,
+                lease_id=row.lease_id,
+                identity_id=row.identity_id,
+                ts=row.ts,
+                level=row.level,
+                level_name=logging.getLevelName(row.level),
+                message=row.message,
+                fields=row.fields,
+            )
+            for row in rows[:limit]
+        )
+        return LeaseLogPage(items, items[-1].id if len(rows) > limit and items else None)

@@ -52,28 +52,15 @@ for worker in hub.workers:                       # dispatch, maintenance, reconc
 - `revision` — ревизия аккаунта после команды, которая записала событие (`D-205`). Ревизия растёт
   на 1 за команду, изменившую аккаунт: создание, правка тегов, меток, профиля, заметки,
   lifecycle, регионов, связей, требований, верификации, credentials и сессий. Все события одной
-  команды несут одну ревизию. Захват и освобождение аренды, операции, прокси, раскрытие секрета
-  (`identity.secret.revealed`), исчерпание квоты и `identity.state.drift` ревизию не меняют.
+  команды несут одну ревизию. Захват и освобождение аренды, операции, прокси, исчерпание квоты и `identity.state.drift` ревизию не меняют.
   У событий без аккаунта и у событий, записанных до миграции `0017`, — `None`.
 
-Секреты в `data` не попадают. На `[redacted]` заменяются:
+Журнал сохраняет значения полей и строк, переданные приложением. Даты, UUID и перечисления
+приводятся к JSON, неизвестные объекты заменяются именем типа. Перед записью длинные тексты
+укорачиваются, например `raw_status` до 128 символов и `code` до 64.
 
-- значения полей, чьё имя называет секрет: `password`, `bot_token`, `api_key`, `auth_key`,
-  `authorization`, `cookie`, `credentials`, `evidence`, `jwt`, `otp`, `passphrase`, `proxy`,
-  `secret`, `totp` и подобные. Сравнивается главное слово имени, поэтому `tokens_used`,
-  `password_changed_at` и `proxy_id` остаются как есть;
-- `SecretStr`, `SecretValue`, `bytes` и pydantic-модели;
-- учётные данные внутри строк, в том числе в списках: `scheme://user:pass@host`, query-строка
-  URL, `Bearer …`, `password=…`.
-
-Объект неизвестного типа заменяется именем типа (`<MyContext>`). С
-`IdentityHub(strict_events=True)` вместо вырезания бросается `SecretLeak` — удобно в тестах.
-
-Текст, который приходит из вашего кода и от платформы, перед записью укорачивается и проходит
-ту же очистку: `raw_status` (до 128 символов) и `code` (до 64) из `Fault` и `ProbeResult`,
-`hint` из `LoginChallenge` (до 256), причины команд и override (до 1000). Текст исключения,
-упавшего в теле аренды или операции, не сохраняется вовсе: в `last_error` истории аренды и в
-`data.error` событий `lease.*` и `operation.failed` остаётся только имя типа исключения.
+Исходящие вебхуки и уведомления Telegram маскируют секретные поля и учётные данные в тексте,
+например `scheme://user:pass@host`, `Bearer …` и `password=…`.
 
 **Персональные данные.** `identity.registered` и `identity.deleted` несут `external_ref`
 (телефон, email) и `labels` — это часть контракта событий: по ним ваша система сопоставляет
@@ -95,9 +82,10 @@ for worker in hub.workers:                       # dispatch, maintenance, reconc
 | Аккаунт | `identity.registered`, `imported`, `updated`, `deleted`, `lifecycle.changed` | Синхронизация с вашей CRM |
 | Состояния | `identity.standing.changed`, `auth.changed`, `availability.changed`, `verification.changed`, `tier.reached/lost`, `state.overridden`, `state.drift` | Реакция на баны, разлогины, карантин |
 | Вход | `identity.login.succeeded/failed`, `identity.challenge.opened/answered/expired`, `identity.diagnostic.started` | Показать оператору, что нужен SMS-код |
-| Секреты | `identity.credentials.updated`, `session.updated`, `secret.revealed` | Аудит |
-| Прокси | `proxy.status.changed`, `proxy.binding.changed`, `proxy.binding.policy_reconciled`, `proxy.group.configured`, `proxy.reservation.*`, `proxy.allocation.*`, `proxy.pool.exhausted`, `proxy.checker.failed`, `proxy.disabled`, `proxy.enabled`, `proxy.updated`, `proxy.deleted`, `proxy.secret.revealed` | Мониторинг прокси, аудит |
+| Секреты | `identity.credentials.updated`, `session.updated` | Аудит |
+| Прокси | `proxy.status.changed`, `proxy.binding.changed`, `proxy.binding.policy_reconciled`, `proxy.group.configured`, `proxy.reservation.*`, `proxy.allocation.*`, `proxy.pool.exhausted`, `proxy.checker.failed`, `proxy.disabled`, `proxy.enabled`, `proxy.updated`, `proxy.deleted` | Мониторинг прокси, аудит |
 | Пулы | `pool.capacity.low/empty/ok`, `identity.quota.exhausted`, `worker.leases_lost` | Нехватка и восстановление ёмкости, проблемы воркеров |
+| Пространство | `space.updated` | Аудит смены названия и часового пояса |
 
 События аренд и операций (`lease.*`, `operation.*`) и `dispatcher.event.skipped` — журнальные: они видны в
 `space.admin.event_page(filters=EventFilters(include_journal=True))`, но подписчикам и вебхукам не
@@ -139,6 +127,10 @@ for worker in hub.workers:                       # dispatch, maintenance, reconc
 События `service.definition.*` глобальны для реестра: у них `space="__global__"`.
 Они содержат только имена изменённых полей; значение `config` в журнал не записывается.
 
+`space.updated` пишет `hub.spaces.update`: `changed_fields` — изменённые поля (`title`,
+`timezone`), `title` и `timezone` — значения после правки, `previous` — прежние значения
+изменённых полей, `reason` — причина, если её передали.
+
 <!-- event-data:start -->
 | Тип | Ключи `data` |
 |---|---|
@@ -147,7 +139,6 @@ for worker in hub.workers:                       # dispatch, maintenance, reconc
 | `admin.events.exported` | `count`, `filter_fingerprint`, `format`, `reason` |
 | `admin.import.changed` | `action`, `count`, `reason`, `run_id`, `service` |
 | `admin.integration.changed` | `action`, `outcome`, `reason`, `resource_id`, `resource_kind` |
-| `admin.secrets.converted` | `count`, `to` |
 | `dispatcher.event.skipped` | `attempts`, `consumer`, `error`, `event_id`, `type` |
 | `identity.auth.changed` | `actor`, `code`, `from`, `key`, `raw_status`, `reason`, `region`, `source`, `to`, `until` |
 | `identity.availability.changed` | `actor`, `code`, `from`, `key`, `raw_status`, `reason`, `region`, `source`, `to`, `until` |
@@ -166,7 +157,6 @@ for worker in hub.workers:                       # dispatch, maintenance, reconc
 | `identity.registered` | `auth`, `external_ref`, `labels`, `lifecycle`, `links`, `tags` |
 | `identity.requirement.added` | `code`, `deadline`, `since` |
 | `identity.requirement.resolved` | `code`, `reason` |
-| `identity.secret.revealed` | `field`, `kind`, `name`, `reason` |
 | `identity.session.updated` | `code`, `expires_at`, `fields`, `mode`, `reason`, `replaced_id`, `session_id`, `session_revision`, `slot` |
 | `identity.standing.changed` | `actor`, `code`, `from`, `key`, `raw_status`, `reason`, `region`, `source`, `to`, `until` |
 | `identity.state.drift` | `cause`, `key`, `observed`, `raw_status`, `region`, `source`, `state` |
@@ -202,7 +192,6 @@ for worker in hub.workers:                       # dispatch, maintenance, reconc
 | `proxy.disabled` | `host`, `pool`, `port`, `reason`, `unbound` |
 | `proxy.enabled` | `host`, `pool`, `port` |
 | `proxy.pool.exhausted` | `pool`, `proxy_pool` |
-| `proxy.secret.revealed` | `reason` |
 | `proxy.status.changed` | `actor`, `code`, `from`, `host`, `key`, `pool`, `port`, `raw_status`, `reason`, `region`, `source`, `to`, `until` |
 | `proxy.updated` | `fields`, `from_host`, `from_pool`, `from_port`, `from_scheme`, `host`, `pool`, `port` |
 | `session.saved` | `mode`, `replaced_id`, `session_id`, `session_revision`, `slot` |
@@ -210,6 +199,7 @@ for worker in hub.workers:                       # dispatch, maintenance, reconc
 | `service.definition.disabled` | `changed_fields`, `name`, `reason`, `revision`, `template` |
 | `service.definition.enabled` | `changed_fields`, `name`, `revision`, `template` |
 | `service.definition.updated` | `changed_fields`, `name`, `revision`, `template` |
+| `space.updated` | `changed_fields`, `previous`, `reason`, `timezone`, `title` |
 | `webhook.endpoint.disabled` | `endpoint_id`, `failure_streak` |
 | `worker.leases_lost` | `count`, `holder` |
 <!-- event-data:end -->

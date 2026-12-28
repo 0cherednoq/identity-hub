@@ -5,7 +5,6 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -22,12 +21,10 @@ from identity_hub import (
     SecretValue,
     SpaceHandle,
     StaleFencing,
-    ValidationFailed,
 )
 from identity_hub.lease import Lease
 from identity_hub.pool import Pool
 from identity_hub.proxies import parse_proxy_url
-from identity_hub.read.events import EventFilters
 from identity_hub.store.base import LeaseRow
 
 pytestmark = pytest.mark.conformance
@@ -106,7 +103,8 @@ async def test_lease_proxy_is_secret_value(hub_under_test: IdentityHub, space: S
     async with space.pools.define("px", service="proxied", holder="w").lease() as lease:
         proxy = lease.proxy
         assert isinstance(proxy, SecretValue)
-        assert "PROXY-PW" not in repr(proxy) and "PROXY-PW" not in f"{proxy}"
+        assert isinstance(proxy, str) and str(proxy) == PROXY_URL
+        assert proxy.dump.httpx() == PROXY_URL
         assert proxy.reveal() == PROXY_URL
     with pytest.raises(LeaseLost):
         _ = lease.proxy
@@ -115,53 +113,22 @@ async def test_lease_proxy_is_secret_value(hub_under_test: IdentityHub, space: S
 # ---------------------------------------------------------------- R2-S10
 
 
-async def _events(space: SpaceHandle, type_: str) -> list[Any]:
-    page = await space.admin.event_page(filters=EventFilters(type=type_))
-    return list(page.items)
-
-
-async def test_proxy_url_is_revealed_with_audit_event(space: SpaceHandle) -> None:
-    """R2-S10: URL прокси с паролем выдаётся только с автором и причиной, раскрытие — в журнале."""
+async def test_proxy_url_and_secret_without_audit(space: SpaceHandle) -> None:
     proxy = await space.proxies.create(PROXY_URL, group="g")
 
     assert await space.proxies.url(proxy.id, actor="ops:ivan", reason="проверка канала") == PROXY_URL
 
-    (event,) = await _events(space, "proxy.secret.revealed")
-    assert (event.actor, event.proxy_id, event.severity) == ("ops:ivan", proxy.id, "warning")
-    assert dict(event.data) == {"reason": "проверка канала"}
-
-
-@pytest.mark.parametrize(("actor", "reason"), [("", "r"), ("  ", "r"), ("ops", ""), ("ops", " \t")])
-async def test_proxy_url_requires_actor_and_reason(space: SpaceHandle, actor: str, reason: str) -> None:
-    proxy = await space.proxies.create(PROXY_URL, group="g")
-    with pytest.raises(ValidationFailed):
-        await space.proxies.url(proxy.id, actor=actor, reason=reason)
-    with pytest.raises(TypeError):
-        await space.proxies.url(proxy.id)  # type: ignore[call-arg]
-    assert await _events(space, "proxy.secret.revealed") == []
-
-
-@pytest.mark.parametrize(("actor", "reason"), [("", "r"), (" ", "r"), ("admin", ""), ("admin", "   ")])
-async def test_secret_reveal_requires_actor_and_reason(space: SpaceHandle, actor: str, reason: str) -> None:
-    """R2-S10: `reason=None` и `actor=' '` больше не дают раскрыть секрет."""
     identity = await space.identities.create(
         IdentityCreate(service="fake_tg", external_ref="+3", credentials={"phone": "+3", "password": "PW"}),
         actor="test",
     )
-    with pytest.raises(ValidationFailed):
-        await space.secrets.reveal(identity.id, SecretRef.CREDENTIALS, actor=actor, reason=reason)
-    with pytest.raises(TypeError):
-        await space.secrets.reveal(identity.id, SecretRef.CREDENTIALS, actor="admin")  # type: ignore[call-arg]
-    with pytest.raises(ValidationFailed):
-        await space.secrets.reveal(identity.id, SecretRef.CREDENTIALS, actor="admin", reason=None)  # type: ignore[arg-type]
-    assert await _events(space, "identity.secret.revealed") == []
-
-    revealed = await space.secrets.reveal(
-        identity.id, SecretRef.CREDENTIALS, actor=" admin ", reason=" аудит "
-    )
-    assert revealed["password"] == "PW"
-    (event,) = await _events(space, "identity.secret.revealed")
-    assert (event.actor, event.data["reason"]) == ("admin", "аудит")
+    before = (await space.admin.event_page()).items
+    assert await space.proxies.url(proxy.id) == PROXY_URL
+    assert (await space.secrets.reveal(identity.id, SecretRef.CREDENTIALS))["password"] == "PW"
+    assert (await space.secrets.reveal(identity.id, SecretRef.CREDENTIALS, actor="ops", reason="тест"))[
+        "password"
+    ] == "PW"
+    assert (await space.admin.event_page()).items == before
 
 
 # ---------------------------------------------------------------- R2-S14, R2-F19

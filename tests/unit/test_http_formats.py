@@ -96,10 +96,10 @@ def test_aiohttp_and_scrapy_shapes_and_losses() -> None:
         Cookies([rich]).dump.scrapy(strict=True)
 
 
-def test_proxy_url_is_masked_and_has_client_shapes() -> None:
+def test_proxy_url_is_a_string_and_has_client_shapes() -> None:
     proxy = ProxyUrl("socks5://us%40er:p%3Ass@proxy.example:1080")
     assert isinstance(proxy, SecretValue)
-    assert "p%3Ass" not in repr(proxy) and "p%3Ass" not in str(proxy)
+    assert "p%3Ass" in str(proxy) and proxy.reveal() == str(proxy)
     assert proxy.dump.playwright() == {
         "server": "socks5://proxy.example:1080",
         "username": "us@er",

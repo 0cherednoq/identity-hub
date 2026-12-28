@@ -11,7 +11,6 @@ from identity_hub import (
     IdentityHub,
     LeaseUnavailable,
     OnConflict,
-    StaticSecretsProvider,
     http_status,
 )
 from identity_hub.api._base import Namespace
@@ -24,7 +23,6 @@ pytestmark = pytest.mark.unit
 
 async def _space() -> object:
     hub = IdentityHub(
-        secrets=StaticSecretsProvider({"k": bytes(range(32))}, "k"),
         services=[make_service("svc")],
         store=MemoryStore(),
     )
@@ -120,7 +118,22 @@ def test_actor_is_required_keyword_everywhere() -> None:
         if (actor := inspect.signature(function).parameters.get("actor")) is not None  # type: ignore[arg-type]
         and (actor.default is not inspect.Parameter.empty or actor.kind is not inspect.Parameter.KEYWORD_ONLY)
     ]
-    assert optional == []
+    # Осознанные исключения:
+    # - Proxies.url, Secrets.reveal — автор не нужен после удаления шифрования (D-370);
+    # - IdentityData.save — прежние вызовы space.data.save без автора работают.
+    #   Автор по умолчанию — "system".
+    # - LeaseData.* — автор по умолчанию держатель аренды;
+    # - Fields.init_history, Proxies.create_many — служебный автор по умолчанию ("init-history", "import").
+    assert optional == [
+        "Fields.init_history",
+        "IdentityData.save",
+        "LeaseData.increment",
+        "LeaseData.patch",
+        "LeaseData.save",
+        "Proxies.create_many",
+        "Proxies.url",
+        "Secrets.reveal",
+    ]
 
 
 async def test_refresh_and_recheck_return_dto() -> None:

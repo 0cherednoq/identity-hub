@@ -6,19 +6,15 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-
 import pytest
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from identity_hub.crypto import associated_data
 from identity_hub.errors import ConcurrentModification, NotFound, ValidationFailed
-from identity_hub.hub import IdentityHub, SpaceHandle
+from identity_hub.hub import SpaceHandle
 from identity_hub.postgres.models import EventRecord, IdentityRecord
 from tests.fixtures.api import register
-from tests.fixtures.services import FAKE_TG
 
 pytestmark = pytest.mark.pg
 
@@ -64,24 +60,6 @@ async def test_profile_merge_and_attributes(space: SpaceHandle) -> None:
         await space._update_profile(r.identity_id, {"birthday": "not a date"})
     row = await space._set_attributes(r.identity_id, {"device": "iphone"})
     assert row.attributes == {"device": "iphone", "app_version": "10.0"}
-
-
-async def test_encrypted_profile_update(
-    hub: IdentityHub, sessionmaker: async_sessionmaker[AsyncSession]
-) -> None:
-    hub.register_service(replace(FAKE_TG, name="secret_tg", profile_encrypted=True))
-    await hub.start()
-    space = hub.space("s", create=True)
-    r = await register(
-        space, service="secret_tg", external_ref="+9", profile={"first_name": "Olena", "country": "UA"}
-    )
-    row = await space._update_profile(r.identity_id, {"last_name": "K"})
-    assert row.profile == {"country": "UA"}
-    async with space._tx() as tx:
-        payload = await tx.get_profile_secret(r.identity_id)
-    assert payload is not None
-    secret = hub._envelope.open_json(payload, associated_data("ih_identities", r.identity_id, "profile"))
-    assert secret == {"first_name": "Olena", "last_name": "K"}
 
 
 async def test_delete_restricted_by_links(

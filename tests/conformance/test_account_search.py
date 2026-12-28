@@ -12,9 +12,8 @@ from uuid import UUID, uuid4
 import pytest
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from tests.conftest import TEST_KEYS
 
-from identity_hub import IdentityCreate, IdentityHub, SpaceHandle, StaticSecretsProvider, ValidationFailed
+from identity_hub import IdentityCreate, IdentityHub, SpaceHandle, ValidationFailed
 from identity_hub.clock import FakeClock
 from identity_hub.read.search import AccountSearchOptions
 from identity_hub.service import Service
@@ -41,12 +40,11 @@ GAME = Service(
 async def hub(
     request: pytest.FixtureRequest, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> AsyncIterator[IdentityHub]:
-    secrets = StaticSecretsProvider(TEST_KEYS, "k1")
     if request.param == "memory":
         clock = FakeClock(datetime(2026, 1, 1, tzinfo=UTC))
-        instance = IdentityHub(secrets=secrets, services=[GAME], store=MemoryStore(clock), clock=clock)
+        instance = IdentityHub(services=[GAME], store=MemoryStore(clock), clock=clock)
     else:
-        instance = IdentityHub(sessionmaker, secrets, [GAME])
+        instance = IdentityHub(sessionmaker, services=[GAME])
     await instance.start()
     yield instance
 
@@ -89,9 +87,8 @@ async def test_second_page_when_sorting_by_numeric_profile_field(space: SpaceHan
 
     refs = await _refs(space, "profile:level")
 
-    # поле профиля сортируется как текст: "100" < "25" < "30" < "4"; без значения — в конце
-    assert refs == ["c", "d", "a", "b", "e"]
-    assert await _refs(space, "profile:level", desc=True) == ["b", "a", "d", "c", "e"]
+    assert refs == ["b", "d", "a", "c", "e"]
+    assert await _refs(space, "profile:level", desc=True) == ["c", "a", "d", "b", "e"]
 
 
 async def test_boolean_profile_field_sorts_the_same_on_both_backends(space: SpaceHandle) -> None:

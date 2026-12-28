@@ -80,10 +80,7 @@ async def test_proxy_row_with_impossible_numbers_is_rejected(
         "host": "proxy.example.test",
         "port": 1080,
         "fingerprint": uuid4().hex,
-        "key_id": "k1",
-        "wrapped_dek": b"",
-        "nonce": b"",
-        "ciphertext": b"",
+        "payload": {},
         **columns,
     }
     with pytest.raises(IntegrityError):

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-from datetime import date
 from uuid import UUID
 
 import pytest
@@ -13,14 +11,13 @@ from hypothesis import strategies as st
 from identity_hub.domain.data import (
     build_search_text,
     short_id,
-    split_profile,
     validate_labels,
     validate_model,
     validate_tags,
 )
 from identity_hub.domain.query import MIN_TERM_LENGTH, parse_query
 from identity_hub.errors import ValidationFailed
-from tests.fixtures.services import FAKE_TG, TgCredentials, TgProfile
+from tests.fixtures.services import FAKE_TG, TgCredentials
 
 pytestmark = pytest.mark.unit
 
@@ -52,17 +49,6 @@ def test_validate_model_collects_errors() -> None:
     assert any("credentials.phone" in e for e in exc.value.errors)
 
 
-def test_split_profile_plain_and_encrypted() -> None:
-    profile = TgProfile(first_name="Olena", country="UA", birthday=date(1990, 5, 1))
-    open_part, secret = split_profile(FAKE_TG, profile)
-    assert open_part == {"first_name": "Olena", "country": "UA", "birthday": "1990-05-01"}
-    assert secret is None
-    encrypted = replace(FAKE_TG, profile_encrypted=True)
-    open_part, secret = split_profile(encrypted, profile)
-    assert open_part == {"country": "UA"}
-    assert secret == {"first_name": "Olena", "birthday": "1990-05-01"}
-
-
 def test_search_text() -> None:
     text = build_search_text(
         FAKE_TG,
@@ -74,12 +60,6 @@ def test_search_text() -> None:
     )
     assert text == "+380501112233 olena shevchenko farm:3 vip:true куплен у ивана"
     assert short_id(ID) == "0000abcd"
-
-
-def test_search_text_does_not_leak_encrypted_profile() -> None:
-    encrypted = replace(FAKE_TG, profile_encrypted=True)
-    text = build_search_text(encrypted, ID, "ref", {"first_name": "Olena", "country": "UA"}, {}, None)
-    assert "olena" not in text
 
 
 def test_parse_query_example_from_spec() -> None:

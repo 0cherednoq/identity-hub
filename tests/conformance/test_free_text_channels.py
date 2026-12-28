@@ -81,19 +81,21 @@ async def test_operation_exception_text_is_not_stored(
     _assert_clean(await _events(space, "operation.failed"))
 
 
-async def test_explicit_release_error_is_sanitized(hub_under_test: IdentityHub, space: SpaceHandle) -> None:
+async def test_explicit_release_error_keeps_content_and_limit(
+    hub_under_test: IdentityHub, space: SpaceHandle
+) -> None:
     pool = await _pool(hub_under_test, space)
     lease = await pool.acquire()
     await lease.release("failed", error=f"упало на {PROXY_URL}: {'x' * 5000}")
     (history,) = await space.admin.lease_history(lease.identity_id)
     assert history.last_error is not None and history.last_error.startswith("упало на socks5://")
-    assert "PROXYPASS" not in history.last_error and len(history.last_error) <= 256
+    assert "PROXYPASS" in history.last_error and len(history.last_error) <= 256
 
 
-async def test_classifier_text_is_sanitized_in_events_and_card(
+async def test_classifier_text_is_kept_in_events_and_card(
     hub_under_test: IdentityHub, space: SpaceHandle
 ) -> None:
-    """R2-S06: `raw_status` и `code` из классификатора проходят санитайзер и лимит длины."""
+    """R2-S06: `raw_status` и `code` из классификатора сохраняются с ограничением длины."""
     pool = await _pool(hub_under_test, space, service="leaky")
     async with pool.lease() as lease:
         identity_id = lease.identity_id
@@ -103,11 +105,10 @@ async def test_classifier_text_is_sanitized_in_events_and_card(
 
     changed = await _events(space, "identity.auth.changed")
     assert changed, "наблюдение session_invalid должно дать событие"
-    _assert_clean(changed)
-    _assert_clean(await _events(space, "operation.failed"))
+    assert changed[0]["code"] == f"AUTH 401 for url {SECRET_URL}"[:64]
     card = await space.identities.card(identity_id)
     auth = [region for region in card.regions if region.region == "auth"]
-    _assert_clean([region.raw_status for region in auth])
+    assert auth[0].raw_status and "SESSION-KEY" in auth[0].raw_status
     assert all(region.raw_status is None or len(region.raw_status) <= 128 for region in auth)
     assert all(len(event["code"]) <= 64 for event in changed if event.get("code"))
 

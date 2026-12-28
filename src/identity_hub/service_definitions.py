@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from pydantic import BaseModel, ValidationError
 
 from identity_hub.api.identities import Page
+from identity_hub.domain.fingerprint import sha256
 from identity_hub.domain.redaction import sanitize_text
 from identity_hub.errors import (
     AlreadyExists,
@@ -117,7 +118,7 @@ class ServiceDefinitions:
         if not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 256:
             raise ValidationFailed("idempotency_key: from 1 to 256 characters")
         definition, service = await self._prepare_create(spec)
-        fingerprint = self._hub._fingerprints.tag(self._canonical(spec))
+        fingerprint = sha256(self._canonical(spec))
         row, created = await self._hub._store.create_service_definition(
             self._row(definition),
             idempotency_key=idempotency_key,

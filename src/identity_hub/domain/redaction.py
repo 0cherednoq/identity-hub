@@ -1,20 +1,14 @@
-"""Очистка свободного текста от секретов (S-8, F1.4).
-
-Свободный текст приходит извне: сообщения исключений, `raw_status` и `code` из классификатора
-ошибок и проб, `hint` запроса challenge, поля логов. В нём встречаются URL с ключами, URL прокси
-с паролем и заголовки авторизации. Такой текст сохраняется в истории аренды, событиях, вебхуках
-и карточке аккаунта, поэтому перед записью проходит `sanitize_text`.
-"""
+"""Маскирование исходящих сообщений и ограничение длины текста."""
 
 from __future__ import annotations
 
 import re
-from typing import Final
+from collections.abc import Mapping
+from typing import Any, Final
 
 __all__ = [
     "REDACTED",
     "TEXT_LIMIT",
-    "has_inline_secrets",
     "is_secret_key",
     "redact_inline_secrets",
     "sanitize_text",
@@ -99,12 +93,22 @@ def redact_inline_secrets(text: str) -> str:
     return _ASSIGNMENT.sub(rf"\1\2{REDACTED}", text)
 
 
-def has_inline_secrets(text: str) -> bool:
-    return redact_inline_secrets(text) != text
-
-
 def sanitize_text(value: str | None, *, limit: int = TEXT_LIMIT) -> str | None:
-    """Текст для хранения и событий: без встроенных секретов и не длиннее `limit` символов."""
+    """Обрезать текст до `limit` символов."""
     if value is None:
         return None
-    return redact_inline_secrets(str(value)[: limit * 4])[:limit]
+    return str(value)[:limit]
+
+
+def redact_outbound(value: Any) -> Any:
+    """Скрыть секретные поля и секреты внутри строк исходящего сообщения."""
+    if isinstance(value, Mapping):
+        return {
+            key: REDACTED if item is not None and is_secret_key(key) else redact_outbound(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_outbound(item) for item in value]
+    if isinstance(value, str):
+        return redact_inline_secrets(value)
+    return value

@@ -13,8 +13,9 @@ from pydantic import BaseModel, SecretStr
 
 from identity_hub._ids import new_id
 from identity_hub.api._base import Namespace
-from identity_hub.crypto import associated_data
 from identity_hub.domain.data import validate_json_payload
+from identity_hub.domain.payloads import payload_dict
+from identity_hub.domain.redaction import redact_inline_secrets, redact_outbound
 from identity_hub.enums import Severity
 from identity_hub.errors import NotFound, ValidationFailed
 from identity_hub.events import Event, matches_any, severity_at_least, spec_of
@@ -197,10 +198,7 @@ class Notifications(Namespace):
         if not bot_token.get_secret_value():
             raise ValidationFailed("bot_token не может быть пустым")
         channel_id = id or new_id()
-        secret = self.space.hub._seal_stored_model(
-            _TelegramSecret(bot_token=bot_token),
-            associated_data("ih_notification_channels", channel_id),
-        )
+        secret = payload_dict(_TelegramSecret(bot_token=bot_token))
         async with self.space._tx() as tx:
             row = await tx.insert_notification_channel(
                 NewNotificationChannel(
@@ -243,10 +241,7 @@ class Notifications(Namespace):
             }
         secret = None
         if bot_token is not None:
-            secret = self.space.hub._seal_stored_model(
-                _TelegramSecret(bot_token=bot_token),
-                associated_data("ih_notification_channels", channel_id),
-            )
+            secret = payload_dict(_TelegramSecret(bot_token=bot_token))
         async with self.space._tx() as tx:
             if not await tx.update_notification_channel(channel_id, values, secret):
                 raise NotFound("notification channel", channel_id)
@@ -337,15 +332,11 @@ class Notifications(Namespace):
             row = await tx.get_notification_channel_secret(channel_id)
         if row is None:
             raise NotFound("notification channel", channel_id)
-        token = self.space.hub._open_stored_model(
-            _TelegramSecret,
-            row.secret,
-            associated_data("ih_notification_channels", channel_id),
-        ).bot_token
+        token = _TelegramSecret.model_validate(row.secret).bot_token
         await self.space.hub._notification_dispatcher.transport.send_message(
             token,
             row.config["chat_id"],
-            text,
+            redact_inline_secrets(text),
             thread_id=row.config.get("thread_id"),
         )
 
@@ -414,11 +405,7 @@ class NotificationDispatcher:
                 error = "TelegramRateLimited"  # канал на паузе: запрос не отправляем
             else:
                 try:
-                    token = self.hub._open_stored_model(
-                        _TelegramSecret,
-                        attempt.channel_secret,
-                        associated_data("ih_notification_channels", attempt.channel_id),
-                    ).bot_token
+                    token = _TelegramSecret.model_validate(attempt.channel_secret).bot_token
                     config = attempt.channel_config
                     messages = _render_messages(attempt.events, attempt.template, self.hub.admin_base_url)
                     sent = self._sent_parts.get(attempt.notification_id, 0)
@@ -534,19 +521,14 @@ def _render_event(event: Event, template: str | None, admin_base_url: str | None
         if admin_base_url and event.identity_id is not None
         else ""
     )
-    values = {
-        **asdict(event),
-        "severity": str(event.severity),
-        "data": dict(event.data),
-        "link": link,
-    }
+    values = redact_outbound({**asdict(event), "severity": str(event.severity), "link": link})
     if template:
         try:
-            return template.format_map(values)
+            return redact_inline_secrets(template.format_map(values))
         except (KeyError, ValueError) as exc:
             raise ValidationFailed("ошибка шаблона уведомления") from exc
     transition = ""
     if "from" in event.data or "to" in event.data:
         transition = f"\n{event.data.get('from', '—')} → {event.data.get('to', '—')}"
     suffix = f"\n{link}" if link else ""
-    return f"[{str(event.severity).upper()}] {event.type}{transition}{suffix}"
+    return redact_inline_secrets(f"[{str(event.severity).upper()}] {event.type}{transition}{suffix}")

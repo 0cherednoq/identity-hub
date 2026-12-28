@@ -15,19 +15,3 @@ updates:
     groups:
       python-dependencies:
         patterns: ["*"]
-
-  - package-ecosystem: uv
-    directory: "/admin"
-    schedule:
-      interval: monthly
-    groups:
-      admin-python-dependencies:
-        patterns: ["*"]
-
-  - package-ecosystem: npm
-    directory: "/admin/frontend"
-    schedule:
-      interval: monthly
-    groups:
-      admin-frontend-dependencies:
-        patterns: ["*"]

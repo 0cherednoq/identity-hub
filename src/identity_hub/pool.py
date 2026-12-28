@@ -14,14 +14,16 @@ from uuid import UUID
 
 from identity_hub.domain.admissibility import compile_rule
 from identity_hub.domain.data import normalize_tag, validate_labels
+from identity_hub.domain.profile_query import TYPED_EQUALITY_KINDS, expand_profile_filter, profile_equality
 from identity_hub.domain.redaction import sanitize_text
 from identity_hub.enums import Lifecycle, Standing
 from identity_hub.errors import ValidationFailed
 from identity_hub.events import EventDraft
 from identity_hub.metrics import record_metric
 from identity_hub.protocols import TCreds, TSession
+from identity_hub.proxy_rules import ProxyRuleSnapshot, SavedProxyRules, load_saved_rules, resolve_rules
 from identity_hub.service import Pacing, ProxyDownPolicy, ProxyPolicy, Service
-from identity_hub.store.base import CandidateQuery, IdentityRow, LeaseOptions, QuotaCharge
+from identity_hub.store.base import CandidateQuery, IdentityRow, LeaseOptions, QuotaCharge, StoreTx
 
 if TYPE_CHECKING:
     from sqlalchemy import Select
@@ -156,6 +158,7 @@ class Pool(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpara
     _capacity_state: str = field(default="ok", init=False, repr=False)
     _proxy_override: ProxyPolicy | None = field(default=None, init=False, repr=False)
     _proxy_composed: ProxyPolicy | None = field(default=None, init=False, repr=False)
+    _proxy_rules: ProxyRuleSnapshot = field(init=False, repr=False)
     _capacity_owner: Pool[TCreds, TSession] | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -200,21 +203,56 @@ class Pool(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpara
 
         self._proxy_override = self.proxy_policy
         try:
-            self.proxy_policy = compose_proxy_policy(self.service.proxy_policy, self.proxy_policy)
+            composed = compose_proxy_policy(self.service.proxy_policy, self.proxy_policy)
         except ValueError as exc:
             raise ValidationFailed(str(exc)) from None
-        self.service.validate_proxy_policy(self.proxy_policy)
+        self.service.validate_proxy_policy(composed)
+        self._set_proxy_rules(
+            resolve_rules(
+                self.service.proxy_policy,
+                self._proxy_override,
+                SavedProxyRules(),
+                binding=composed.binding if composed is not None else None,
+            )
+        )
+
+    def _set_proxy_rules(self, snapshot: ProxyRuleSnapshot) -> None:
+        self._proxy_rules = snapshot
+        self.proxy_policy = None
+        if snapshot.rules.groups:
+            assignment = snapshot.rules.assignment
+            assert assignment is not None
+            if assignment.mode == "unbound" and snapshot.binding is not None:
+                raise ValidationFailed("режим без привязки несовместим с ProxyBindingPolicy")
+            self.proxy_policy = ProxyPolicy(
+                group=snapshot.rules.groups[0],
+                sticky=assignment.mode != "unbound",
+                max_identities=snapshot.max_identities,
+                on_proxy_down=snapshot.on_proxy_down,
+                binding=snapshot.binding,
+            )
         self._proxy_composed = self.proxy_policy
 
-    def _for_service(self, service: Service[TCreds, TSession]) -> Pool[TCreds, TSession]:
+    def _declared_proxy_policy(self) -> ProxyPolicy | None:
+        return self._proxy_override if self.proxy_policy is self._proxy_composed else self.proxy_policy
+
+    async def _for_service(
+        self, service: Service[TCreds, TSession], *, tx: StoreTx | None = None
+    ) -> Pool[TCreds, TSession]:
         """Снимок выдачи: параллельный acquire не меняет Service/policy уже выданной аренды."""
-        override = self._proxy_override if self.proxy_policy is self._proxy_composed else self.proxy_policy
+        override = self._declared_proxy_policy()
         snapshot = replace(self, service=service, proxy_policy=override)
+        saved = await load_saved_rules(self.space, service.name, tx=tx)
+        if saved.revision:
+            snapshot._set_proxy_rules(
+                resolve_rules(service.proxy_policy, override, saved, binding=snapshot._proxy_rules.binding)
+            )
         snapshot._capacity_owner = self._capacity_owner or self
         snapshot._service_revision = self.space.hub._runtime_service_revisions.get(service.name)
         if self._capacity_owner is None:
             self.service, self.proxy_policy = service, snapshot.proxy_policy
             self._proxy_override, self._proxy_composed = override, snapshot.proxy_policy
+            self._proxy_rules = snapshot._proxy_rules
         return snapshot
 
     @property
@@ -263,6 +301,14 @@ class Pool(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpara
         merged_labels = {**self.labels, **validate_labels(labels or {})}
         merged_profile = {**self.profile, **(profile or {})}
         _check_profile_filter(self.service, merged_profile)
+        profile_equals = []
+        profile_contains = {}
+        for key, value in merged_profile.items():
+            field = self.service.fields.get(f"profile.{key}")
+            if value is not None and field is not None and field.kind in TYPED_EQUALITY_KINDS:
+                profile_equals.append(profile_equality(self.service.profile, field, value))
+            else:
+                profile_contains[key] = value
         return CandidateQuery(
             service=self.service.name,
             standing=frozenset(standing),
@@ -271,7 +317,8 @@ class Pool(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpara
             required_factors=frozenset(factors),
             tags=self.tags | frozenset(normalize_tag(tag) for tag in tags),
             labels=merged_labels or None,
-            profile=_expand_profile_filter(merged_profile) or None,
+            profile=_expand_profile_filter(profile_contains) or None,
+            profile_equals=tuple(profile_equals),
             among=among,
             exclude=frozenset(exclude),
             max_holders=self.service.max_holders,
@@ -279,10 +326,10 @@ class Pool(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpara
             pool_max_holders=self.max_holders,
             proxy_wait=bool(
                 self.proxy_policy
-                and self.proxy_policy.sticky
+                and self.proxy_policy.sticky is not False
                 and self.proxy_policy.on_proxy_down is ProxyDownPolicy.WAIT
             ),
-            proxy_enabled=bool(self.proxy_policy and self.proxy_policy.sticky),
+            proxy_enabled=self.proxy_policy is not None and self.proxy_policy.sticky is not False,
             quotas=quotas,
             without_link=frozenset([without_link] if isinstance(without_link, str) else (without_link or ())),
             not_target_of=not_target_of,
@@ -554,32 +601,17 @@ async def _matching_ids(pool: Pool[Any, Any], predicate: Callable[[Identity], bo
 
 def _check_profile_filter(service: Service[Any, Any], profile: Mapping[str, Any]) -> None:
     unknown = set(profile) - service.filterable_profile
+    unknown.update(
+        path
+        for path in profile
+        if (field := service.fields.get(f"profile.{path}")) and field.kind == "binary"
+    )
     if unknown:
         raise ValidationFailed(f"фильтр профиля: поля не объявлены filterable: {sorted(unknown)}")
 
 
 def _expand_profile_filter(profile: Mapping[str, Any]) -> dict[str, Any]:
-    """Превратить `fingerprint.browser=chrome` в JSON containment по вложенному объекту."""
-    result: dict[str, Any] = {}
-    for path, value in profile.items():
-        target = result
-        parts = path.split(".")
-        for part in parts[:-1]:
-            existing = target.get(part)
-            if existing is None:
-                nested: dict[str, Any] = {}
-                target[part] = nested
-                target = nested
-            elif isinstance(existing, dict):
-                target = existing
-            else:
-                raise ValidationFailed(f"фильтр профиля: конфликт пути {path!r}")
-        leaf = parts[-1]
-        existing = target.get(leaf)
-        if isinstance(existing, dict) and not isinstance(value, Mapping):
-            raise ValidationFailed(f"фильтр профиля: конфликт пути {path!r}")
-        target[leaf] = value
-    return result
+    return expand_profile_filter((tuple(path.split(".")), value) for path, value in profile.items())
 
 
 class PoolsMixin:

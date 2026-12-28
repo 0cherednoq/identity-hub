@@ -1,6 +1,6 @@
 [project]
 name = "identity-hub"
-version = "1.0.0a13"
+version = "2.0.0a1"
 description = "Управление парком аккаунтов: жизненный цикл, аренда, лимиты, прокси, секреты, события."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -25,7 +25,6 @@ classifiers = [
 dependencies = [
     "pydantic>=2.7",
     "sqlalchemy[asyncio]>=2.0.30",
-    "cryptography>=42",
     "tzdata>=2025.2; platform_system == 'Windows'",
     "uuid-utils>=1.0; python_version < '3.14'",  # проверенная версия; монотонность даёт new_id()
 ]
@@ -36,6 +35,8 @@ alembic = ["alembic>=1.13"]
 telegram = ["httpx>=0.27"]
 structlog = ["structlog>=24.1"]
 webhooks = ["httpx>=0.27"]
+litestar = ["litestar>=2.24,<3"]
+geo = ["maxminddb>=2.6", "platformdirs>=4.2"]
 testing = ["pytest>=8.2", "pytest-asyncio>=0.24"]
 
 [project.scripts]
@@ -55,6 +56,8 @@ dev = [
     "mypy>=1.11",
     "pytest-timeout>=2.4.0",
     "import-linter>=2.1",
+    "fastapi>=0.115",
+    "mmdb-writer>=0.2",
 ]
 
 [build-system]
@@ -164,3 +167,36 @@ type = "forbidden"
 allow_indirect_imports = true
 source_modules = ["identity_hub.api", "identity_hub.read", "identity_hub.domain"]
 forbidden_modules = ["sqlalchemy", "alembic"]
+
+[[tool.importlinter.contracts]]
+name = "Litestar используется только в HTTP API"
+type = "forbidden"
+source_modules = ["identity_hub"]
+forbidden_modules = ["litestar", "identity_hub.web"]
+ignore_imports = [
+    "identity_hub.web.** -> litestar",
+    "identity_hub.web.** -> litestar.**",
+    "identity_hub.web -> litestar",
+    "identity_hub.web -> litestar.**",
+]
+unmatched_ignore_imports_alerting = "none"
+
+[[tool.importlinter.contracts]]
+name = "HTTP API не ходит в SQL напрямую"
+type = "forbidden"
+source_modules = ["identity_hub.web"]
+forbidden_modules = ["identity_hub.postgres", "sqlalchemy"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "База стран и maxminddb вне ядра"
+type = "forbidden"
+source_modules = ["identity_hub"]
+forbidden_modules = ["maxminddb", "identity_hub.geo"]
+ignore_imports = [
+    "identity_hub.geo -> maxminddb",
+    "identity_hub.web.** -> identity_hub.geo",
+    # команда `identity-hub geo` импортирует модуль внутри функции, только когда её вызвали
+    "identity_hub.cli -> identity_hub.geo",
+]
+unmatched_ignore_imports_alerting = "none"

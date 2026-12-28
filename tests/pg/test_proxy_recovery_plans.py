@@ -80,9 +80,9 @@ async def test_recovery_and_retention_have_indexed_generic_plans(space, hub, db)
             text(
                 "INSERT INTO ih_proxies (id, space_id, pool, scheme, host, port, fingerprint, "
                 "status, error_score, fail_streak, status_source, max_identities, bound_count, "
-                "key_id, wrapped_dek, nonce, ciphertext) SELECT gen_random_uuid(), :space, "
+                "payload) SELECT gen_random_uuid(), :space, "
                 "'legacy', 'http', '127.0.0.1', 8080, 'recovery-' || g, 'alive', 0, 0, 'command', 1, 0, "
-                "'k1', '', '', '' "
+                "'{}'::jsonb "
                 "FROM generate_series(1, 5000) g"
             ),
             {"space": ref.id},

@@ -10,6 +10,8 @@
 прокси пространства (`identity_hub:proxy_configuration:<space_id>`). Обычные транзакции не
 блокируют друг друга этим барьером. `proxies.configure_group()` берёт его эксклюзивно, только
 в собственной транзакции и после drain; повышать уже взятый shared-барьер нельзя (`D-338`).
+Создание, изменение метаданных и удаление групп также берут эксклюзивный барьер в собственной
+транзакции. Добавление прокси и перенос между группами выполняются под разделяемым барьером.
 Доставка событий не держит этот барьер на время сетевого вызова. Heartbeat не меняет назначения.
 
 0. `ih_operation_keys` — ключ идемпотентности команды (`claim_idempotency_key`). Берётся первым,
@@ -19,11 +21,16 @@
 3. `ih_region_states`, `ih_verifications`, `ih_credentials`, `ih_sessions`.
 4. `ih_proxies` по ID, затем `ih_proxy_allocations`, `ih_bindings`.
 5. `ih_leases`, `ih_lease_history`.
-6. `ih_provider_operations`.
-7. `ih_events`, `ih_webhook_deliveries`, `ih_notifications`.
+6. `ih_identity_data`, затем `ih_field_changes`. Отсутствующий документ защищает блокировка identity.
+7. `ih_provider_operations`.
+8. `ih_events`, `ih_webhook_deliveries`, `ih_notifications`.
 
 Диспетчер и обслуживание блокируют только строки своих очередей (`SKIP LOCKED`) и никогда не
 блокируют аккаунт на время доставки или сетевого вызова.
+
+Пересчёт приростов полей и срезы остатков идут в своих транзакциях и строк аккаунтов не
+блокируют. Пересчёт часов пространства берёт advisory-барьер `identity_hub:field_hours:<space_id>`,
+срез сервиса — строку `ih_field_sample_coverage` до записи остатков.
 
 ## Правила для кода
 
@@ -35,6 +42,10 @@
   не предотвращает встречный захват proxy в разных командах. Для proxy-wide отвязки набор
   identity перечитывается после proxy-lock; новая identity даёт ConcurrentModification с откатом,
   вместо захвата identity после proxy.
+- **Лимит прокси на сервис** — отбор по занятости проходит без блокировки прокси. После выбора
+  захватываются строки прокси по ID (п. 4), затем проверяются занятость сервиса и общий предел.
+  В bindings подсчёт идёт по парам, в allocations — по активным назначениям. При проигрыше
+  гонки выдача повторяет выбор в новой транзакции.
 - **Нельзя повышать `FOR SHARE` до записи**, если параллельная транзакция может держать `FOR SHARE`
   той же строки. Две транзакции с общей разделяемой блокировкой взаимно ждут повышения до
   `UPDATE`. Так падал импорт с `on_existing="update_session"` до I0.2b; его воспроизводит
@@ -50,6 +61,8 @@
 | `lease.operation(kind, key=...)` | строка ключа в `ih_operation_keys`, затем окна квот | п. 0, до identity |
 | `pool.lease(idempotency_key=...)` | строка ключа в `ih_operation_keys` (и на повторе) | п. 0, до выбора кандидата |
 | `secrets.replace_*(idempotency_key=...)` | строка ключа, затем `expected_revision` и identity | п. 0 → п. 1 |
+| `space.data.save/patch/increment`, `lease.data` | ключ increment при наличии → identity (полный fence для аренды) → документ → журнал | п. 0 → п. 1 → п. 6; срок аренды проверяется после захвата identity |
+| `space.fields.init_history`, `identity-hub fields init-history` | пачка identity по возрастанию `id` → чтение документов без блокировки → журнал | п. 1 → п. 6; запись данных и профиля ждёт блокировку identity |
 | Выбор кандидата аренды | строка `ih_identities`, `SKIP LOCKED` | одна строка |
 | Захват аренды с proxy | identity → отсортированные proxy → allocation/binding → lease/history → outbox | reserve и lease ID связываются одной TX; legacy claim использует выбранный ID |
 | Replay аренды | ключ → identity/full fence | исходные proxy/allocation читаются из lease, без выбора новой пары |
@@ -73,6 +86,10 @@
 | `verifications.requirements.add/resolve`, шаг верификации | `ih_identities`, до чтения строки | `lock_identities`, одна строка |
 | Удаление identity | identity → proxy/allocation → lease/history | п. 1 → п. 4 → п. 5 |
 | Перепривязка прокси | identity, затем прокси | п. 1 → п. 4 |
+| `proxies.assign`, `assign_many` | все identity пачки → их прокси и все прокси групп правил их сервисов → allocation/binding → outbox | как `replace_down`, одна TX, savepoint на identity |
+| `proxies.unbind_many` | все identity пачки → их прокси → allocation/binding → outbox | `lock_identity_proxy_rows` до первой отвязки |
+| `proxies.move_many`, `update_many`, `set_enabled_many` | прокси пачки по возрастанию id; с `unbind=True` — сначала их identity (`lock_proxy_batch`) | п. 4; п. 1 → п. 4 |
+| `proxies.replace_down` | все identity с неработающей парой → все прокси целевых групп и прежние прокси пачки → allocation/binding → outbox | одна TX; `dry_run` выполняет то же и откатывает |
 | Диспетчер, вебхуки, уведомления | строки очередей, `SKIP LOCKED` | без аккаунтов |
 | Истечение аренд | identity пачки (`SKIP LOCKED`) → все отсортированные proxy пачки → allocation → lease/history → outbox | только открытая история; cleanup до первой lease-lock |
 

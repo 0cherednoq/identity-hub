@@ -8,7 +8,6 @@ from typing import Any
 
 import pytest
 from pydantic import SecretStr
-from tests.conftest import TEST_KEYS
 from tests.fixtures.services import FAKE_TG, TgCredentials, TgSession
 
 from identity_hub import (
@@ -20,14 +19,11 @@ from identity_hub import (
     LoginFailure,
     LoginOutcome,
     SpaceHandle,
-    StaticSecretsProvider,
     ValidationFailed,
 )
 from identity_hub.read.events import EventFilters
 
 pytestmark = pytest.mark.conformance
-
-FP_OLD, FP_NEW = bytes(range(32, 64)), bytes(range(64, 96))
 
 
 async def _fingerprints(space: SpaceHandle, identity_id: object) -> tuple[str | None, str | None]:
@@ -114,48 +110,6 @@ async def test_overwrite_recomputes_fingerprint_and_record_card_has_validity_fie
     assert records[0].last_rejected_at is None
     assert records[0].reject_code is None
     assert not hasattr(records[0], "value_fingerprint")
-
-
-async def test_fingerprint_key_rotation_retags_credentials_and_sessions(
-    hub_under_test: IdentityHub,
-) -> None:
-    old = IdentityHub(
-        store=hub_under_test._store,
-        secrets=StaticSecretsProvider(TEST_KEYS, "k1", fingerprint_keys={"f1": FP_OLD}),
-        services=[FAKE_TG],
-        clock=hub_under_test.clock,
-    )
-    await old.start()
-    space = old.space("value-fingerprint-rotation", create=True)
-    identity = await space.identities.create(
-        IdentityCreate(
-            service="fake_tg",
-            external_ref="rotate-values",
-            credentials={"phone": "+250", "password": "secret"},
-            session={"auth_key": "session"},
-        ),
-        actor="test",
-    )
-    before = await _fingerprints(space, identity.id)
-
-    new = IdentityHub(
-        store=hub_under_test._store,
-        secrets=StaticSecretsProvider(
-            TEST_KEYS,
-            "k1",
-            fingerprint_keys={"f1": FP_OLD, "f2": FP_NEW},
-            fingerprint_active="f2",
-        ),
-        services=[FAKE_TG],
-        clock=hub_under_test.clock,
-    )
-    await new.start()
-    report = await new.doctor.rekey_fingerprints(batch_size=1)
-
-    after = await _fingerprints(new.space("value-fingerprint-rotation"), identity.id)
-    assert after[0] != before[0] and after[1] != before[1]
-    assert report.value_updated == {"credentials": 1, "sessions": 1}
-    assert report.value_unreadable == () and report.complete
 
 
 async def _fingerprints_with_optional_session(

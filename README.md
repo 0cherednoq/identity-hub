@@ -1,12 +1,12 @@
 # Identity Hub
 
 [![CI](https://github.com/0cherednoq/identity-hub/actions/workflows/library-ci.yml/badge.svg)](https://github.com/0cherednoq/identity-hub/actions/workflows/library-ci.yml)
-[![PyPI](https://img.shields.io/pypi/v/identity-hub.svg?cacheSeconds=300)](https://pypi.org/project/identity-hub/)
+[![PyPI 1.x](https://img.shields.io/pypi/v/identity-hub.svg?label=PyPI%201.x&cacheSeconds=300)](https://pypi.org/project/identity-hub/)
 [![Python](https://img.shields.io/pypi/pyversions/identity-hub.svg?cacheSeconds=300)](https://pypi.org/project/identity-hub/)
 [![License](https://img.shields.io/pypi/l/identity-hub.svg?cacheSeconds=300)](LICENSE)
 
 Identity Hub — асинхронная Python-библиотека для управления парком внешних
-аккаунтов: их состояниями, арендой, квотами, прокси, зашифрованными
+аккаунтов: их состояниями, арендой, квотами, прокси,
 сессиями и событиями. Основной читатель этого руководства — разработчик Python
 3.12+, который встраивает библиотеку в воркеры или веб-приложение.
 
@@ -17,11 +17,13 @@ Telegram, бирж или других платформ. Она не являе�
 
 ## Установка через uv
 
-Для PostgreSQL и встроенных миграций Alembic:
+Альфа `2.0.0a1` с PostgreSQL и миграциями Alembic доступна в GitHub Releases.
 
 ```bash
-uv add "identity-hub[postgres,alembic]"
+uv add "identity-hub[postgres,alembic] @ https://github.com/0cherednoq/identity-hub/releases/download/v2.0.0a1/identity_hub-2.0.0a1-py3-none-any.whl"
 ```
+
+Линейка `1.x` устанавливается из PyPI и требует отдельной схемы PostgreSQL.
 
 Дополнительные зависимости подключаются отдельно: `telegram` для транспорта
 уведомлений через Telegram Bot API (`httpx`, без SDK), `webhooks` для HTTP-вебхуков, `structlog` для
@@ -37,20 +39,10 @@ uv run pytest
 
 ## Быстрый старт
 
-1. Создайте 32-байтовый мастер-ключ. Не коммитьте его и не выводите в логи:
-
-   ```bash
-   uv run identity-hub keygen
-   ```
-
-2. Сохраните результат в `IDENTITY_HUB_KEK`. Первый ключ в строке активен;
-   прежние ключи оставляют после запятой на время ротации.
-
-3. Задайте URL PostgreSQL и примените миграции:
+1. Задайте URL PostgreSQL и примените миграции:
 
    ```bash
    export IDENTITY_HUB_DATABASE_URL='postgresql+asyncpg://app:password@localhost/app'
-   export IDENTITY_HUB_KEK='k1:<base64-ключ>'
    uv run identity-hub migrate
    ```
 
@@ -67,7 +59,7 @@ uv run pytest
      `context.configure(..., include_object=exclude_identity_hub)` — autogenerate не трогает `ih_*`.
    - **Пространство.** `space = await hub.spaces.ensure("main")` при старте создаёт его, если нет.
 
-4. Объявите сервис в коде и создайте один `IdentityHub` на процесс:
+2. Объявите сервис в коде и создайте один `IdentityHub` на процесс:
 
    ```python
    from datetime import timedelta
@@ -75,7 +67,7 @@ uv run pytest
    from pydantic import BaseModel, SecretStr
    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-   from identity_hub import EnvSecretsProvider, IdentityHub, OperationRule, Quota, Service
+   from identity_hub import IdentityHub, OperationRule, Quota, Service
 
 
    class TelegramCredentials(BaseModel):
@@ -107,12 +99,12 @@ uv run pytest
    sessions = async_sessionmaker(engine, expire_on_commit=False)
    hub = IdentityHub(
        sessionmaker=sessions,
-       secrets=EnvSecretsProvider(),
+
        services=[TELEGRAM],
    )
    ```
 
-5. На старте приложения синхронизируйте реестр сервисов, затем работайте через
+3. На старте приложения синхронизируйте реестр сервисов, затем работайте через
    пространство и пул:
 
    ```python
@@ -194,9 +186,8 @@ uv run pytest examples/test_memory_hub.py
 
 ## Границы безопасности
 
-- Сессии, credentials, секреты прокси и токены доставок шифруются отдельными
-  DEK; мастер-ключи предоставляет приложение.
-- Расшифрованные credentials и сессии воркер получает через объект действующей аренды: после
+- Сессии, credentials, секреты прокси и токены доставок хранятся открыто.
+- Credentials и сессии воркер получает через объект действующей аренды: после
   освобождения, потери или отзыва он бросает `LeaseLost`. Вне аренды секрет раскрывают
   аудируемые команды `space.secrets.reveal` и `space.proxies.url` (автор и причина обязательны).
 - Потеря heartbeat отменяет владеющую задачу и вызывает `on_lost`; сетевой
@@ -217,13 +208,12 @@ uv run pytest examples/test_memory_hub.py
 
 Identity Hub is an async Python library (3.12+, PostgreSQL 16) for managing a fleet of external
 accounts: their states, exclusive leases with heartbeat and fencing, rate limits, proxies,
-encrypted sessions and an event stream. It does not talk to the platforms itself — your code
+sessions and an event stream. It does not talk to the platforms itself — your code
 makes the network calls, the library decides which account may be used and records the outcome.
 
-- **Install:** `uv add "identity-hub[postgres,alembic]"`, then `identity-hub migrate` against
-  your database.
-- **Status:** alpha (`1.0.0aN`). The public API may still change between alpha releases;
-  every breaking change is marked in `CHANGELOG.md`.
+- **Install:** use `uv add` with the GitHub wheel URL shown above, then run `identity-hub migrate`
+  on a dedicated PostgreSQL database or schema.
+- **Status:** alpha (`2.0.0aN`). See `CHANGELOG.md` for breaking API changes.
 - **Language:** documentation, error messages and logs are in Russian. Identifiers, error codes,
   event types and field names are English and stable for programmatic use.
 

@@ -5,6 +5,48 @@
 
 Термин: **identity**, или аккаунт, — учётная запись во внешнем сервисе (Telegram, почта, биржа).
 
+## Переходный API ключей
+
+`SecretsProvider` доступен в `identity_hub` и `identity_hub.protocols` для наследования в линии 2.0.
+`IdentityHub(secrets=...)` выдаёт `DeprecationWarning` и игнорирует провайдер.
+
+## Каталог полей
+
+`await space.fields.catalog(service)` возвращает каталог сервиса. В `ServiceDescriptor.fields`
+доступны те же записи. `ServiceDescriptor.schemas` сохраняет прежнее описание схем.
+
+`DataField` задаёт подпись и метаданные через `Annotated`. `DataNamespace` связывает модель данных с
+версией схемы. `Service.fields` возвращает `FieldCatalog`. Каталог по полному ключу возвращает
+`FieldInfo`, а `to_json()` возвращает список записей, пригодный для передачи как JSON.
+Для полей `bytes` и `Base64Bytes` каталог возвращает `kind="binary"`, `filterable=False` и `sortable=False`.
+
+`space.fields.aggregate(service, measures=..., group_by=None, query="", options=None)`
+считает итоги по всем аккаунтам одного сервиса, подходящим под условия `space.admin.account_page`.
+`Measure` задаёт ключ каталога `field` и операцию `action`. Результат `FieldAggregate` содержит
+`total` и `groups`. Каждый `AggregateGroup` содержит `key`, `accounts`, `other` и кортеж
+`MeasureResult` в порядке запрошенных мер. У меры есть `value`, `with_value` и `invalid`.
+[Операции, ключи групп и пример](02-services.md#итоги-по-полям).
+
+`space.fields.history(identity_id, field, start=None, end=None, limit=100, after=None)` возвращает
+`Page` записей `FieldHistoryEntry` от новых к старым. У записи есть `changed_at`, `kind`, `old`,
+`new`, `delta`, `actor`, `lease_id` и `reason`. Числовые значения приходят как `Decimal`, остальные
+как строка. Поле без `history=True` даёт `ValidationFailed`, аккаунт другого пространства `NotFound`.
+`space.fields.init_history(service, batch_size=500, actor="init-history")` записывает текущие
+значения полей с историей как `initial` и возвращает число строк; то же делает
+`identity-hub fields init-history`. Журнал хранится `Retention.field_changes`.
+[Подробности](03-accounts.md#журнал-изменений).
+
+`space.fields.series(service, field, mode="increase", start=..., end=..., bucket="hour")` возвращает
+ряд числового поля с историей: список `FieldSeriesPoint` от старых точек к новым, не больше 1000.
+`mode="increase"` суммирует почасовые приросты (`value` — прирост минус убыль, есть `increase`,
+`decrease`, `changes`), `mode="balance"` читает остатки на начало часа, у суток значение на их
+конец (`value`, `accounts`, `taken_at` и разрез `standings` из `FieldBalance` с полями `standing`,
+`accounts`, `total`, `minimum`, `maximum`). `bucket` — `hour` или `day` в часовом поясе
+пространства. Интервал без данных даёт `value=None`, не ноль.
+`space.fields.rebuild_hours(start=..., end=..., force=False)` пересчитывает приросты за период из
+журнала, обычно это делает фон диспетчера. Хранение: `Retention.field_hours`,
+`Retention.field_samples`. [Подробности](03-accounts.md#приросты-и-остатки).
+
 ## Точка входа
 
 ```mermaid
@@ -21,17 +63,15 @@ flowchart LR
 ```
 
 ```python
-from identity_hub import EnvSecretsProvider, IdentityHub
+from identity_hub import IdentityHub
 
-hub = IdentityHub(sessionmaker=sessions, secrets=EnvSecretsProvider(), services=[TELEGRAM])
+hub = IdentityHub(sessionmaker=sessions, services=[TELEGRAM])
 await hub.start()                       # синхронизирует сервисы и проверяет схему БД
 space = await hub.spaces.ensure("production", "Production")  # пространство: изоляция данных
 ```
 
-Новые секреты по умолчанию хранятся открыто (`secret_storage="plaintext"`). Явный
-`secret_storage="encrypted"` включает envelope-шифрование для всех секретных хранилищ;
-неизвестное значение отклоняется при создании хаба. Мастер-ключ обязателен в обоих режимах:
-он используется для HMAC-отпечатков и идемпотентности.
+Credentials, сессии и другие значения доступов хранятся открыто.
+
 
 Один `IdentityHub` на процесс. Всё остальное — через пространство `space`: у него нет плоских
 методов, только **неймспейсы** по сущностям.
@@ -40,25 +80,25 @@ space = await hub.spaces.ensure("production", "Production")  # простран�
 |---|---|---|---|
 | `space.identities` | identity | `get`, `find`, `get_by_ref`, `card`, `search`, `list`, `count`, `create`, `ensure`, `create_many`, `update`, `update_many`, `replace_*`, `add_tags`, `remove_tags`, `set_tags`, `set_note`, `delete`, `activate`, `retire`, `set_lifecycle`, `restore_standing`, `ban`, `freeze`, `cool_down`, `observe`, `override`, `unpin` | [Аккаунты](03-accounts.md), [Состояния](04-states.md) |
 | `space.imports` | импорт | `run`, `run_files`, `stage`, `get`, `cancel` | [Аккаунты](03-accounts.md#импорт) |
-| `space.secrets` | credentials, сессии | `describe`, `reveal`, `replace_credentials`, `replace_session`, `verify_credential`, `reject_credential`, `verify_session`, `reject_session` | [Аккаунты](03-accounts.md#секреты) |
+| `space.secrets` | credentials, сессии | `access_page`, `access`, `describe`, `reveal`, `replace_credentials`, `replace_session`, `verify_credential`, `reject_credential`, `verify_session`, `reject_session` | [Аккаунты](03-accounts.md#секреты) |
 | `space.pools` | пул и аренда | `define` → `Pool.lease()` / `Pool.acquire()`; `revoke`, `revoke_lease` | [Аренда](07-leases.md) |
-| `space.proxies` | прокси | `get`, `list`, `url`, `create`, `ensure`, `create_many`, `replace_credentials`, `move`, `delete`, `report_failure`, `report_success`, `recheck`, `recheck_group`, `recheck_due`, `override`, `rebind` | [Прокси](09-proxies.md) |
+| `space.proxies` | прокси | `get`, `list`, `url`, `create`, `ensure`, `create_many`, `replace_credentials`, `move`, `delete`, `report_failure`, `report_success`, `recheck`, `recheck_group`, `recheck_many`, `recheck_due`, `override`, `rebind`, `assign`, `unbind` и пакетные `*_many` | [Прокси](09-proxies.md) |
 | `space.auth` | вход и сетевой verdict сессии | `verify_session`, `adopt_session`, `login`, `login_many`, `answer_challenge` | [Вход](05-login.md) |
 | `space.sync` | сверка с платформой | `refresh`, `refresh_many` | [Состояния](04-states.md#синхронизация-статусов-с-платформой) |
 | `space.verifications` | верификация | `status`, `review`, `requirements.add`, `requirements.resolve` | [Верификация](06-verification.md) |
 | `space.links` | связи identity | `add`, `remove`, `of`, `impact` | [Аккаунты](03-accounts.md#связи-между-аккаунтами) |
-| `space.data` | данные приложения | `load`, `save` | [Аккаунты](03-accounts.md#свои-данные-домена) |
+| `space.data` | данные приложения | `load`, `load_declared`, `save` | [Аккаунты](03-accounts.md#свои-данные-домена) |
+| `space.fields` | каталог и журнал полей | `catalog`, `aggregate`, `history`, `init_history` | [Сервисы](02-services.md#итоги-по-полям), [Аккаунты](03-accounts.md#журнал-изменений) |
 | `space.webhooks`, `space.notifications` | доставки | `create`, `create_rule`, `send_test`… | [События](10-events.md) |
-| `space.admin` | read-модели UI | `overview`, `identity_page`, `lease_dashboard`, `event_page`, `human_queue`… | для админок |
+| `space.admin` | read-модели UI | `overview`, `account_page` (`identity_page`), `account_facets`, `lease_dashboard`, `lease_logs`, `pool_activity`, `event_page`, `human_queue`… | для админок |
 | `space.analytics` | отчёты | `series`, `funnel`, `cohorts`, `ban_rate`, `utilization`… | для админок |
-| `hub.read` | read-схема Core | `identities`, `identity_links`, `leases`, `lease_history`, `region_states`, `events`, `proxies`, `proxy_bindings`, `credentials`, `sessions` — для join и `among=` | [Интеграция](../integrations.md#read-схема-join-с-таблицами-приложения) |
+| `hub.read` | read-схема Core | `identities`, `identity_links`, `leases`, `lease_history`, `region_states`, `events`, `proxies`, `proxy_bindings`, `credentials`, `sessions`, `field_changes` — для join и `among=` | [Интеграция](../integrations.md#read-схема-join-с-таблицами-приложения) |
 | `space.maintenance` | обслуживание | `expire_challenges`, `expire_verifications`, `reindex_search`, `cleanup_proxy_allocations` | обычно вызывает диспетчер |
 
 ## Контракт хаба
 
 Публичные члены `IdentityHub` перечислены ниже полностью. Всё остальное — имена с `_`:
-хранилище, шифрование и служебные объекты диспетчера не входят в контракт и могут меняться
-без предупреждения. Расшифровать секрет в обход аренды и аудита через хаб нельзя.
+хранилище и служебные объекты диспетчера могут меняться без предупреждения.
 
 | Член | Назначение |
 |---|---|
@@ -67,17 +107,18 @@ space = await hub.spaces.ensure("production", "Production")  # простран�
 | `hub.register_service(service)`, `hub.service(name)`, `hub.services` | static и уже materialized runtime-сервисы; `service()` не выполняет I/O |
 | `hub.register_service_template(template)` | pre-start регистрация Python-шаблона; registry фиксируется после `start()` |
 | `hub.service_definitions` | runtime CRUD: `create`, `ensure`, `get`, `list`, `update`, `enable`, `disable` |
+| `hub.views` | вид списка аккаунтов сервиса, общий и личный: `get`, `save`, `reset`, `resolve` (D-386) |
 | `hub.resolve_service(name)` | async resolution runtime definition (`await`) с проверкой enabled и revision-aware кешем |
 | `hub.spaces.create(slug, title)`, `hub.spaces.ensure(slug, title)`, `hub.spaces.get(slug)` | создать пространство (уже есть — `AlreadyExists`), создать при необходимости, найти существующее (`NotFound`) |
+| `hub.spaces.update(slug, title=..., timezone=..., actor=..., reason=None)` | переименовать пространство и сменить часовой пояс IANA; slug не меняется, изменение пишет событие `space.updated` |
 | `hub.space(slug)`, `hub.get_space(slug)` | пространство по slug без обращения к БД; несуществующее — `NotFound` при первой операции (`create=True` — создать); `get_space` возвращает `None` |
-| `hub.list_spaces()`, `hub.spaces_matrix()`, `hub.service_catalog()`, `hub.background_snapshot()` | сводные read-модели по пространствам для админок |
+| `hub.list_spaces()`, `hub.spaces_matrix()`, `hub.service_catalog()`, `hub.background_snapshot()` | сводные read-модели по пространствам для админок. У матрицы и фонового снимка `literal_scope=True` трактует `*` как точное имя пространства |
 | `hub.read` | read-схема Core для join и `among=` |
 | `hub.events` | `subscribe(name, fn, types=..., space=..., service=...)` — подписчик по одному событию; `subscribe_batch(name, fn, ...)` — пачкой; см. [События](10-events.md) |
 | `hub.dispatcher` | фоновый цикл: `running()`, `run_once(limit=None)`, `drain()` |
 | `hub.maintenance` | обслуживание по расписанию: таймеры и retention |
 | `hub.workers` | фоновые работы одним ядром: `dispatch`, `maintenance`, `reconcile`, `provider_operations`, `acceptance` — у каждой `run_once(limit) -> WorkerRun` |
-| `hub.doctor` | диагностика и починка данных (`check`, `rotate_key`, `convert_secrets`, `plaintext_secrets`; CLI `identity-hub doctor`) |
-| `hub.equivalence_tag(value)` | HMAC-тег значения ключом отпечатков: сравнить чувствительные данные, не храня их (`D-208`) |
+| `hub.doctor` | диагностика и починка данных (`check`, `renormalize`; CLI `identity-hub doctor`) |
 | `hub.metrics` | хук метрик, заданный параметром `metrics` |
 | `hub.lease_log_sink` | обработчик `logging` для записи логов аренды в `ih_lease_logs` |
 | `hub.flush_lease_losses()` | выпустить накопленные события `worker.leases_lost` |
@@ -142,7 +183,7 @@ credential: если сессии нет или она невалидна, вы�
 - credentials: `PasswordCredentials`, `OtpSecret`, `RecoveryCodes`, `ApiKey`, `SigningKey`,
   `OAuthClient`, `OAuth1Client`, `PrivateKeyCredentials`, `ClientCertificate`;
 - инфраструктура конвертеров: `DumpNamespace`, `LoadNamespace`, `FormatLossWarning`.
-- прокси: `ProxyUrl` — маскированный наследник `SecretValue` с клиентскими форматами в `dump`.
+- прокси: `ProxyUrl` — строка URL с клиентскими форматами в `dump`.
 
 JSON — первый канонический формат: `cookies.dump.json()`, `Cookies.load.json(data)` и
 `Cookies.load(data)`. `dump` и `load` — `ClassVar`, поэтому в сериализацию модели не попадают.
@@ -187,7 +228,7 @@ JSON. Неизвестный ввод завершается `ValidationFailed`;
 | `hub.sessionmaker` | фабрика сессий PostgreSQL для своей транзакции и `space.using(session)`; `None` для другого хранилища |
 | `hub.clock`, `hub.retention`, `hub.timezone`, `hub.admin_base_url`, `hub.db_schema` | настройки конструктора, только для чтения |
 | `hub.proxy_health`, `hub.webhook_policy`, `hub.webhook_dev_hosts` | политики прокси и доставки |
-| `hub.strict_events`, `hub.redact_refs_in_events` | режимы очистки событий |
+| `hub.redact_refs_in_events` | маскирование внешних идентификаторов и меток в событиях |
 
 ## Что входит в публичный контракт
 
@@ -202,17 +243,102 @@ JSON. Неизвестный ввод завершается `ValidationFailed`;
 | Коды ошибок `IdentityHubError.code`, `context`, `http_status()` и `exit_code()` | модуль `identity_hub.errors`, коды выхода — [CLI](../cli.md#диагностика-cli) |
 | Read-схема `hub.read` и её версия `READ_SCHEMA_VERSION` | [Интеграции](../integrations.md#read-схема-join-с-таблицами-приложения) |
 | Durable-подписчики, `failure_policy`, `ConsumerCursorExpired` и рецепт внешней проекции | [События](10-events.md#внешняя-read-модель-состояния) |
-| Формат шифртекста в БД (envelope AES-256-GCM, AAD) и ротация ключей | [Секреты](03-accounts.md#секреты), [`rotate-key`](../cli.md#rotate-key) |
 | Команды и коды выхода CLI `identity-hub` | [CLI](../cli.md) |
+| Встраиваемое HTTP API `identity_hub.web`: `create_identity_api`, `Principal` | [HTTP API](web-api.md), дополнение `identity-hub[litestar]`. Предел тела запросов импорта задаётся через `max_upload_bytes`. |
 | Совместимость кода и схемы БД (`SCHEMA_COMPATIBLE`) | [Обновление без простоя](../integrations.md#обновление-без-простоя) |
 
 Всё остальное внутреннее и меняется без предупреждения: модули и имена с `_`, подмодули, не
-реэкспортированные из корня, таблицы `ih_*` (кроме read-схемы), тексты сообщений и логов.
+реэкспортированные из корня и не перечисленные в таблице, таблицы `ih_*` (кроме read-схемы),
+тексты сообщений и логов.
 Контракт `Store` (`identity_hub.store`) и `StoreConformanceSuite` — внутренние и нестабильные
 до 1.0: своё хранилище писать можно, но его придётся обновлять вместе с библиотекой.
 
 Сообщения ошибок, логи и документация — на русском; идентификаторы, коды ошибок, типы событий
 и поля — на английском, их можно разбирать программно.
+
+### Чтение доступов
+
+`space.secrets.access_page(ids)` принимает до 500 уникальных идентификаторов и возвращает
+`dict[UUID, AccessSummary]` для аккаунтов пространства. В `AccessSummary` поле `credential` — выбранный
+`CredentialAccess` с метаданными `record`, состоянием `state` и JSON-значением `value`.
+`login` и `password` берутся из этой записи по `Service.login_field` и `Service.password_field`.
+`credential_count` учитывает все неотозванные записи. `SessionSummary` содержит слот, состояние,
+срок и число cookie для `BrowserSession`.
+
+`space.secrets.access(id)` возвращает `AccessDetail` со всеми `CredentialAccess` и `SessionAccess`,
+включая историю. `SessionAccess` содержит идентификатор записи, слот, состояние, срок и JSON-значение.
+
+### Список аккаунтов и числа по блокам
+
+`space.admin.account_page(query, options=...)` возвращает `AccountPage`. Структурированные
+условия задаются через `AccountSearchOptions` из `identity_hub.read.search`.
+`AccountSearchOptions.proxy_country` принимает множество кодов стран назначенного прокси и значение
+`none` для аккаунтов без прокси или с прокси без страны.
+`space.admin.account_facets(query, options=..., blocks=..., timeout=2.0)` принимает те же условия
+и возвращает `AccountFacets` с полями `total`, `blocks` и `timed_out`. Блок `proxy_country` включает
+страны прокси пространства, выбранные коды и `none`, в том числе со счётчиком 0.
+Тип `AccountFacets` импортируется из `identity_hub`.
+Единый статус аккаунта `AccountStatus` (`working`, `needs_login`, `paused`, `banned`, `retired`)
+доступен как `AccountListItem.account_status`, `IdentityCard.account_status`, колонка и фильтр
+`account_status` (`AccountSearchOptions.account_status`) и блок чисел `account_status`. Поле
+`account_status` есть и в HTTP-карточке аккаунта.
+Семантика выбора и тайм-аута описана в [руководстве по аккаунтам](03-accounts.md#числа-по-блокам-фильтров).
+
+Метод `account_view_options` в `space.admin` возвращает `AccountViewOptions` с колонками,
+фильтрами и исходным видом для сервиса. Метод `account_projection` возвращает
+`AccountProjectionPage` с выбранными колонками и обязательными `id`, `revision`.
+Колонка `access` запрашивает сводки доступов одной пачкой для всей страницы.
+
+### Сохранённый вид списка
+
+Вид сервиса общий для всех пространств и состоит из частей `columns`, `filters`, `sort`, `card`,
+`widgets` (`ViewPart`). Части описываются моделями `ViewConfig`, `ViewColumn`, `ViewFilterTab`,
+`ViewSort`, `ViewCardBlock`, `TotalWidget` и `SeriesWidget`.
+
+- `hub.views.get(service, owner=None)` возвращает `SavedServiceView` как есть: `owner=None` —
+  общий вид, строка — личный вид пользователя. Несохранённый вид имеет ревизию 0.
+- `hub.views.save(service, view, revision=..., actor=..., owner=None)` записывает переданные
+  части поверх сохранённых. Неизвестное поле, блок фильтров или агрегат, которого нет в
+  `DataField.aggregate`, дают `ValidationFailed` с именем; устаревшая ревизия —
+  `ConcurrentModification`.
+- `hub.views.reset(service, part=None, actor=..., owner=None, revision=None)` удаляет часть
+  (`None` — все части), её снова даёт следующий источник.
+- `hub.views.resolve(service, owner=None, code=None)` возвращает `ServiceView`: каждая часть
+  берётся из первого источника, где она задана: личный, общий, `code` (вид в коде), автоматический
+  (`ViewSource`). Части не смешиваются. Старый вид читается всегда: исчезнувшие поля и блоки,
+  запрещённые агрегаты и графики без истории убираются из итога и попадают в `warnings`
+  (`ViewWarning`, коды `ViewWarningCode`), поля списка вне сохранённых колонок отмечены
+  `field_new`.
+
+Тип `ServiceViews` — класс `hub.views`.
+
+Метод `selection_snapshot` фиксирует идентификаторы и ревизии выбранных аккаунтов.
+При `require_complete` со значением `True` превышение лимита вызывает `ValidationFailed`.
+
+Метод `load_declared` в `space.data` читает все неймспейсы `Service.data` для аккаунта
+и возвращает словарь имён с `DataRecord` либо `None`, если запись ещё не сохранена.
+
+`space.data.patch` меняет переданные поля объявленного неймспейса, проверяет документ
+его схемой и возвращает новую версию. Аргумент `actor` обязателен. С
+`expected_version` проверяется версия документа, без него изменение выполняется под
+блокировкой без проверки версии. `correction=True` и `reason` отмечают ручную правку.
+`space.data.save` принимает необязательный `actor` (по умолчанию `"system"`).
+
+`space.data.increment` атомарно прибавляет числа (в том числе отрицательные и `Decimal`) к
+числовым полям объявленного неймспейса. Ключи словаря — имена полей, для вложенных моделей
+путь внутри документа через точку. Возвращает новую версию, `actor` обязателен.
+`idempotency_key` позволяет повторить команду и получить ту же версию в пределах срока
+хранения ключа `Retention.operation_keys`.
+
+`lease.data` (тип `LeaseData`) предоставляет `load`, `load_declared`, `save`, `patch` и
+`increment` для аккаунта текущей аренды, поэтому идентификатор аккаунта передавать не нужно.
+Автор по умолчанию — держатель, журнал сохраняет `lease_id`. Команды записи проверяют
+полный fence под блокировкой аккаунта, включая повторы с ключом идемпотентности.
+
+Метод `apply_many` в `space.identities` вызывает переданную асинхронную команду
+для каждого уникального UUID и возвращает `BatchResult`. Команды используют свои
+транзакции. Ошибка отдельного аккаунта попадает в результат, а сбой хранилища
+прерывает обработку, сохраняя результаты уже выполненных команд.
 
 ## Значения по умолчанию
 
@@ -238,12 +364,15 @@ JSON. Неизвестный ввод завершается `ValidationFailed`;
 | `Retention.events` | 180 дн | хранение событий |
 | `Retention.lease_history` | 90 дн | хранение истории аренд |
 | `Retention.operation_keys` | 7 дн | хранение ключей идемпотентности операций |
+| `Retention.field_changes` | 365 дн | хранение журнала полей; последняя строка поля остаётся |
+| `Retention.field_hours` | 730 дн | хранение приростов полей по часам |
+| `Retention.field_samples` | 730 дн | хранение срезов остатков полей |
+| `space.fields.series` | 1000 | точек в одном ряду |
 | `identities.create_many` | 1000 | записей в одном атомарном вызове |
 | `imports.stage` | 10000 | записей в одном фоновом импорте |
 | `limit` | 500 | наибольшая страница `identities.list`/`search` (прокси — 200) |
 | `data.save` | 64 КиБ | JSON записи данных приложения |
 | `MAX_SECRET_BYTES` | 512 КиБ | открытый текст одного секрета |
-| `MAX_ENVELOPE_BYTES` | 1 МиБ | шифртекст одного секрета |
 
 Остальные сроки хранения — поля `Retention`.
 
@@ -378,6 +507,20 @@ capacity = await pool.eligible_count(
 результат насыщен и может быть меньше фактического размера парка. `require_quota=True` требует
 `for_operation`, иначе метод бросает `ValidationFailed`.
 
+Журнал воркера и список пулов для админки:
+
+```python
+page = await space.admin.lease_logs(lease_id, min_level=logging.WARNING, after=None, limit=100)
+activity = await space.admin.pool_activity(period=timedelta(days=7))
+```
+
+`space.admin.lease_logs` читает записи `ih_lease_logs` одной аренды и возвращает
+`LeaseLogPage(items, next_after)` из `identity_hub.read.leases`; запись — `LeaseLogItem` с `id`,
+`ts`, `level`, `level_name`, `message` и `fields`. `space.admin.pool_activity` возвращает
+`PoolActivity(generated_at, since, pools)` из `identity_hub.read.overview` с элементами
+`PoolActivityItem`: `pool`, `service`, `active`, `acquired`, `last_acquired_at`. Пул без аренд за
+период в списке не виден.
+
 Подробно — [Аренда](07-leases.md).
 
 ### Лимиты на действия
@@ -408,18 +551,93 @@ await space.proxies.recheck_due(checker)
 Подробно — [Прокси](09-proxies.md).
 
 `ProxyPolicy.binding` принимает `ProxyBindingPolicy(mode="deferred", bind_when=..., unbind_when=...)`.
+
+При пропущенном `ProxyPolicy.on_proxy_down` закреплённый включённый прокси сохраняется независимо
+от здоровья. `Proxy.checked_at` доступен при чтении прокси; `None` у нового прокси соответствует
+отображаемому статусу «Не проверен».
+
+`proxies.get_rules` принимает `service` и необязательный `pool`, возвращает `ProxyRuleSnapshot` с итоговыми
+правилами, картой `sources` и ревизией сохранённых правил (0 до первого сохранения).
+`proxies.save_rules` принимает `service`, `rules`, `revision`, `actor` и необязательный `pool`,
+заменяет переданные блоки
+целиком. Устаревшая ревизия даёт `ConcurrentModification`, блок из кода — `ValidationFailed`.
+Указанный `pool` добавляет его переопределения к проверке и итоговому снимку.
+`get_rules(..., impact=True)` и `save_rules(..., dry_run=True)` заполняют `ProxyRuleSnapshot.impact`
+(`ProxyRulesImpact`: `gain`, `lose`, `waiting`, `missing_proxies`, `free_slots`); `dry_run` ничего
+не сохраняет.
+
+`proxies.replace_down(service, *, actor, reason=..., dry_run=False)` переводит аккаунты сервиса
+с включённых неработающих прокси на свободные подходящие и возвращает `ProxyReplacement`
+(`affected`, `replaced`, `kept`, `free_slots`, `after_hours`, `oldest_down_since`, `changes` из
+`ProxyReplacementChange`, `dry_run`). Расчёт и выполнение — одна функция: `dry_run` откатывает её
+транзакцию. `proxies.delete_down(*, actor, group=None)` удаляет до 1000 прокси `quarantined` и
+`dead` без пар, резервов и аренд и возвращает `ProxyDeleteManyResult`.
+Срок `ProxyReplacementRule.after_hours` применяется при выдаче: после него аккаунт получает
+другой подходящий прокси, без подходящих — прежний.
+`ProxyAccountStatusRules` задаёт `bind`, `hold` или `unbind` для каждого `AccountStatus` и
+превращается в `ProxyRuleSnapshot.binding` вместе с `ProxyPolicy.binding` из кода.
+`ProxyAfterUnbindRule` после снятия пары по этим правилам возвращает прокси в группу, даёт ему
+отдых (`resting_until`) или выключает его. Действия по статусу на группе без строгого учёта мест
+`save_rules` отклоняет с подсказкой о `configure_group`.
+
+`ProxyRules` содержит блоки `ProxyRuleBlock` и принимает `ProxyAssignmentRule`, список
+групп, `ProxyFilters`, `ProxyAccountStatusRules`, `ProxyReplacementRule` и `ProxyAfterUnbindRule`.
+`ProxyPolicy.rules` объявляет блоки из кода. `ProxyPolicy.initial` перечисляет блоки, которые
+можно переопределить сохранёнными значениями.
+`ProxyRuleSource` принимает `pool`, `service`, `saved`, `pool_initial`, `service_initial`
+и `default`. Сохранённая ревизия общая для сервиса во всех пространствах.
+Блок `assignment` задаёт предел для аккаунтов одного сервиса. При новом назначении Hub
+учитывает и общий предел прокси, доступ группы, фильтры, порядок групп и `resting_until`.
 Условия строятся через `RegionIn(region, states={...}, key=...)`, `AllOf(*rules)`, `AnyOf(*rules)`.
 Пустые композиции запрещены; неизвестный факт не удовлетворяет условию. У `auth` ключ по умолчанию
 `default`, у `verification` обязателен объявленный фактор. Правила поддерживают строгий JSON roundtrip
 через `ProxyBindingPolicy.to_dict()` / `ProxyBindingPolicy.from_dict()`; неизвестные поля отвергаются.
 Для `immediate` нельзя задавать `bind_when`, а `binding` требует `sticky=True` и эксклюзивную аренду.
 
-`await space.proxies.get_group(name)` возвращает `ProxyGroup(name, capacity_accounting, revision)`.
+`await space.proxies.get_group(name)` возвращает `ProxyGroup` с полями `name`, `capacity_accounting`,
+`revision`, `title`, `access`, `provider_url`, `default_kind`, `created_at` и `updated_at`.
+`create_group` принимает ключ и необязательные `title`, `access`, `provider_url`, `default_kind`.
+`update_group` принимает ключ и те же поля метаданных, оставляя пропущенные поля как есть.
+`list_groups` возвращает группы пространства по ключу. `delete_group` удаляет пустую группу,
+для непустой возвращает `ValidationFailed`. Команды изменения групп используют собственную
+транзакцию. Ревизия группы отражает смену режима учёта.
+
+`Proxy` и административная карточка прокси показывают `kind`, `country`, `country_source`,
+`down_since`, `resting_until`. `create`, `ensure` и записи `ProxyCreate` принимают тип,
+страну и источник. В `create`, `ensure` и `create_many` общий предел по умолчанию равен 3.
+Запись `ProxyCreate` с пропущенным `max_identities` наследует предел пачки.
+Явное `max_identities=None` создаёт прокси без общего предела.
+
+Метод `proxies.check` принимает те же URL и записи `ProxyCreate`, что и `create_many`, и
+возвращает `ProxyCheckResult` без сохранения данных. В `items` лежат `ProxyCheckItem` в порядке
+входа с `index` от нуля и `match` из набора `new`, `existing`, `duplicate`, `error`.
+Для `existing` заполнены `id` и `group`, для `duplicate` — `duplicate_of` (индекс первой
+строки), для `error` — сообщение в `error`. Поля `country` и `country_source` показывают страну
+строки в том виде, в каком её получит запись. Страну по базе IP добавляет модуль
+`identity_hub.geo` (`GeoDatabase`, `with_countries`, `assign_countries`; база скачивается
+сама, если файла нет: `await GeoDatabase().ensure()`), см.
+[раздел о прокси](09-proxies.md#страна-по-базе-ip).
+
+`proxies.create_many` с `on_existing="update"` обновляет переданные пароль, тип и страну
+при совпадении отпечатка, учитывая точность источника страны. Первая строка с данным
+отпечатком применяется, повторы пропускаются. В `ProxyCreateManyResult` изменённые
+прокси доступны в `updated`. Событие `proxy.updated` использует переданный `actor`
+(по умолчанию `"import"`).
+
+`update` изменяет эти три поля, а также `max_identities`; для очистки поля
+передайте `None`. При изменении адреса прежняя страна сбрасывается. `list` и `ProxyFilters`
+фильтруют по `kind` и `country`, `ProxyFilters` также по протоколу `scheme`. Для неограниченного прокси `max_identities`,
+`available_capacity` и `capacity_utilization` равны `None`. Ёмкость группы также
+неограниченна, если в ней есть хотя бы один такой прокси.
+
 `configure_group(name, capacity_accounting="bindings" | "allocations", actor=..., reason=...)`
 сохраняет общий режим группы; изменение режима требует drain аренд пространства и собственной
 транзакции. Вызов через `using(session)` запрещён. Повтор того же режима не меняет revision и
 не создаёт повторного события. Режим `allocations` конвертирует существующие привязки в ledger
 без увеличения занятой ёмкости; физически переполненная группа не переключается.
+`wait=timedelta(...)` ждёт окончания живых аренд, повторяя попытку каждые 0,2 с; без `wait`
+отказ приходит сразу (`ValidationFailed`). Выдачу на время ожидания стоит остановить: новые
+аренды продолжают выдаваться.
 
 `proxies.rebind(identity_id, proxy_id, actor=..., reason=..., expected_binding_id=None)` — явное
 доверенное назначение администратора. Оно проходит общий allocator; заполненный proxy не меняет
@@ -427,6 +645,8 @@ await space.proxies.recheck_due(checker)
 В режиме allocations используемый proxy удерживает место в draining до завершения аренды.
 `expected_binding_id` защищает новую пару от поздней команды с ID предыдущего назначения;
 несовпадение даёт `ProxyAssignmentConflict(reason="assignment_changed")`.
+`proxies.assign(identity_id, actor=..., reason=...)` выбирает прокси по правилам сервиса, как
+выдача, и назначает его сейчас; возвращает id прокси, нет места — `LeaseUnavailable`.
 `disable(..., unbind=True)` отменяет и резервы выключаемого proxy. Изменение endpoint/credentials
 строгого proxy требует drain. `move` сохраняет режим учёта; для его смены используют configure_group.
 Обычный импорт deferred-сервиса с `ImportRecord.proxy` отклоняется с `confirmation_required`;
@@ -436,7 +656,7 @@ await space.proxies.recheck_due(checker)
 `proxy_binding="trusted", proxy_binding_reason="причина доверия"` с непустым actor.
 Это явная административная команда, которая не доказывает валидность аккаунта. Параметры задаёт
 вызывающий код; поле из импортируемого файла не включает этот режим. Фоновый импорт сохраняет
-решение в зашифрованном задании. Дедупликация URL использует режим фактической группы proxy;
+решение в сохранённом задании. Дедупликация URL использует режим фактической группы proxy;
 strict-импорт учитывает резервы и draining. Нехватка места отклоняет соответствующую запись и
 зависимые от неё связи, сохраняя независимые записи пачки.
 
@@ -603,10 +823,19 @@ Expiry-счётчик относится к освобождённым врем�
 ### Пакетные команды
 
 Команды над множеством (`identities.activate_many`, `retire_many`, `restore_standing_many`,
-`override_many`, `delete_many`; `proxies.delete_many`, `override_many`, `set_enabled_many`, `rebind_many`) возвращают
+`override_many`, `delete_many`; `proxies.delete_many`, `override_many`, `set_enabled_many`, `rebind_many`,
+`proxies.move_many`, `proxies.update_many`, `proxies.unbind_many`, `proxies.assign_many`) возвращают
 `BatchResult`: `applied` — ключи применённых сущностей, `rejected` — список `BatchRejection`
 (`key`, `code`, `message`). Пачка — одна транзакция, до 1000 ключей; ключи блокируются по
 возрастанию. Параметр `atomic=True` отменяет пачку при первом отказе.
+
+`proxies.update_many(ids, kind=..., country=..., actor=...)` задаёт тип или страну (источник
+`manual`), `set_enabled_many(..., unbind=True)` при выключении отвязывает аккаунты.
+`proxies.recheck_many(ids, checker, actor=...)` проверяет выбранные прокси функцией проекта,
+включая рабочие, и возвращает `RecheckReport`; `recheck_group(..., include_alive=True)` делает
+то же для всей группы. Отбор id прокси по условиям списка для таких команд —
+`admin.proxy_selection(filters=ProxyFilters(...), limit=1000)`: больше `limit` даёт
+`ValidationFailed`.
 
 ### Вход, верификация, связи, данные, секреты, импорт
 
@@ -632,9 +861,38 @@ await space.verifications.review(identity_id, "kyc_id", "approve", actor="admin"
 await space.links.add(tg_id, "recovery_email", mail_id, actor="operator")
 record = await space.data.load(identity_id, "farm.warmup", Warmup)
 
-creds = await space.secrets.reveal(identity_id, SecretRef.CREDENTIALS, actor="admin", reason="...")
+creds = await space.secrets.reveal(identity_id, SecretRef.CREDENTIALS)
 report = await space.imports.run(service=TELEGRAM, records=records, actor="operator")
 ```
+
+`ImportProblem` можно передавать вместе с `ImportRecord` в обычном или асинхронном потоке.
+Проблема чтения попадает в `ImportReport.failed` как пара `(source, message)`.
+
+`imports.check` принимает такой же поток и возвращает `ImportCheckReport` без записи в хранилище.
+
+`imports.stage` принимает `merge_sessions="keep"` или `"replace"`, как и `imports.run`.
+В `records` лежат `ImportCheckRecord` в порядке чтения, в `problems` — ошибки источника.
+У записи есть `external_ref`, `match` (`new`, `existing`, `duplicate`, `other_space` или `None`
+при отказе подготовки), `identity_id` для совпадения в этом пространстве, `reason` и `errors`.
+При `on_existing="update"` поле `changed_fields` содержит кортеж имён полей верхнего уровня,
+которые изменятся у существующего аккаунта. В остальных случаях кортеж пуст.
+У каждого `ImportFieldError` есть `path` и `message`. Пустой путь обозначает ошибку всей записи.
+Проверка ищет повторы и цели связей во всём входе. `run` делает это в пределах каждой пачки
+и учитывает уже записанные аккаунты предыдущих пачек.
+
+`OnExisting.UPDATE` (`"update"`) доступен в `run`, `run_files`, `check` и `stage`.
+`ImportRecord.clear` — необязательное множество путей очистки, по умолчанию `frozenset()`.
+Допустимы `note`, `profile.<ключ>`, `attributes.<ключ>`, `labels.<ключ>` и `tags.<тег>`.
+Правила слияния и примеры описаны в [разделе об импорте](03-accounts.md#частичное-обновление-при-импорте).
+
+`Service.sources` — кортеж источников `AccountSource`. `imports.read_source` принимает сервис,
+индекс с нуля или точное название источника, `Upload` с путями к файлам, параметры Pydantic и
+`timeout` в секундах (по умолчанию 60, `None` снимает предел). Ошибка параметров при начале
+чтения поднимает `ValidationFailed`. Ошибка чтения или истечение времени даёт `ImportProblem`
+с названием источника и местом последнего элемента, если он был. Место записи — её
+`external_ref`, место проблемы — её `source`. Поток можно передать в `imports.check` или
+`imports.run`. При досрочном выходе из собственного цикла закройте поток через
+`contextlib.aclosing`. `run_source_sync` выполняет синхронный шаг источника в рабочем потоке.
 
 `verify_session` возвращает `SessionVerificationResult`; его `outcome` — `VALID`, `INVALID`,
 `CHALLENGED` или `FAILED`. `adopt_session` возвращает `SessionAdoptionResult` с исходами

@@ -12,26 +12,38 @@ from pydantic import BaseModel
 
 from identity_hub._ids import new_id
 from identity_hub._space import SpaceBase
-from identity_hub.crypto import StoredPayload, associated_data, credential_associated_data
 from identity_hub.domain.credentials import CredentialInput
 from identity_hub.domain.data import (
     build_search_text,
     normalize_tag,
-    split_profile,
     validate_json_payload,
     validate_labels,
     validate_model,
     validate_tags,
 )
+from identity_hub.domain.field_changes import document_changes, field_change, is_explicit, value_at
+from identity_hub.domain.fields import FieldInfo
+from identity_hub.domain.fingerprint import value_fingerprint as hash_payload
+from identity_hub.domain.payloads import json_value, model_payload, payload_dict
 from identity_hub.domain.regions import Command, RegionState
 from identity_hub.enums import AuthState, ChangeSource, Lifecycle, Standing
 from identity_hub.errors import AlreadyExists, NotFound, ValidationFailed
 from identity_hub.events import EventDraft
 from identity_hub.service import Service
 from identity_hub.state import DEFAULT_SLOT, apply_region_change
-from identity_hub.store.base import IdentityRow, LeaseRow, NewIdentity, SearchFilter
+from identity_hub.store.base import (
+    IdentityFieldChange,
+    IdentityRow,
+    LeaseRow,
+    NewIdentity,
+    SearchFilter,
+    StoreTx,
+)
 
-__all__ = ["IdentitiesMixin", "PreparedIdentity", "RegisterResult"]
+__all__ = ["IdentitiesMixin", "PreparedIdentity", "RegisterResult", "initial_field_changes"]
+
+# Источники аккаунта, чьи поля с `history=True` попадают в журнал.
+_HISTORY_SOURCES = ("profile", "attributes")
 
 
 class _Unset:
@@ -52,11 +64,11 @@ class RegisterResult:
 
 @dataclass(frozen=True, slots=True)
 class PreparedCredential:
-    """Запись credentials, проверенная схемой и зашифрованная до транзакции (D-217)."""
+    """Запись credentials, проверенная схемой до транзакции (D-217)."""
 
     kind: str
     name: str
-    payload: StoredPayload
+    payload: dict[str, Any]
     public_value: dict[str, Any] | None
     expires_at: datetime | None
     value_fingerprint: str
@@ -64,16 +76,29 @@ class PreparedCredential:
 
 @dataclass(frozen=True, slots=True)
 class PreparedIdentity:
-    """Аккаунт, провалидированный и зашифрованный до открытия транзакции (T-5). Используется и импортом."""
+    """Аккаунт, проверенный до открытия транзакции (T-5). Используется и импортом."""
 
     row: NewIdentity
-    credentials: StoredPayload | None
-    sessions: dict[str, StoredPayload]
+    credentials: dict[str, Any] | None
+    sessions: dict[str, dict[str, Any]]
     session_expirations: dict[str, datetime | None]
     credential_fingerprint: str | None
     session_fingerprints: dict[str, str]
     links: dict[str, UUID]
     credential_records: tuple[PreparedCredential, ...] = ()
+    # явно переданные значения полей профиля и атрибутов с историей: `initial` при создании
+    history: tuple[tuple[FieldInfo, Any], ...] = ()
+
+
+def initial_field_changes(prepared: Iterable[PreparedIdentity], *, actor: str) -> list[IdentityFieldChange]:
+    """Строки `initial` созданных аккаунтов для записи одним запросом."""
+    return [
+        IdentityFieldChange(item.row.id, item.row.service, change)
+        for item in prepared
+        for field, value in item.history
+        if (change := field_change(field, None, value, explicit=True, has_history=False, actor=actor))
+        is not None
+    ]
 
 
 def prepare_identity(
@@ -93,28 +118,53 @@ def prepare_identity(
     lifecycle: Lifecycle | str = Lifecycle.PROVISIONING,
     auth_state: AuthState | str | None = None,
     credential_records: Iterable[CredentialInput] = (),
+    _normalized_ref: str | None = None,
+    _existing: IdentityRow | None = None,
 ) -> PreparedIdentity:
-    """Валидация схемами сервиса и шифрование секретов (FR-2.4: до обращения к БД)."""
-    normalized_ref = service.normalize_external_ref(external_ref)  # IMP-08: до поиска и вставки
+    """Валидация схемами сервиса и подготовка данных (FR-2.4: до обращения к БД)."""
+    normalized_ref = (
+        service.normalize_external_ref(external_ref) if _normalized_ref is None else _normalized_ref
+    )
     if str(lifecycle) not in set(Lifecycle):
         raise ValidationFailed(f"lifecycle: неизвестное значение {lifecycle!r}")
     identity_id = identity_id or new_id()
 
-    attrs = validate_model(service.attributes, attributes or {}, "attributes").model_dump(mode="json")
-    profile_model = validate_model(service.profile, profile or {}, "profile")
-    open_profile, secret_profile = split_profile(service, profile_model)
+    if _existing is not None and attributes is None:
+        attrs = _existing.attributes
+    else:
+        attrs_model = validate_model(service.attributes, attributes or {}, "attributes")
+        attrs = _dump_identity_fields(attrs_model, updating=_existing is not None)
+    if _existing is not None and profile is None:
+        open_profile = _existing.profile
+        full_profile = open_profile
+    else:
+        profile_model = validate_model(service.profile, profile or {}, "profile")
+        open_profile = _dump_identity_fields(profile_model, updating=_existing is not None, exclude_none=True)
+        full_profile = _dump_identity_fields(profile_model, updating=_existing is not None)
     clean_labels = validate_labels(labels or {})
     clean_tags = validate_tags(tags)
     validate_json_payload(attrs, "attributes")
-    validate_json_payload(profile_model.model_dump(mode="json"), "profile")
+    validate_json_payload(full_profile, "profile")
     validate_json_payload(clean_labels, "labels")
+    history: tuple[tuple[FieldInfo, Any], ...] = ()
+    if _existing is None:
+        documents = {"profile": open_profile, "attributes": attrs}
+        inputs = {"profile": profile, "attributes": attributes}
+        history = tuple(
+            (field, value)
+            for field in service.fields.values()
+            if field.history
+            and field.source in _HISTORY_SOURCES
+            and (value := value_at(documents[field.source], field.path)) is not None
+            and is_explicit(inputs[field.source], field.path)
+        )
 
     creds_payload = None
     credential_fingerprint = None
     if credentials is not None:
         creds = validate_model(service.credentials, credentials, "credentials")
-        creds_payload = space.hub._seal_stored_model(creds, associated_data("ih_credentials", identity_id))
-        credential_fingerprint = space.hub._value_fingerprint(creds)
+        creds_payload = payload_dict(creds)
+        credential_fingerprint = hash_payload(creds)
     records: list[PreparedCredential] = []
     seen: set[tuple[str, str]] = {("default", "default")} if credentials is not None else set()
     for record in credential_records:
@@ -126,34 +176,27 @@ def prepare_identity(
         public = dict(record.public_value) if record.public_value is not None else None
         if public is not None:
             validate_json_payload(public, f"public_value {kind}/{name}")
-        sealed = space.hub._seal_stored_model(model, credential_associated_data(identity_id, kind, name))
+        payload = payload_dict(model)
         records.append(
             PreparedCredential(
                 kind,
                 name,
-                sealed,
+                payload,
                 public,
                 record.expires_at,
-                space.hub._value_fingerprint(model),
+                hash_payload(model),
             )
         )
-    session_payloads: dict[str, StoredPayload] = {}
+    session_payloads: dict[str, dict[str, Any]] = {}
     session_expirations: dict[str, datetime | None] = {}
     session_fingerprints: dict[str, str] = {}
     for slot, data in (sessions or {}).items():
         model = validate_model(
             service.session_schema(slot), service.session_input(slot, data), f"sessions.{slot}"
         )
-        session_payloads[slot] = space.hub._seal_stored_model(
-            model, associated_data("ih_sessions", identity_id, slot)
-        )
+        session_payloads[slot] = payload_dict(model)
         session_expirations[slot] = service.session_expiry(model)
-        session_fingerprints[slot] = space.hub._value_fingerprint(model)
-    profile_secret = (
-        space.hub._seal_stored_model(secret_profile, associated_data("ih_identities", identity_id, "profile"))
-        if secret_profile
-        else None
-    )
+        session_fingerprints[slot] = hash_payload(model)
 
     link_map = dict(links or {})
     if identity_id in link_map.values():
@@ -174,7 +217,6 @@ def prepare_identity(
         labels=dict(clean_labels),
         note=note,
         search_text=build_search_text(service, identity_id, external_ref, open_profile, clean_labels, note),
-        profile_secret=profile_secret,
         normalized_ref=normalized_ref,
         normalize_version=service.normalize_ref_version,
     )
@@ -187,7 +229,16 @@ def prepare_identity(
         session_fingerprints=session_fingerprints,
         links=link_map,
         credential_records=tuple(records),
+        history=history,
     )
+
+
+def _dump_identity_fields(model: BaseModel, *, updating: bool, exclude_none: bool = False) -> dict[str, Any]:
+    # Значения по умолчанию вложенных моделей остаются частью переданного поля.
+    payload = model_payload(model, exclude_none=exclude_none)
+    if not updating:
+        return payload
+    return {key: value for key, value in payload.items() if key in model.model_fields_set}
 
 
 class IdentitiesMixin(SpaceBase):
@@ -256,6 +307,7 @@ class IdentitiesMixin(SpaceBase):
                 )
             return existing
         await self._write_children(tx, prepared, source=ChangeSource.COMMAND)
+        await tx.insert_field_changes_many(initial_field_changes([prepared], actor=actor))
         await self._emit_registered(tx, svc, prepared, actor=actor)
         return RegisterResult(prepared.row.id, created=True)
 
@@ -505,15 +557,15 @@ class IdentitiesMixin(SpaceBase):
     ) -> IdentityRow:
         """Технические параметры, валидируются схемой сервиса (FR-3.1)."""
         validate_json_payload(
-            attributes.model_dump(mode="json") if isinstance(attributes, BaseModel) else dict(attributes),
+            model_payload(attributes) if isinstance(attributes, BaseModel) else json_value(dict(attributes)),
             "attributes",
         )
 
         def mutate(row: IdentityRow, _: dict[str, Any]) -> dict[str, Any]:
             schema = self.hub.service(row.service).attributes
-            return {"attributes": validate_model(schema, attributes, "attributes").model_dump(mode="json")}
+            return {"attributes": model_payload(validate_model(schema, attributes, "attributes"))}
 
-        return await self._mutate(identity_id, actor, mutate)
+        return await self._mutate(identity_id, actor, mutate, explicit={"attributes": attributes})
 
     async def _update_profile(
         self,
@@ -525,26 +577,23 @@ class IdentitiesMixin(SpaceBase):
     ) -> IdentityRow:
         """Профиль персоны (FR-3.2): слияние с текущим (или замена), валидация схемой сервиса."""
         validate_json_payload(
-            changes.model_dump(mode="json") if isinstance(changes, BaseModel) else dict(changes), "profile"
+            model_payload(changes) if isinstance(changes, BaseModel) else json_value(dict(changes)), "profile"
         )
 
         def mutate(row: IdentityRow, current: dict[str, Any]) -> dict[str, Any]:
             service = self.hub.service(row.service)
             incoming = (
-                changes.model_dump(exclude_unset=True) if isinstance(changes, BaseModel) else dict(changes)
+                changes.model_dump(round_trip=True, exclude_unset=True)
+                if isinstance(changes, BaseModel)
+                else dict(changes)
             )
             merged = incoming if replace else {**current, **incoming}
             merged = {k: v for k, v in merged.items() if v is not None}
-            model = validate_model(service.profile, merged, "profile")
-            open_part, secret = split_profile(service, model)
-            payload = (
-                self.hub._seal_stored_model(secret, associated_data("ih_identities", row.id, "profile"))
-                if secret
-                else None
-            )
-            return {"profile": open_part, _PROFILE_SECRET: payload}
+            model = validate_model(service.profile, merged, "profile", stored=not replace)
+            open_part = model_payload(model, exclude_none=True)
+            return {"profile": open_part}
 
-        return await self._mutate(identity_id, actor, mutate, need_profile=True)
+        return await self._mutate(identity_id, actor, mutate, explicit={"profile": changes})
 
     async def _set_note(self, identity_id: UUID, note: str | None, *, actor: str = "system") -> IdentityRow:
         """Свободная заметка из админки (FR-3.5)."""
@@ -564,10 +613,12 @@ class IdentitiesMixin(SpaceBase):
         `None` в `labels` или в полях профиля удаляет ключ; `note=None` очищает заметку.
         """
         profile_changes = (
-            profile.model_dump(exclude_unset=True) if isinstance(profile, BaseModel) else profile
+            profile.model_dump(round_trip=True, exclude_unset=True)
+            if isinstance(profile, BaseModel)
+            else profile
         )
         if profile_changes is not None:
-            validate_json_payload(profile_changes, "profile")
+            validate_json_payload(json_value(profile_changes), "profile")
         if labels is not None:
             validate_json_payload(dict(labels), "labels")
 
@@ -586,17 +637,11 @@ class IdentitiesMixin(SpaceBase):
             if profile_changes is not None:
                 service = self.hub.service(row.service)
                 merged = {k: v for k, v in {**current, **profile_changes}.items() if v is not None}
-                model = validate_model(service.profile, merged, "profile")
-                open_part, secret = split_profile(service, model)
-                values["profile"] = open_part
-                values[_PROFILE_SECRET] = (
-                    self.hub._seal_stored_model(secret, associated_data("ih_identities", row.id, "profile"))
-                    if secret
-                    else None
-                )
+                model = validate_model(service.profile, merged, "profile", stored=True)
+                values["profile"] = model_payload(model, exclude_none=True)
             return values
 
-        return await self._mutate(identity_id, actor, mutate, need_profile=profile_changes is not None)
+        return await self._mutate(identity_id, actor, mutate, explicit={"profile": profile_changes or {}})
 
     async def _delete(self, identity_id: UUID, *, actor: str = "system", revoke: bool = False) -> None:
         """Удалить аккаунт. Нельзя, пока на него ссылаются связи (FR-4.2); журналы переживают удаление.
@@ -663,7 +708,7 @@ class IdentitiesMixin(SpaceBase):
         actor: str,
         mutate: Callable[[IdentityRow, dict[str, Any]], dict[str, Any]],
         *,
-        need_profile: bool = False,
+        explicit: Mapping[str, Any] | None = None,
     ) -> IdentityRow:
         async with self._tx() as tx:
             # Чтение, слияние в Python и запись — под блокировкой строки: иначе параллельные
@@ -672,46 +717,89 @@ class IdentitiesMixin(SpaceBase):
             row = await self._identity(tx, identity_id)
             await self.hub.resolve_service(row.service)
             profile = dict(row.profile)
-            if need_profile:
-                secret = await tx.get_profile_secret(identity_id)
-                if secret is not None:
-                    aad = associated_data("ih_identities", identity_id, "profile")
-                    profile |= self.hub._open_stored_json(secret, aad)
             values = mutate(row, profile)
-            for field in ("profile", "labels", "attributes"):
-                if field in values:
-                    validate_json_payload(values[field], field)
-            has_secret = _PROFILE_SECRET in values
-            secret_payload = values.pop(_PROFILE_SECRET, None)
-            changed = sorted(k for k, v in values.items() if getattr(row, k) != v)
-            if has_secret:
-                await tx.set_profile_secret(identity_id, secret_payload)
-                if "profile" not in changed:
-                    changed.append("profile")
-            if not changed:
-                return row
-            service = self.hub.service(row.service)
-            merged = {**_row_values(row), **values}
-            values["search_text"] = build_search_text(
-                service, identity_id, row.external_ref, merged["profile"], merged["labels"], merged["note"]
-            )
-            await tx.update_identity(identity_id, values)
-            data: dict[str, Any] = {"fields": changed}
-            for public in ("labels", "tags"):
-                if public in changed:
-                    data[public] = values[public]
-            await self._emit(
-                tx,
-                EventDraft(
-                    "identity.updated", actor=actor, service=row.service, identity_id=identity_id, data=data
-                ),
-            )
-            updated = await tx.get_identity(identity_id)
-            assert updated is not None
-            return updated
+            return await _write_identity_changes(self, tx, row, values, actor, explicit=explicit)
 
 
-_PROFILE_SECRET = "__profile_secret__"
+async def _write_identity_changes(
+    space: SpaceBase,
+    tx: StoreTx,
+    row: IdentityRow,
+    values: dict[str, Any],
+    actor: str,
+    *,
+    related_fields: Iterable[str] = (),
+    explicit: Mapping[str, Any] | None = None,
+) -> IdentityRow:
+    """Записать изменения аккаунта под уже взятой блокировкой строки.
+
+    Поля профиля и атрибутов с `history=True` попадают в журнал. `explicit` — то, что передал
+    вызывающий, по источникам (`profile`, `attributes`); без него явным считается значение,
+    которое есть в новом документе.
+    """
+    for field in ("profile", "labels", "attributes"):
+        if field in values:
+            validate_json_payload(values[field], field)
+    fields = {k for k, v in values.items() if getattr(row, k) != v}
+    changed = sorted(fields.union(related_fields))
+    if not changed:
+        return row
+    if fields:
+        service = space.hub.service(row.service)
+        merged = {**_row_values(row), **values}
+        values["search_text"] = build_search_text(
+            service, row.id, row.external_ref, merged["profile"], merged["labels"], merged["note"]
+        )
+        await tx.update_identity(row.id, values)
+        await _write_field_history(space, tx, row, values, actor, explicit or {})
+    data: dict[str, Any] = {"fields": changed}
+    for public in ("labels", "tags"):
+        if public in fields:
+            data[public] = values[public]
+    await space._emit(
+        tx, EventDraft("identity.updated", actor=actor, service=row.service, identity_id=row.id, data=data)
+    )
+    updated = await tx.get_identity(row.id)
+    assert updated is not None
+    return updated
+
+
+async def _write_field_history(
+    space: SpaceBase,
+    tx: StoreTx,
+    row: IdentityRow,
+    values: Mapping[str, Any],
+    actor: str,
+    explicit: Mapping[str, Any],
+) -> None:
+    sources = [
+        source for source in _HISTORY_SOURCES if source in values and values[source] != getattr(row, source)
+    ]
+    if not sources:
+        return
+    service = space.hub.service(row.service)
+    tracked = {
+        source: [field for field in service.fields.values() if field.history and field.source == source]
+        for source in sources
+    }
+    keys = [field.key for fields in tracked.values() for field in fields]
+    if not keys:
+        return
+    existing = await tx.fields_with_history(row.id, keys)
+    changes = [
+        IdentityFieldChange(row.id, row.service, change)
+        for source, fields in tracked.items()
+        for change in document_changes(
+            service.profile if source == "profile" else service.attributes,
+            fields,
+            getattr(row, source),
+            values[source],
+            explicit.get(source, values[source]),
+            existing=existing,
+            actor=actor,
+        )
+    ]
+    await tx.insert_field_changes_many(changes)
 
 
 def _row_values(row: IdentityRow) -> dict[str, Any]:

@@ -1,6 +1,6 @@
 """Прокси: пулы, секреты, здоровье (ТЗ FR-8.1, 8.4, §3.7).
 
-Хост и порт открыты (админка, дедупликация), логин и пароль зашифрованы. Здоровье — регион
+Адрес, логин и пароль хранятся открыто. Здоровье — регион
 PROXY_HEALTH в колонках ih_proxies (D-116): ошибки → карантин, перепроверка с экспоненциальным
 backoff, `dead` после предела, выход из тяжёлых состояний — по двум успешным проверкам подряд.
 Сетевые проверки выполняются вне транзакций (T-5).
@@ -9,12 +9,11 @@ backoff, `dead` после предела, выход из тяжёлых сос
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import random
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, unquote, urlsplit
 from uuid import UUID
 
@@ -22,8 +21,9 @@ from pydantic import BaseModel, SecretStr
 
 from identity_hub._ids import new_id
 from identity_hub._space import SpaceBase, logger, require_actor_and_reason
-from identity_hub.crypto import associated_data
 from identity_hub.domain import regions as machine
+from identity_hub.domain.fingerprint import fingerprint_value, sha256
+from identity_hub.domain.payloads import payload_dict
 from identity_hub.domain.region_specs import PROXY_HEALTH
 from identity_hub.domain.regions import Change, Command, Observation, Outcome, RegionDecision, RegionState
 from identity_hub.enums import ChangeSource, ProxyStatus
@@ -36,6 +36,13 @@ from identity_hub.errors import (
 )
 from identity_hub.events import EventDraft
 from identity_hub.identities import UNSET, _Unset
+from identity_hub.proxy_metadata import (
+    COUNTRY_SOURCE_PRIORITY,
+    SCHEMES,
+    normalize_country,
+    validate_country_source,
+    validate_kind,
+)
 from identity_hub.store.base import NewProxy, ProxyRow, StoreTx
 
 __all__ = [
@@ -45,11 +52,9 @@ __all__ = [
     "ProxyHealthPolicy",
     "ProxySecret",
     "fingerprint_value",
-    "legacy_fingerprint",
     "parse_proxy_url",
 ]
 
-SCHEMES = frozenset({"http", "https", "socks4", "socks5", "socks5h", "mtproxy"})
 ProxyChecker = Callable[[str], Awaitable[bool]]
 """Проверка прокси пользователем: URL с логином и паролем → работает ли."""
 
@@ -60,7 +65,6 @@ class ProxyHealthPolicy:
     base_backoff: timedelta = timedelta(seconds=60)
     max_backoff: timedelta = timedelta(hours=1)
     dead_after: int = 5  # неудачных перепроверок подряд
-    success_decay: float = 0.5
     jitter: float = 0.2  # доля случайной добавки к паузе: прокси одной группы не проверяются залпом
     check_timeout: float = 15.0  # секунд на один вызов чекера; превышение — отказ прокси
     check_concurrency: int = 8  # одновременных проверок в recheck_due и recheck_group
@@ -122,15 +126,9 @@ def _split_proxy_url(url: str) -> tuple[str, str | None, int | None, str | None,
         return None
 
 
-def fingerprint_value(scheme: str, host: str, port: int, username: str | None) -> str:
-    """Что подписывает HMAC-отпечаток прокси: дедупликация в пространстве (FR-8.1, D-207)."""
-    return f"proxy:v1|{scheme}|{host.lower()}|{port}|{username or ''}"
-
-
-def legacy_fingerprint(scheme: str, host: str, port: int, username: str | None) -> str:
-    """Отпечаток до миграции 0018 — SHA-256 без ключа (R2-S16); только для поиска до пересчёта."""
-    raw = f"{scheme}|{host.lower()}|{port}|{username or ''}"
-    return hashlib.sha256(raw.encode()).hexdigest()
+def _url_host(host: str) -> str:
+    """Адрес IPv6 в URL пишется в квадратных скобках."""
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
 
 
 def _region_state(row: ProxyRow) -> RegionState:
@@ -141,6 +139,32 @@ def _region_state(row: ProxyRow) -> RegionState:
         pinned_until=row.pinned_until,
         pending_observation=row.pending_observation,
     )
+
+
+def _validate_capacity(value: int | None) -> None:
+    if value is not None and (type(value) is not int or value < 1):
+        raise ValidationFailed("max_identities ≥ 1")
+
+
+def _updated_country(
+    row: ProxyRow, address_changed: bool, country: str | _Unset | None, source: str | _Unset | None
+) -> tuple[str | None, str | None]:
+    previous = (None, None) if address_changed else (row.country, row.country_source)
+    if isinstance(country, _Unset) and isinstance(source, _Unset):
+        return previous
+    code = previous[0] if isinstance(country, _Unset) else normalize_country(country)
+    if isinstance(source, _Unset):
+        source = "manual" if code is not None else None
+    validate_country_source(source)
+    if (code is None) != (source is None):
+        raise ValidationFailed("код и источник страны задаются и очищаются вместе")
+    if (
+        source is not None
+        and previous[1] is not None
+        and COUNTRY_SOURCE_PRIORITY[source] < COUNTRY_SOURCE_PRIORITY[previous[1]]
+    ):
+        return previous
+    return code, source
 
 
 class ProxiesMixin(SpaceBase):
@@ -156,7 +180,7 @@ class ProxiesMixin(SpaceBase):
         port: int | None = None,
         username: str | None = None,
         password: str | None = None,
-        max_identities: int = 3,
+        max_identities: int | None = 3,
         id: UUID | None = None,
     ) -> tuple[UUID, bool]:
         """Добавить прокси в пул; повтор с тем же fingerprint возвращает существующий (id, False)."""
@@ -166,7 +190,7 @@ class ProxiesMixin(SpaceBase):
         return result
 
     async def _add_proxies(
-        self, urls: Iterable[str], *, pool: str, max_identities: int = 3
+        self, urls: Iterable[str], *, pool: str, max_identities: int | None = 3
     ) -> list[tuple[UUID, bool]]:
         rows = [
             self._prepare_proxy(u, pool, None, None, None, None, None, max_identities, None) for u in urls
@@ -182,50 +206,47 @@ class ProxiesMixin(SpaceBase):
         port: int | None,
         username: str | None,
         password: str | None,
-        max_identities: int,
+        max_identities: int | None,
         proxy_id: UUID | None,
+        *,
+        kind: str | None = None,
+        country: str | None = None,
+        country_source: str | None = None,
     ) -> NewProxy:
         if url is not None:
             parsed = parse_proxy_url(url)
         else:
             if not (scheme and host and port):
                 raise ValidationFailed("прокси: нужен url или scheme/host/port")
-            parsed = parse_proxy_url(f"{scheme}://{host}:{port}")
+            parsed = parse_proxy_url(f"{scheme}://{_url_host(host)}:{port}")
             parsed = replace(parsed, username=username, password=password)
         if not pool or len(pool) > 128:
             raise ValidationFailed("пул прокси: от 1 до 128 символов")
-        if max_identities < 1:
-            raise ValidationFailed("max_identities ≥ 1")
+        _validate_capacity(max_identities)
+        validate_kind(kind)
+        country = normalize_country(country)
+        validate_country_source(country_source)
+        if country is None and country_source is not None:
+            raise ValidationFailed("для источника страны нужен код страны")
         proxy_id = proxy_id or new_id()
         secret = ProxySecret(
             username=parsed.username, password=SecretStr(parsed.password) if parsed.password else None
         )
-        payload = self.hub._seal_stored_model(secret, associated_data("ih_proxies", proxy_id))
-        tag, key_id, aliases = self._proxy_fingerprints(
-            parsed.scheme, parsed.host, parsed.port, parsed.username
-        )
+        payload = payload_dict(secret)
+        fingerprint = sha256(fingerprint_value(parsed.scheme, parsed.host, parsed.port, parsed.username))
         return NewProxy(
             id=proxy_id,
             pool=pool,
             scheme=parsed.scheme,
             host=parsed.host,
             port=parsed.port,
-            fingerprint=tag,
+            fingerprint=fingerprint,
             max_identities=max_identities,
             secret=payload,
-            fingerprint_key_id=key_id,
-            aliases=aliases,
+            kind=kind,
+            country=country,
+            country_source=(country_source or "manual") if country is not None else None,
         )
-
-    def _proxy_fingerprints(
-        self, scheme: str, host: str, port: int, username: str | None
-    ) -> tuple[str, str, tuple[str, ...]]:
-        """(отпечаток активным ключом, его key_id, отпечатки прежними ключами и SHA-256 до 0018)."""
-        keyring = self.hub._fingerprints
-        active = keyring.active_key_id
-        tags = keyring.tags(fingerprint_value(scheme, host, port, username))
-        aliases = tuple(tag for key_id, tag in sorted(tags.items()) if key_id != active)
-        return tags[active], active, (*aliases, legacy_fingerprint(scheme, host, port, username))
 
     async def _insert_proxies(
         self, rows: list[NewProxy], *, fail_existing: bool = False
@@ -253,6 +274,67 @@ class ProxiesMixin(SpaceBase):
                 raise AlreadyExists("proxy", ", ".join(existing))
             return results
 
+    async def _import_proxies(
+        self, rows: list[NewProxy], *, actor: str
+    ) -> list[tuple[ProxyRow, Literal["created", "updated", "skipped"]]]:
+        first: dict[str, NewProxy] = {}
+        for row in rows:
+            first.setdefault(row.fingerprint, row)
+        if not first:
+            return []
+
+        async with self._tx() as tx:
+            matches = await tx.proxy_matches(list(first))
+            existing = {fingerprint: proxy_id for fingerprint, (proxy_id, _group) in matches.items()}
+            pending = [first[fingerprint] for fingerprint in sorted(first.keys() - existing.keys())]
+            outcomes: dict[str, tuple[ProxyRow, Literal["created", "updated", "skipped"]]] = {}
+            for row, (found, created) in zip(pending, await tx.insert_proxies(pending), strict=True):
+                if created:
+                    outcomes[row.fingerprint] = (found, "created")
+                else:
+                    existing[row.fingerprint] = found.id
+
+            if existing:
+                await tx.proxy_lock_rows(sorted(set(existing.values())))
+            for fingerprint, proxy_id in existing.items():
+                current = await tx.get_proxy(proxy_id)
+                if current is None or current.fingerprint != fingerprint:
+                    raise ConcurrentModification("proxy", proxy_id)
+                updated = await self._apply_proxy_import(tx, current, first[fingerprint], actor=actor)
+                outcomes[fingerprint] = (current, "skipped") if updated is None else (updated, "updated")
+
+            results: list[tuple[ProxyRow, Literal["created", "updated", "skipped"]]] = []
+            for row in rows:
+                stored, outcome = outcomes[row.fingerprint]
+                results.append((stored, outcome if first[row.fingerprint] is row else "skipped"))
+            return results
+
+    async def _apply_proxy_import(
+        self, tx: StoreTx, current: ProxyRow, incoming: NewProxy, *, actor: str
+    ) -> ProxyRow | None:
+        values: dict[str, Any] = {}
+        if incoming.kind is not None and incoming.kind != current.kind:
+            values["kind"] = incoming.kind
+        if incoming.country is not None:
+            country, source = _updated_country(current, False, incoming.country, incoming.country_source)
+            if country != current.country:
+                values["country"] = country
+            if source != current.country_source:
+                values["country_source"] = source
+
+        fields = list(values)
+        password = incoming.secret.get("password")
+        if password is not None and password != current.secret.get("password"):
+            secret = current.secret | {"password": password}
+            await tx.set_proxy_secret(current.id, current.fingerprint, secret)
+            fields.insert(0, "credentials")
+        if not fields:
+            return None
+        if values:
+            await tx.update_proxy(current.id, values)
+        await self._proxy_updated(tx, current, actor, fields)
+        return await self._proxy(tx, current.id)
+
     @staticmethod
     async def _insert_into(tx: StoreTx, rows: list[NewProxy], fail_existing: bool) -> list[tuple[UUID, bool]]:
         results = [await tx.insert_proxy(row) for row in rows]
@@ -267,34 +349,35 @@ class ProxiesMixin(SpaceBase):
 
     # --------------------------------------------------------- чтение
 
+    async def _find_proxy_matches(self, fingerprints: Sequence[str]) -> dict[str, tuple[UUID, str]]:
+        if self._batch_tx is not None:
+            return await self._batch_tx.proxy_matches(fingerprints)
+        try:
+            ref = await self.hub._space_ref(self.slug, self._title, self._space_id)
+        except NotFound:
+            if not self._create:
+                raise
+            return {}  # Предварительная проверка не создаёт пространство.
+        async with self.hub._store.transaction(ref, session=self._session) as tx:
+            return await tx.proxy_matches(fingerprints)
+
     async def _get_proxy(self, proxy_id: UUID) -> ProxyRow:
         async with self._tx(own=True) as tx:
             return await self._proxy(tx, proxy_id)
 
-    async def _proxy_url(self, proxy_id: UUID, *, actor: str, reason: str) -> str:
-        """URL с расшифрованными логином и паролем вне аренды.
-
-        Событие аудита пишется в той же транзакции, что и чтение (S-7): без записи нет и раскрытия.
-        """
-        actor, reason = require_actor_and_reason(actor, reason, "раскрытие URL прокси")
-        async with self._tx(own=True) as tx:
-            row = await self._proxy(tx, proxy_id)
-            url = self._proxy_url_of(row)
-            await self._emit(
-                tx,
-                EventDraft("proxy.secret.revealed", actor=actor, proxy_id=row.id, data={"reason": reason}),
-            )
-        return url
+    async def _proxy_url(self, proxy_id: UUID) -> str:
+        """URL прокси с логином и паролем."""
+        return self._proxy_url_of(await self._get_proxy(proxy_id))
 
     def _proxy_url_of(self, row: ProxyRow) -> str:
-        secret = self.hub._open_stored_model(ProxySecret, row.secret, associated_data("ih_proxies", row.id))
+        secret = ProxySecret.model_validate(row.secret)
         auth = ""
         if secret.username:
             auth = quote(secret.username, safe="")
             if secret.password:
                 auth += ":" + quote(secret.password.get_secret_value(), safe="")
             auth += "@"
-        return f"{row.scheme}://{auth}{row.host}:{row.port}"
+        return f"{row.scheme}://{auth}{_url_host(row.host)}:{row.port}"
 
     @staticmethod
     async def _proxy(tx: StoreTx, proxy_id: UUID) -> ProxyRow:
@@ -339,12 +422,24 @@ class ProxiesMixin(SpaceBase):
             )
             return decision.state.state
 
-    async def _report_proxy_success(self, proxy_id: UUID) -> None:
+    async def _report_proxy_success(self, proxy_id: UUID, *, actor: str = "worker") -> None:
         async with self._tx(own=True) as tx:
             row = await self._proxy(tx, proxy_id)
-            if row.error_score > 0 and row.status == ProxyStatus.ALIVE and row.enabled:
-                score = row.error_score * self._proxy_health.success_decay
-                await tx.update_proxy(proxy_id, {"error_score": score if score >= 0.01 else 0.0})
+            if not row.enabled or (row.error_score == 0 and row.status == ProxyStatus.ALIVE):
+                return
+            await tx.proxy_lock_rows([proxy_id])
+            row = await self._proxy(tx, proxy_id)
+            if not row.enabled or (row.error_score == 0 and row.status == ProxyStatus.ALIVE):
+                return
+            now = await tx.now()
+            if row.pinned_until is not None and row.pinned_until > now:
+                return
+            await self._apply(
+                tx,
+                row,
+                Command(ProxyStatus.ALIVE, actor=actor, reason="успешная операция через прокси"),
+                {"checked_at": now, "error_score": 0.0, "fail_streak": 0, "next_check_at": None},
+            )
 
     async def _recheck_proxies(self, checker: ProxyChecker, *, limit: int = 50) -> dict[UUID, str]:
         """Плановая перепроверка: `quarantined` и (редко) `dead`, у которых наступил срок."""
@@ -353,35 +448,65 @@ class ProxiesMixin(SpaceBase):
         return await self._recheck_batch(due, checker, actor="maintenance", manual=False)
 
     async def _recheck_group(
-        self, group: str, checker: ProxyChecker, *, actor: str, limit: int = 500
+        self,
+        group: str,
+        checker: ProxyChecker,
+        *,
+        actor: str,
+        limit: int = 500,
+        include_alive: bool = False,
     ) -> dict[UUID, str]:
-        """Массовая ручная перепроверка всех недоступных прокси группы, не дожидаясь срока."""
+        """Массовая ручная перепроверка недоступных (или всех) прокси группы, не дожидаясь срока."""
         async with self._tx(own=True) as tx:
             page = await tx.proxy_read_page(limit=limit, before=None, pool=group, status=None, capacity=None)
-        waiting = [row.id for row in page if row.status != ProxyStatus.ALIVE]
-        results = await self._recheck_batch(waiting, checker, actor=actor, manual=True)
+        selected = [row.id for row in page if include_alive or row.status != ProxyStatus.ALIVE]
+        return await self._recheck_selected(selected, checker, actor=actor, include_alive=include_alive)
+
+    async def _recheck_selected(
+        self, proxy_ids: Sequence[UUID], checker: ProxyChecker, *, actor: str, include_alive: bool
+    ) -> dict[UUID, str]:
+        """Ручная перепроверка выбранных прокси: исчезнувший прокси пропускается."""
+        results = await self._recheck_batch(
+            list(proxy_ids), checker, actor=actor, manual=True, include_alive=include_alive
+        )
         # выход из карантина требует двух успешных проверок подряд — как у recheck одного прокси
         again = [proxy_id for proxy_id in results if await self._awaits_confirmation(proxy_id)]
         results.update(await self._recheck_batch(again, checker, actor=actor, manual=True))
         return results
 
     async def _awaits_confirmation(self, proxy_id: UUID) -> bool:
-        return (await self._get_proxy(proxy_id)).pending_observation == ProxyStatus.ALIVE
+        try:
+            return (await self._get_proxy(proxy_id)).pending_observation == ProxyStatus.ALIVE
+        except NotFound:
+            return False  # удалён во время проверки
 
     async def _recheck_batch(
-        self, proxy_ids: list[UUID], checker: ProxyChecker, *, actor: str, manual: bool
+        self,
+        proxy_ids: list[UUID],
+        checker: ProxyChecker,
+        *,
+        actor: str,
+        manual: bool,
+        include_alive: bool = False,
     ) -> dict[UUID, str]:
         """Проверить прокси параллельно и применить исходы.
 
         Сбой чекера и одновременный отказ всех прокси группы не считаются отказом прокси: это
         почти всегда недоступность контрольного адреса или провайдера целиком (R2-F04). Такие
         прокси остаются как есть и проверяются позже; пишется событие `proxy.checker.failed`.
+        `include_alive=True` проверяет и рабочие прокси (ручная проверка выбранных, D-390).
         """
-        rows = [await self._get_proxy(proxy_id) for proxy_id in proxy_ids]
+        rows = []
+        for proxy_id in proxy_ids:
+            try:
+                rows.append(await self._get_proxy(proxy_id))
+            except NotFound:
+                continue  # удалён после отбора
         rows = [
             row
             for row in rows
-            if row.status != ProxyStatus.ALIVE and (manual or (row.enabled and not self._is_pinned(row)))
+            if (include_alive or row.status != ProxyStatus.ALIVE)
+            and (manual or (row.enabled and not self._is_pinned(row)))
         ]
         if not rows:
             return {}
@@ -407,7 +532,12 @@ class ProxiesMixin(SpaceBase):
             if outcome is None or row.pool in outage:
                 reason = "checker_error" if outcome is None else "all_failed"
                 deferred[(row.pool, reason)] = deferred.get((row.pool, reason), 0) + 1
-                statuses[row.id] = await self._defer_check(row)
+                # о рабочем прокси сбой чекера ничего не говорит: дата проверки не меняется
+                statuses[row.id] = (
+                    row.status if row.status == ProxyStatus.ALIVE else await self._defer_check(row)
+                )
+            elif row.status == ProxyStatus.ALIVE:
+                statuses[row.id] = await self._apply_alive_check(row, outcome, actor=actor)
             else:
                 statuses[row.id] = await self._apply_check(row, outcome, actor=actor, manual=manual)
         for (group, reason), count in deferred.items():
@@ -472,6 +602,38 @@ class ProxiesMixin(SpaceBase):
         if outcome is None:
             return await self._defer_check(row)
         return await self._apply_check(row, outcome, actor=actor, manual=manual)
+
+    async def _apply_alive_check(self, row: ProxyRow, ok: bool, *, actor: str) -> str:
+        """Исход ручной проверки рабочего прокси (D-390).
+
+        Успех отмечает дату проверки и сбрасывает счёт ошибок. Отказ — наблюдение карантина сразу:
+        человек сам попросил проверить, порог ошибок операций здесь не нужен. Закреплённый статус
+        не меняется.
+        """
+        policy = self._proxy_health
+        try:
+            async with self._tx(own=True) as tx:
+                current = await self._proxy(tx, row.id)
+                if current.status != row.status:
+                    return current.status  # изменился параллельно
+                now = await tx.now()
+                if ok:
+                    await tx.update_proxy(
+                        row.id,
+                        {"checked_at": now, "error_score": 0.0, "fail_streak": 0, "next_check_at": None},
+                    )
+                    return current.status
+                decision = await self._apply(
+                    tx,
+                    current,
+                    Observation(
+                        ProxyStatus.QUARANTINED, observed_at=now, source=ChangeSource.PROBE, actor=actor
+                    ),
+                    {"checked_at": now, "fail_streak": 1, "next_check_at": now + policy.delay(1)},
+                )
+                return decision.state.state
+        except ConcurrentModification:
+            return (await self._get_proxy(row.id)).status
 
     async def _apply_check(self, row: ProxyRow, ok: bool, *, actor: str, manual: bool) -> str:
         policy = self._proxy_health
@@ -664,15 +826,15 @@ class ProxiesMixin(SpaceBase):
         if password and not username:
             raise ValidationFailed("прокси: пароль без логина не задаётся")
         secret = ProxySecret(username=username, password=SecretStr(password) if password else None)
-        payload = self.hub._seal_stored_model(secret, associated_data("ih_proxies", proxy_id))
+        payload = payload_dict(secret)
         async with self._tx() as tx:
             await tx.proxy_lock_rows([proxy_id])
             row = await self._proxy(tx, proxy_id)
-            tag, key_id, aliases = self._proxy_fingerprints(row.scheme, row.host, row.port, username)
-            other = await tx.proxy_by_fingerprint([tag, *aliases])
+            fingerprint = sha256(fingerprint_value(row.scheme, row.host, row.port, username))
+            other = await tx.proxy_by_fingerprint([fingerprint])
             if other is not None and other != proxy_id:
                 raise AlreadyExists("proxy", f"{row.scheme}://{row.host}:{row.port}")
-            await tx.set_proxy_secret(proxy_id, tag, payload, fingerprint_key_id=key_id)
+            await tx.set_proxy_secret(proxy_id, fingerprint, payload)
             await self._proxy_updated(tx, row, actor, ["credentials"])
             return await self._proxy(tx, proxy_id)
 
@@ -685,19 +847,24 @@ class ProxiesMixin(SpaceBase):
         port: int | None,
         username: str | _Unset | None,
         password: str | _Unset | None,
+        kind: str | _Unset | None,
+        country: str | _Unset | None,
+        country_source: str | _Unset | None,
+        max_identities: int | _Unset | None,
         actor: str,
     ) -> ProxyRow:
         """Сменить адрес и, если заданы, логин и пароль; привязки, статус и счётчики остаются.
 
         Отпечаток пересчитывается; та же пара «адрес, логин» у другого прокси — `AlreadyExists`.
         """
-        if scheme is None and host is None and port is None and username is UNSET and password is UNSET:
+        if all(value is None for value in (scheme, host, port)) and all(
+            value is UNSET for value in (username, password, kind, country, country_source, max_identities)
+        ):
             raise ValidationFailed("прокси: укажите, что изменить")
         async with self._tx() as tx:
             await tx.proxy_lock_rows([proxy_id])
             row = await self._proxy(tx, proxy_id)
-            ad = associated_data("ih_proxies", proxy_id)
-            current = self.hub._open_stored_model(ProxySecret, row.secret, ad)
+            current = ProxySecret.model_validate(row.secret)
             old_password = current.password.get_secret_value() if current.password else None
             new_username = current.username if isinstance(username, _Unset) else username
             new_password = old_password if isinstance(password, _Unset) else password
@@ -708,36 +875,56 @@ class ProxiesMixin(SpaceBase):
                 f"{row.scheme if scheme is None else scheme}://"
                 f"{f'[{new_host}]' if ':' in new_host else new_host}:{row.port if port is None else port}"
             )
-            fields = [
-                name for name in ("scheme", "host", "port") if getattr(address, name) != getattr(row, name)
-            ]
-            if (new_username or None, new_password or None) != (current.username, old_password):
+            values = {
+                name: getattr(address, name)
+                for name in ("scheme", "host", "port")
+                if getattr(address, name) != getattr(row, name)
+            }
+            address_changed = bool(values)
+            credentials_changed = (new_username or None, new_password or None) != (
+                current.username,
+                old_password,
+            )
+            fields = list(values)
+            if credentials_changed:
                 fields.append("credentials")
+            if not isinstance(kind, _Unset):
+                validate_kind(kind)
+                if kind != row.kind:
+                    values["kind"] = kind
+                    fields.append("kind")
+            if not isinstance(max_identities, _Unset):
+                _validate_capacity(max_identities)
+                if max_identities != row.max_identities:
+                    values["max_identities"] = max_identities
+                    fields.append("max_identities")
+            new_country, new_source = _updated_country(row, address_changed, country, country_source)
+            for name, value in (("country", new_country), ("country_source", new_source)):
+                if value != getattr(row, name):
+                    values[name] = value
+                    fields.append(name)
             if not fields:
                 return row
-            tag, key_id, aliases = self._proxy_fingerprints(
-                address.scheme, address.host, address.port, new_username
-            )
-            other = await tx.proxy_by_fingerprint([tag, *aliases])
-            if other is not None and other != proxy_id:
-                raise AlreadyExists("proxy", f"{address.scheme}://{address.host}:{address.port}")
-            secret = ProxySecret(
-                username=new_username or None, password=SecretStr(new_password) if new_password else None
-            )
-            if fields != ["credentials"]:
-                await tx.update_proxy(
-                    proxy_id, {"scheme": address.scheme, "host": address.host, "port": address.port}
+            if address_changed or credentials_changed:
+                fingerprint = sha256(
+                    fingerprint_value(address.scheme, address.host, address.port, new_username)
                 )
-            await tx.set_proxy_secret(
-                proxy_id, tag, self.hub._seal_stored_model(secret, ad), fingerprint_key_id=key_id
-            )
+                other = await tx.proxy_by_fingerprint([fingerprint])
+                if other is not None and other != proxy_id:
+                    raise AlreadyExists("proxy", f"{address.scheme}://{address.host}:{address.port}")
+                secret = ProxySecret(
+                    username=new_username or None, password=SecretStr(new_password) if new_password else None
+                )
+                await tx.set_proxy_secret(proxy_id, fingerprint, payload_dict(secret))
+            if values:
+                await tx.update_proxy(proxy_id, values)
             data: dict[str, Any] = {
                 "fields": fields,
                 "pool": row.pool,
                 "host": address.host,
                 "port": address.port,
             }
-            if fields != ["credentials"]:
+            if address_changed:
                 data |= {"from_scheme": row.scheme, "from_host": row.host, "from_port": row.port}
             await self._emit(tx, EventDraft("proxy.updated", actor=actor, proxy_id=proxy_id, data=data))
             return await self._proxy(tx, proxy_id)
@@ -853,6 +1040,7 @@ class ProxiesMixin(SpaceBase):
             "status_source": str(new.change_source),
             "pinned_until": new.pinned_until,
             "pending_observation": new.pending_observation,
+            "down_since": None if new.state == ProxyStatus.ALIVE else row.down_since or new.changed_at,
         }
         if not await tx.update_proxy(row.id, values, {"status": row.status}):
             raise ConcurrentModification("proxy", row.id)

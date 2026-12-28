@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tomllib
 from datetime import timedelta
 from pathlib import Path
@@ -11,9 +12,9 @@ import pytest
 import identity_hub
 from identity_hub import Retention, Service
 from identity_hub.api.identities import CREATE_MANY_LIMIT
-from identity_hub.crypto.envelope import MAX_ENVELOPE_BYTES, MAX_SECRET_BYTES
 from identity_hub.dispatch.webhooks import WebhookPolicy
 from identity_hub.domain.data import MAX_JSON_BYTES
+from identity_hub.domain.payloads import MAX_SECRET_BYTES
 from identity_hub.logging import LeaseLogPolicy
 from identity_hub.maintenance import MaintenanceSchedule
 from identity_hub.pool import LeaseTiming
@@ -69,7 +70,6 @@ DEFAULTS: dict[str, str] = {
     "limit": str(MAX_PAGE),
     "data.save": _size(MAX_JSON_BYTES),
     "MAX_SECRET_BYTES": _size(MAX_SECRET_BYTES),
-    "MAX_ENVELOPE_BYTES": _size(MAX_ENVELOPE_BYTES),
 }
 
 
@@ -96,7 +96,7 @@ def test_public_contract_section_names_every_part() -> None:
         "IdentityHubError.code",
         "hub.read",
         "READ_SCHEMA_VERSION",
-        "шифртекст",
+        "доступ",
         "identity-hub",
         "Store",
     ):
@@ -104,9 +104,9 @@ def test_public_contract_section_names_every_part() -> None:
 
 
 def test_version_and_language_are_stated() -> None:
-    """D-152: версия в линии 1.0.0aN, документация русская, в README — раздел на английском."""
+    """D-366: ветка next выпускает предварительные версии 2.x."""
     version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-    assert version.startswith("1.0.0a")
+    assert re.fullmatch(r"2\.\d+\.\d+(?:a|b|rc)\d+", version)
     assert identity_hub.__version__ == version
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     english = _section(readme, "## In English")

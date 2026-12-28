@@ -14,7 +14,6 @@ import pytest
 
 import identity_hub
 from identity_hub import cli, errors
-from identity_hub.crypto import DecryptionFailed
 from identity_hub.errors import (
     AlreadyExists,
     Blocker,
@@ -29,7 +28,6 @@ from identity_hub.errors import (
     QuotaExhausted,
     RevisionConflict,
     SchemaIncompatible,
-    SecretConfigurationError,
     ValidationFailed,
     exit_code,
     http_status,
@@ -63,8 +61,6 @@ EXPECTED_CODES = {
     "StorageError": "storage_error",
     "SchemaIncompatible": "schema_incompatible",
     "ServiceTemplateUnavailable": "service_template_unavailable",
-    "SecretConfigurationError": "secret_configuration_error",
-    "DecryptionFailed": "decryption_failed",
 }
 
 
@@ -74,7 +70,6 @@ def _public_error_classes() -> dict[str, type[IdentityHubError]]:
         for name, obj in vars(identity_hub).items()
         if inspect.isclass(obj) and issubclass(obj, IdentityHubError)
     }
-    found["DecryptionFailed"] = DecryptionFailed
     return found
 
 
@@ -104,8 +99,6 @@ def test_every_code_has_http_status() -> None:
         (identity_hub.DatabaseBusy(sqlstate="57014"), 503, 4),
         (identity_hub.StorageError("23505"), 500, 1),
         (SchemaIncompatible("0007", "0005"), 503, 3),
-        (SecretConfigurationError("нет ключа"), 500, 5),
-        (DecryptionFailed("bad tag"), 500, 5),
         (IdentityHubError("?"), 500, 1),
     ],
     ids=lambda v: getattr(v, "code", str(v)),
@@ -118,7 +111,6 @@ def test_http_and_exit_mapping(error: IdentityHubError, status: int, exit: int) 
 def test_subclasses_keep_catchable_parents() -> None:
     assert issubclass(RevisionConflict, ConcurrentModification)
     assert all(issubclass(cls, LeaseLost) for cls in (LeaseOwnershipLost, LeaseRevoked, LeaseExpired))
-    assert issubclass(DecryptionFailed, SecretConfigurationError)
 
 
 def test_context_is_json_safe_and_limited_to_declared_fields() -> None:

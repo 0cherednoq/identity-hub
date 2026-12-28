@@ -8,23 +8,30 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 from identity_hub.clock import Clock
-from identity_hub.crypto.envelope import StoredPayload
 from identity_hub.domain.credentials import is_login_candidate
+from identity_hub.domain.field_aggregate import AggregateSpec, FieldAggregate
+from identity_hub.domain.field_changes import FieldChange
+from identity_hub.domain.field_series import FieldBalance, FieldHourTotals
+from identity_hub.domain.profile_query import ProfileCondition, ProfileEquality, ProfileSort
 from identity_hub.domain.regions import RegionState
-from identity_hub.enums import LeaseEndReason
-from identity_hub.errors import SecretConfigurationError
-from identity_hub.events import Event, EventDraft, scrub
+from identity_hub.enums import AccountStatus, LeaseEndReason
+from identity_hub.errors import ValidationFailed
+from identity_hub.events import Event, EventDraft, event_data
 from identity_hub.rollups import BucketSize, RollupDelta, RollupRow
 from identity_hub.snapshots import StateSnapshotFrame
+
+if TYPE_CHECKING:
+    from identity_hub.store.facets import FacetFilters
 
 UNCLEAN_LEASE_ENDS = frozenset(
     {LeaseEndReason.EXPIRED, LeaseEndReason.LOST, LeaseEndReason.REVOKED, LeaseEndReason.MAX_HOLD}
@@ -37,8 +44,6 @@ __all__ = [
     "NOTIFY_CHANNEL",
     "NO_LEASE_OPTIONS",
     "PICK_DEMOTE_CHUNK",
-    "ROTATION_TABLES",
-    "UNREADABLE_IMPORT_ITEM",
     "AcceptanceRow",
     "AttentionChallengeRow",
     "AttentionIdentityRow",
@@ -50,15 +55,19 @@ __all__ = [
     "DoctorIssue",
     "EventReadFilter",
     "EventReadRow",
+    "FieldChangeRow",
     "IdempotencyClaim",
     "IdempotencyRequest",
+    "IdentityFieldChange",
     "IdentityRow",
     "ImportItemResult",
     "ImportItemRow",
     "ImportRunRow",
     "LeaseCounters",
     "LeaseHistoryRow",
+    "LeaseLogRow",
     "LeaseOptions",
+    "LeasePoolRow",
     "LeaseReadRow",
     "LeaseRenewal",
     "LeaseRow",
@@ -97,15 +106,13 @@ __all__ = [
     "ProxyRow",
     "QuotaCharge",
     "QuotaWindow",
-    "RotationBatch",
     "RuntimeServiceRow",
     "SearchFilter",
-    "SecretConversionBatch",
     "ServiceRow",
+    "ServiceViewRow",
     "SpaceRef",
     "Store",
     "StoreTx",
-    "UnreadableSecret",
     "VerificationRow",
     "WebhookAttempt",
     "WebhookDeliveryRow",
@@ -163,7 +170,7 @@ class NewImportRun:
 @dataclass(frozen=True, slots=True)
 class NewImportItem:
     position: int
-    payload: StoredPayload
+    payload: dict[str, Any] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,7 +178,7 @@ class ImportItemRow:
     run_id: UUID
     position: int
     claim_token: int
-    payload: StoredPayload
+    payload: dict[str, Any] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,48 +250,6 @@ class DoctorIssue:
     entity_id: UUID | str
     expected: Any
     actual: Any
-
-
-ROTATION_TABLES: tuple[str, ...] = (
-    "credentials",
-    "sessions",
-    "challenges",
-    "verifications",
-    "proxies",
-    "webhooks",
-    "notification_channels",
-    "profiles",
-    "import_items",
-)
-"""Имена наборов с шифртекстом, которые обходит ротация мастер-ключа (S-3)."""
-
-UNREADABLE_IMPORT_ITEM = "staged_payload_unreadable"
-"""Код элемента импорта, который не удалось расшифровать: строка сохраняется, прогон — `failed`."""
-
-
-@dataclass(frozen=True, slots=True)
-class UnreadableSecret:
-    """Строка, которую не удалось расшифровать при ротации: набор и первичный ключ через `/`."""
-
-    table: str
-    id: str
-
-
-@dataclass(frozen=True, slots=True)
-class RotationBatch:
-    """Одна пачка ротации набора. `cursor is None` — набор пройден до конца."""
-
-    rotated: int
-    unreadable: tuple[UnreadableSecret, ...] = ()
-    cursor: tuple[Any, ...] | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class SecretConversionBatch:
-    """Одна атомарная пачка перевода credentials/session между форматами хранения."""
-
-    converted: int
-    spaces: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,11 +378,12 @@ class IdentityRow:
     yield_reserved_priority: int | None = None
     yield_reserved_until: datetime | None = None
     verification_tier_rank: int | None = None
+    profile_sort_value: Any = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
 class NewIdentity:
-    """Вставка аккаунта: данные уже провалидированы, секреты зашифрованы."""
+    """Вставка аккаунта: данные уже проверены."""
 
     id: UUID
     service: str
@@ -431,7 +397,6 @@ class NewIdentity:
     labels: dict[str, Any]
     note: str | None
     search_text: str
-    profile_secret: StoredPayload | None = None
     normalized_ref: str = ""  # пусто — `external_ref.strip()` (нормализация по умолчанию)
     normalize_version: int = 0
 
@@ -449,6 +414,26 @@ class DataRow:
     schema_version: int
     version: int
     updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FieldChangeRow(FieldChange):
+    """Строка ih_field_changes."""
+
+    id: int
+    space_id: UUID
+    service: str
+    identity_id: UUID
+    changed_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class IdentityFieldChange:
+    """Строка журнала с аккаунтом: пачка разных аккаунтов пишется одним запросом."""
+
+    identity_id: UUID
+    service: str
+    change: FieldChange
 
 
 @dataclass(frozen=True, slots=True)
@@ -500,6 +485,7 @@ class CandidateQuery:
     not_target_of: tuple[str, str | None] | None = None
     is_target_of: tuple[str, str | None] | None = None
     automatic_login: bool = False
+    profile_equals: tuple[ProfileEquality, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -557,11 +543,11 @@ RELEASE_OUTCOMES = frozenset({"released", "expired", "closed", "revoked"})
 
 @dataclass(frozen=True, slots=True)
 class NewCredentialRow:
-    """Запись credentials новой identity: секрет уже зашифрован (`I6.3`)."""
+    """Запись credentials новой identity: значение уже проверено (`I6.3`)."""
 
     kind: str
     name: str
-    payload: StoredPayload
+    payload: dict[str, Any] = field(repr=False)
     public_value: dict[str, Any] | None = None
     expires_at: datetime | None = None
     value_fingerprint: str | None = None
@@ -569,10 +555,10 @@ class NewCredentialRow:
 
 @dataclass(frozen=True, slots=True)
 class NewSessionRow:
-    """Сессия слота новой identity: секрет уже зашифрован (`I6.3`)."""
+    """Сессия слота новой identity: значение уже проверено (`I6.3`)."""
 
     slot: str
-    payload: StoredPayload
+    payload: dict[str, Any] = field(repr=False)
     expires_at: datetime | None = None
     value_fingerprint: str | None = None
 
@@ -586,7 +572,7 @@ class NewIdentityRows:
     """
 
     identity: NewIdentity
-    credentials: StoredPayload | None = None
+    credentials: dict[str, Any] | None = None
     credential_fingerprint: str | None = None
     credential_records: tuple[NewCredentialRow, ...] = ()
     sessions: tuple[NewSessionRow, ...] = ()
@@ -690,23 +676,7 @@ class IdempotencyRequest:
     fingerprint: str  # `domain.idempotency.fingerprint`: секретов не содержит
     ttl: timedelta
     owner_identity_id: UUID | None = None
-    # команда с секретами (D-208): ключ отпечатков и отпечатки той же команды прежними ключами
-    fingerprint_key_id: str | None = None
-    alternates: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     allow_legacy: bool = True
-
-    def fingerprint_for(self, key_id: str | None) -> str:
-        """Отпечаток этой команды ключом записи; нет ключа у живой записи — `SecretConfigurationError`."""
-        if key_id is None or key_id == self.fingerprint_key_id:
-            return self.fingerprint
-        found = dict(self.alternates).get(key_id)
-        if found is None:
-            raise SecretConfigurationError("нет ключа отпечатков, которым подписан ключ идемпотентности")
-        return found
-
-    @property
-    def candidates(self) -> list[str]:
-        return [self.fingerprint, *(value for _key, value in self.alternates)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -744,16 +714,16 @@ class NewProxy:
     host: str
     port: int
     fingerprint: str
-    max_identities: int
-    secret: StoredPayload
-    fingerprint_key_id: str | None = None
-    # отпечатки того же адреса и логина другими ключами кольца и прежний SHA-256 (D-207)
-    aliases: tuple[str, ...] = ()
+    max_identities: int | None
+    secret: dict[str, Any] = field(repr=False)
+    kind: str | None = None
+    country: str | None = None
+    country_source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class ProxyRow:
-    """Строка ih_proxies; логин и пароль — в зашифрованном `secret`."""
+    """Строка ih_proxies; логин и пароль — в `secret`."""
 
     id: UUID
     space_id: UUID
@@ -771,10 +741,9 @@ class ProxyRow:
     checked_at: datetime | None
     pinned_until: datetime | None
     pending_observation: str | None
-    max_identities: int
+    max_identities: int | None
     created_at: datetime
-    secret: StoredPayload
-    fingerprint_key_id: str | None = None  # NULL — SHA-256 до миграции 0018
+    secret: dict[str, Any] = field(repr=False)
     # намерение оператора (D-224): выключенный прокси не выдаётся и не трогается автоматикой
     enabled: bool = True
     disabled_reason: str | None = None
@@ -783,11 +752,34 @@ class ProxyRow:
     reserved_count: int = 0
     draining_count: int = 0
     bound_count: int = 0
+    kind: str | None = None
+    country: str | None = None
+    country_source: str | None = None
+    down_since: datetime | None = None
+    resting_until: datetime | None = None
 
     @property
     def issuable(self) -> bool:
         """Правило выдачи: прокси включён оператором и жив."""
         return self.enabled and self.status == "alive"
+
+
+@dataclass(frozen=True, slots=True)
+class ProxySelection:
+    """Дополнительные условия для нового назначения прокси."""
+
+    service: str
+    service_limit: int | None
+    kinds: tuple[str, ...]
+    countries: tuple[str, ...]
+    schemes: tuple[str, ...]
+
+    def matches(self, proxy: ProxyRow) -> bool:
+        return (
+            (not self.kinds or proxy.kind in self.kinds)
+            and (not self.countries or proxy.country in self.countries)
+            and (not self.schemes or proxy.scheme in self.schemes)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -808,10 +800,15 @@ class ProxyReadRow:
     checked_at: datetime | None
     pinned_until: datetime | None
     pending_observation: str | None
-    max_identities: int
+    max_identities: int | None
     bound_count: int
     in_lease_count: int
     created_at: datetime
+    kind: str | None = None
+    country: str | None = None
+    country_source: str | None = None
+    down_since: datetime | None = None
+    resting_until: datetime | None = None
     enabled: bool = True
     disabled_reason: str | None = None
     disabled_by: str | None = None
@@ -832,6 +829,35 @@ class ProxyGroupRow:
     name: str
     capacity_accounting: str = "bindings"
     revision: int = 1
+    title: str = ""
+    access: tuple[str, ...] | None = None
+    provider_url: str | None = None
+    default_kind: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceViewRow:
+    """Сохранённый вид сервиса, общий для всех пространств. owner=None — общий вид."""
+
+    service: str
+    owner: str | None
+    config: dict[str, Any]
+    revision: int
+    updated_by: str
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceProxyPolicyRow:
+    """Сохранённые блоки правил сервиса, общие для всех пространств."""
+
+    service: str
+    settings: dict[str, Any]
+    revision: int
+    updated_by: str
+    updated_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -859,6 +885,16 @@ class ProxyBindingRow:
     identity_id: UUID
     proxy_id: UUID
     bound_at: datetime
+    allocation_id: UUID | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ProxyDownBindingRow:
+    """Пара аккаунта с неработающим прокси: `down_since` прокси и поколение строгой пары."""
+
+    identity_id: UUID
+    proxy_id: UUID
+    down_since: datetime | None
     allocation_id: UUID | None = None
 
 
@@ -892,7 +928,7 @@ class ProxyPoolCapacityRow:
     quarantined: int
     dead: int
     other: int
-    max_identities: int
+    max_identities: int | None
     bound_count: int
     in_lease_count: int
     disabled: int = 0  # выключено оператором; статусы считаются по всем прокси группы
@@ -942,10 +978,8 @@ class ChallengeRow:
     identity_id: UUID
     kind: str
     hint: str
-    context: StoredPayload
-    answer_nonce: bytes | None
-    answer_ciphertext: bytes | None
-    answer_payload: str | None
+    context: dict[str, Any] = field(repr=False)
+    answer_payload: str | None = field(repr=False)
     created_at: datetime
     expires_at: datetime | None
     answered_at: datetime | None
@@ -961,7 +995,7 @@ class VerificationRow:
     submitted_at: datetime | None
     verified_at: datetime | None
     expires_at: datetime | None
-    evidence: StoredPayload | None
+    evidence: dict[str, Any] | None = field(repr=False)
     via_identity_id: UUID | None = None
     details: dict[str, Any] = field(default_factory=dict)
 
@@ -991,6 +1025,26 @@ class CredentialRow:
     last_rejected_at: datetime | None = None
     reject_code: str | None = None
     login_version: int = 1  # версия значения для допуска к повторному входу
+
+
+@dataclass(frozen=True, slots=True)
+class AccessCredentialPageRow:
+    service: str
+    now: datetime
+    count: int
+    selected: tuple[CredentialRow, dict[str, Any]] | None = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionAccessRow:
+    id: UUID
+    slot: str
+    status: str
+    expires_at: datetime | None
+    last_verified_at: datetime | None
+    last_rejected_at: datetime | None
+    cookie_count: int | None
+    value: dict[str, Any] | None = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1048,9 +1102,12 @@ class SessionMetadataRow:
     reject_code: str | None = None
 
 
+VERIFIED_BUCKETS = frozenset({"day", "week", "older", "never"})
+
+
 @dataclass(frozen=True, slots=True)
 class SearchFilter:
-    """Разрешённый поисковый запрос (FR-11.1–11.4). Внутри списков — ИЛИ, между полями — И."""
+    """Разрешённый поисковый запрос (FR-11.1–11.4). Внутри блоков — ИЛИ, между блоками — И."""
 
     services: frozenset[str] = frozenset()
     regions: dict[str, frozenset[str]] = field(default_factory=dict)  # колонка → значения
@@ -1085,8 +1142,27 @@ class SearchFilter:
     synced_to: datetime | None = None
     standing_changed_from: datetime | None = None
     standing_changed_to: datetime | None = None
+    has_proxy: bool | None = None
+    proxy_status: frozenset[str] = frozenset()
+    proxy_country: frozenset[str] = frozenset()
+    credentials_rejected: bool | None = None
+    verified: frozenset[str] = frozenset()
+    auth_lost_from: datetime | None = None
+    auth_lost_to: datetime | None = None
+    account_status: frozenset[str] = frozenset()
     sort_by: str = "created_at"
     sort_desc: bool = True
+    profile_sort: ProfileSort | None = None
+    profile_conditions: dict[str, tuple[tuple[ProfileCondition, ...], ...]] | None = None
+
+    def __post_init__(self) -> None:
+        if any(
+            not isinstance(value, str) or (value != "none" and re.fullmatch(r"[A-Z]{2}", value) is None)
+            for value in self.proxy_country
+        ):
+            raise ValidationFailed("proxy_country: укажите две заглавные латинские буквы или none")
+        if not self.account_status <= set(AccountStatus):
+            raise ValidationFailed("account_status: неизвестный статус аккаунта")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1157,6 +1233,30 @@ class LeaseStatsRow:
 
 
 @dataclass(frozen=True, slots=True)
+class LeaseLogRow:
+    """Запись журнала воркера `ih_lease_logs`; `id` растёт в порядке записи."""
+
+    id: int
+    lease_id: UUID
+    identity_id: UUID
+    ts: datetime
+    level: int
+    message: str
+    fields: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class LeasePoolRow:
+    """Пул и сервис по истории аренд: открытые сейчас, взятые с начала периода, последняя."""
+
+    pool: str
+    service: str
+    active: int
+    acquired: int
+    last_acquired_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class NewWebhookEndpoint:
     id: UUID
     url: str
@@ -1164,7 +1264,7 @@ class NewWebhookEndpoint:
     event_types: list[str]
     filter: dict[str, Any]
     min_severity: str
-    secret: StoredPayload
+    secret: dict[str, Any] = field(repr=False)
     ordered: bool = False  # порядок внутри потока аккаунта (IMP-21, D-328)
 
 
@@ -1182,7 +1282,7 @@ class WebhookEndpointRow:
     disabled_reason: str | None
     failure_streak: int
     created_at: datetime
-    secret: StoredPayload
+    secret: dict[str, Any] = field(repr=False)
     ordered: bool = False
 
 
@@ -1240,7 +1340,7 @@ class WebhookAttempt:
     attempt: int
     endpoint_id: UUID
     url: str
-    secret: StoredPayload
+    secret: dict[str, Any] = field(repr=False)
     event: Event
 
 
@@ -1249,7 +1349,7 @@ class NewNotificationChannel:
     id: UUID
     title: str
     config: dict[str, Any]
-    secret: StoredPayload
+    secret: dict[str, Any] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1265,7 +1365,7 @@ class NotificationChannelRow:
 class NotificationChannelSecretRow:
     id: UUID
     config: dict[str, Any]
-    secret: StoredPayload
+    secret: dict[str, Any] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1301,7 +1401,7 @@ class NotificationTargetRow:
     rule: NotificationRuleRow
     space_slug: str
     channel_config: dict[str, Any]
-    channel_secret: StoredPayload
+    channel_secret: dict[str, Any] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1321,7 +1421,7 @@ class NotificationAttempt:
     channel_id: UUID
     template: str | None
     channel_config: dict[str, Any]
-    channel_secret: StoredPayload
+    channel_secret: dict[str, Any] = field(repr=False)
     events: tuple[Event, ...]
 
 
@@ -1350,7 +1450,7 @@ class StoreTx(ABC):
 
     def defer_events(self, drafts: Sequence[EventDraft]) -> None:
         """Внутренние безопасные события записываются после lease/history, перед окончанием TX."""
-        self._deferred_events.extend(replace(draft, data=scrub(draft.data)) for draft in drafts)
+        self._deferred_events.extend(replace(draft, data=event_data(draft.data)) for draft in drafts)
 
     async def flush_deferred_events(self) -> None:
         if self._deferred_events:
@@ -1443,7 +1543,7 @@ class StoreTx(ABC):
     async def put_credentials(
         self,
         identity_id: UUID,
-        payload: StoredPayload,
+        payload: dict[str, Any],
         *,
         value_fingerprint: str | None = None,
     ) -> None:
@@ -1455,7 +1555,7 @@ class StoreTx(ABC):
         identity_id: UUID,
         kind: str,
         name: str,
-        payload: StoredPayload,
+        payload: dict[str, Any],
         *,
         public_value: dict[str, Any] | None = None,
         expires_at: datetime | None = None,
@@ -1467,13 +1567,27 @@ class StoreTx(ABC):
     @abstractmethod
     async def get_credential(
         self, identity_id: UUID, kind: str, name: str
-    ) -> tuple[StoredPayload, CredentialRow] | None: ...
+    ) -> tuple[dict[str, Any], CredentialRow] | None: ...
 
     @abstractmethod
     async def set_credential_lifecycle(
         self, identity_id: UUID, kind: str, name: str, lifecycle: str
     ) -> CredentialRow | None:
         """Сменить жизненный цикл записи, `revision` + 1; `None` — записи нет (D-215)."""
+
+    @abstractmethod
+    async def access_credentials_page(self, ids: Sequence[UUID]) -> dict[UUID, AccessCredentialPageRow]:
+        """Выбранная запись и число неотозванных записей для каждого аккаунта страницы."""
+
+    @abstractmethod
+    async def access_credential_values(self, identity_id: UUID) -> list[tuple[CredentialRow, dict[str, Any]]]:
+        """Все записи credentials со значениями."""
+
+    @abstractmethod
+    async def access_sessions(
+        self, ids: Sequence[UUID], *, include_values: bool
+    ) -> dict[UUID, list[SessionAccessRow]]:
+        """Текущие слоты и число cookie либо все записи со значениями для карточки."""
 
     @abstractmethod
     async def list_credentials(self, identity_id: UUID) -> list[CredentialRow]:
@@ -1518,7 +1632,7 @@ class StoreTx(ABC):
         self,
         identity_id: UUID,
         slot: str,
-        payload: StoredPayload,
+        payload: dict[str, Any],
         *,
         fencing: int,
         expires_at: datetime | None = None,
@@ -1562,12 +1676,6 @@ class StoreTx(ABC):
     # --------------------------------------------------------- данные аккаунта (P2.5)
 
     @abstractmethod
-    async def get_profile_secret(self, identity_id: UUID) -> StoredPayload | None: ...
-
-    @abstractmethod
-    async def set_profile_secret(self, identity_id: UUID, payload: StoredPayload | None) -> None: ...
-
-    @abstractmethod
     async def incoming_links(self, identity_id: UUID) -> list[tuple[UUID, str]]:
         """(зависимый аккаунт, роль) для связей, указывающих на этот аккаунт."""
 
@@ -1576,6 +1684,10 @@ class StoreTx(ABC):
 
     @abstractmethod
     async def load_data(self, identity_id: UUID, namespace: str) -> DataRow | None: ...
+
+    @abstractmethod
+    async def lock_data(self, identity_id: UUID, namespace: str) -> DataRow | None:
+        """Прочитать документ под блокировкой. При отсутствии документа защищает блокировка identity."""
 
     @abstractmethod
     async def save_data(
@@ -1587,6 +1699,98 @@ class StoreTx(ABC):
         expected_version: int | None,
     ) -> int | None:
         """Новая версия или None при конфликте (expected_version=None — только вставка новой строки)."""
+
+    @abstractmethod
+    async def load_data_many(self, identity_ids: Sequence[UUID], namespace: str) -> dict[UUID, DataRow]:
+        """Документы неймспейса для нескольких аккаунтов пространства без блокировки."""
+
+    async def insert_field_changes(
+        self, identity_id: UUID, service: str, changes: Sequence[FieldChange]
+    ) -> None:
+        """Добавить строки журнала одного аккаунта в текущей транзакции и пространстве."""
+        await self.insert_field_changes_many(
+            [IdentityFieldChange(identity_id, service, change) for change in changes]
+        )
+
+    @abstractmethod
+    async def insert_field_changes_many(self, changes: Sequence[IdentityFieldChange]) -> None:
+        """Добавить строки журнала разных аккаунтов одним запросом; пустая пачка ничего не делает."""
+
+    async def fields_with_history(self, identity_id: UUID, fields: Sequence[str]) -> set[str]:
+        """Ключи из переданного набора, для которых уже есть строки журнала."""
+        return {field for _, field in await self.field_history_keys([identity_id], fields)}
+
+    @abstractmethod
+    async def field_history_keys(
+        self, identity_ids: Sequence[UUID], fields: Sequence[str]
+    ) -> set[tuple[UUID, str]]:
+        """Пары (аккаунт, ключ поля) из переданных наборов, у которых уже есть строки журнала."""
+
+    async def list_field_changes(self, identity_id: UUID, field: str) -> list[FieldChangeRow]:
+        """Все строки поля в текущем пространстве, от новых к старым."""
+        return await self.read_field_changes(identity_id, field)
+
+    @abstractmethod
+    async def read_field_changes(
+        self,
+        identity_id: UUID,
+        field: str,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        before: tuple[datetime, int] | None = None,
+        limit: int | None = None,
+    ) -> list[FieldChangeRow]:
+        """Строки поля в пространстве от новых к старым: `start <= changed_at < end`.
+
+        `before` — `(changed_at, id)` последней строки предыдущей страницы: следующая страница
+        начинается строго после неё, поэтому строки с одинаковым временем не теряются.
+        """
+
+    # --------------------------------------------------------- часы и срезы полей (BN5.5)
+
+    @abstractmethod
+    async def field_hours_bounds(self) -> tuple[datetime | None, datetime | None]:
+        """Последний пересчитанный час пространства и время первой строки его журнала полей."""
+
+    @abstractmethod
+    async def rebuild_field_hours(self, start: datetime, end: datetime) -> int:
+        """Пересчитать часы `[start, end)` пространства из журнала целиком; вернуть число строк итогов.
+
+        Границы — начала часов UTC. Итоги этих часов заменяются, а сами часы отмечаются
+        пересчитанными, поэтому час без изменений читается как ноль. Повтор даёт тот же
+        результат. В прирост входят только строки `change` с числовой разницей.
+        """
+
+    @abstractmethod
+    async def read_field_hours(
+        self, service: str, field: str, start: datetime, end: datetime
+    ) -> dict[datetime, FieldHourTotals]:
+        """Итоги пересчитанных часов `[start, end)` поля; пересчитанный час без изменений — нули."""
+
+    @abstractmethod
+    async def save_field_samples(
+        self,
+        service: str,
+        taken_at: datetime,
+        samples: Mapping[str, Sequence[FieldBalance]],
+        *,
+        source: str,
+    ) -> int:
+        """Заменить срез сервиса на `taken_at`: остатки полей по `standing`; вернуть число строк.
+
+        Ключи `samples` — все поля среза: поле без строк отмечается срезом без аккаунтов.
+        """
+
+    @abstractmethod
+    async def read_field_samples(
+        self, service: str, field: str, start: datetime, end: datetime
+    ) -> dict[datetime, tuple[FieldBalance, ...]]:
+        """Срезы поля `start <= taken_at < end`, строки по возрастанию `standing`.
+
+        Срез, в который поле входило, но без аккаунтов со значением, — пустой кортеж. Срез без
+        этого поля в ответ не попадает.
+        """
 
     # --------------------------------------------------------- связи (P2.6)
 
@@ -1761,9 +1965,9 @@ class StoreTx(ABC):
     async def check_fence(self, fence: LeaseFence, *, lock: bool = True) -> None:
         """Аренда жива и принадлежит владельцу fence, иначе `LeaseOwnershipLost` (IMP-05, D-212).
 
-        Эксклюзивная: строка `ih_leases` с теми же `lease_id` и `token`, `expires_at > now()` и
-        `fencing_seq == fencing`; разделяемая — открытая история с теми же `lease_id` и `token`.
-        `lock=True` держит строку identity (`FOR NO KEY UPDATE`) до конца транзакции.
+        Строка `ih_leases` с теми же `lease_id` и `token`, живым сроком и
+        `fencing_seq == fencing`. `lock=True` держит строку identity (`FOR NO KEY UPDATE`)
+        до конца транзакции; срок сверяется после получения этой блокировки.
         """
         raise NotImplementedError
 
@@ -1857,6 +2061,21 @@ class StoreTx(ABC):
 
     @abstractmethod
     async def proxy_store_group(self, row: ProxyGroupRow) -> None: ...
+
+    @abstractmethod
+    async def proxy_list_groups(self) -> list[ProxyGroupRow]: ...
+
+    @abstractmethod
+    async def proxy_delete_group(self, name: str) -> bool: ...
+
+    @abstractmethod
+    async def get_service_proxy_policy(self, service: str) -> ServiceProxyPolicyRow | None: ...
+
+    @abstractmethod
+    async def put_service_proxy_policy(
+        self, service: str, settings: dict[str, Any], *, expected_revision: int, actor: str
+    ) -> ServiceProxyPolicyRow:
+        """Записать все блоки. Ревизия 0 означает отсутствие записи."""
 
     @abstractmethod
     async def proxy_group_proxies(self, group: str) -> list[ProxyRow]: ...
@@ -1957,7 +2176,7 @@ class StoreTx(ABC):
 
     @abstractmethod
     async def insert_proxy(self, row: NewProxy) -> tuple[UUID, bool]:
-        """(id, создан). Дубликат по fingerprint или `aliases` в пространстве — существующий id (FR-8.1)."""
+        """(id, создан). Дубликат по fingerprint в пространстве — существующий id (FR-8.1)."""
 
     @abstractmethod
     async def insert_proxies(self, rows: Sequence[NewProxy]) -> list[tuple[ProxyRow, bool]]:
@@ -1992,14 +2211,12 @@ class StoreTx(ABC):
         """Прокси пространства с любым из отпечатков (теги разными ключами кольца, D-207)."""
 
     @abstractmethod
-    async def set_proxy_secret(
-        self, proxy_id: UUID, fingerprint: str, secret: StoredPayload, *, fingerprint_key_id: str | None
-    ) -> bool:
-        """Заменить логин и пароль прокси (шифртекст) вместе с отпечатком."""
+    async def proxy_matches(self, fingerprints: Sequence[str]) -> dict[str, tuple[UUID, str]]:
+        """Совпадения в пространстве: отпечаток → (id прокси, группа)."""
 
     @abstractmethod
-    async def set_proxy_fingerprint(self, proxy_id: UUID, fingerprint: str, key_id: str | None) -> bool:
-        """Записать пересчитанный отпечаток; `False` — прокси нет или отпечаток занят другим прокси."""
+    async def set_proxy_secret(self, proxy_id: UUID, fingerprint: str, secret: dict[str, Any]) -> bool:
+        """Заменить логин и пароль прокси вместе с отпечатком."""
 
     @abstractmethod
     async def unbind_identity(self, identity_id: UUID) -> UUID | None:
@@ -2015,12 +2232,29 @@ class StoreTx(ABC):
 
     @abstractmethod
     async def choose_proxy(
-        self, pool: str, max_identities: int | None, *, claim: bool, proxy_id: UUID | None = None
+        self,
+        pool: str,
+        max_identities: int | None,
+        *,
+        claim: bool,
+        proxy_id: UUID | None = None,
+        selection: ProxySelection | None = None,
     ) -> ProxyRow | None:
         """Наименее загруженный живой прокси пула с запасом ёмкости.
 
         `claim=True` — атомарно занять единицу ёмкости (`bound_count + 1`, D-117) для sticky-привязки.
+        Для claim с лимитом сервиса нужен выбранный `proxy_id`: счёт пересчитывается под его блокировкой.
         """
+
+    @abstractmethod
+    async def proxy_free_slots(
+        self, pool: str, max_identities: int | None, *, selection: ProxySelection | None = None
+    ) -> int | None:
+        """Сумма свободных мест у прокси, которые сейчас вернул бы `choose_proxy`. `None` — без предела."""
+
+    @abstractmethod
+    async def proxy_down_bindings(self, service: str) -> list[ProxyDownBindingRow]:
+        """Пары аккаунтов сервиса с включённым неработающим прокси, по `identity_id`."""
 
     @abstractmethod
     async def bind_proxy(self, identity_id: UUID, proxy_id: UUID, previous: UUID | None) -> None:
@@ -2056,6 +2290,9 @@ class StoreTx(ABC):
         status: str | None,
         capacity: str | None,
         enabled: bool | None = None,
+        kind: str | None = None,
+        country: str | None = None,
+        scheme: str | None = None,
     ) -> list[ProxyReadRow]: ...
 
     @abstractmethod
@@ -2097,7 +2334,7 @@ class StoreTx(ABC):
 
     @abstractmethod
     async def save_verification(
-        self, identity_id: UUID, factor: str, values: dict[str, Any], evidence: StoredPayload | None = None
+        self, identity_id: UUID, factor: str, values: dict[str, Any], evidence: dict[str, Any] | None = None
     ) -> None:
         """Upsert строки ih_verifications; `evidence` — перезаписать доказательства."""
 
@@ -2136,15 +2373,35 @@ class StoreTx(ABC):
         *,
         limit: int,
         after: tuple[Any, UUID] | None,
-        count_limit: int | None,
+        count_limit: int | Literal["exact"] | None,
     ) -> tuple[list[IdentityRow], int | None]:
-        """Страница (created_at DESC, id DESC) и ограниченный счётчик (до count_limit + 1)."""
+        """Страница поиска. Счётчик точный при `exact`, при числовом пределе — до count_limit + 1."""
+
+    @abstractmethod
+    async def aggregate_fields(self, service: str, flt: SearchFilter, spec: AggregateSpec) -> FieldAggregate:
+        """Общий итог и группы по аккаунтам сервиса, подходящим под условия поиска."""
 
     # --------------------------------------------------------- логи аренды (P7.2)
 
     @abstractmethod
     async def insert_lease_logs(self, rows: Sequence[dict[str, Any]]) -> None:
         """Пачка записей ih_lease_logs: lease_id, identity_id, ts, level, message, fields."""
+
+    @abstractmethod
+    async def lease_log_page(
+        self,
+        lease_id: UUID,
+        *,
+        limit: int,
+        after: int | None,
+        min_level: int | None,
+        since: datetime | None,
+        until: datetime | None,
+    ) -> list[LeaseLogRow]:
+        """Записи журнала аренды своего пространства по возрастанию `id`, строго после `after`.
+
+        `min_level` — уровень не ниже; `since` и `until` — полуинтервал `[since, until)` по `ts`.
+        """
 
     # --------------------------------------------------------- read-модели (P6.2)
 
@@ -2207,6 +2464,21 @@ class StoreTx(ABC):
         """Stable page ordered by ``(acquired_at, lease_id) DESC``."""
 
     @abstractmethod
+    async def lease_pool_rows(self, since: datetime) -> list[LeasePoolRow]:
+        """Пулы истории аренд пространства по `(pool, service)`, упорядоченные по ним же.
+
+        Берутся открытые аренды и аренды, взятые или закрытые с `since`; `active` — открытые,
+        `acquired` — взятые с `since`, `last_acquired_at` — последнее взятие среди них.
+        """
+
+    @abstractmethod
+    async def update_space(self, *, title: str | None, timezone: str | None) -> tuple[SpaceRef, SpaceRef]:
+        """Сменить название и часовой пояс пространства транзакции; `None` — не менять.
+
+        Строка блокируется до конца транзакции. Возвращает строку до и после изменения.
+        """
+
+    @abstractmethod
     async def identities_page(self, service: str, after: UUID | None, limit: int) -> list[IdentityRow]:
         """Страница аккаунтов сервиса по id (переиндексация)."""
 
@@ -2219,7 +2491,7 @@ class StoreTx(ABC):
         identity_id: UUID,
         kind: str,
         hint: str,
-        context: StoredPayload,
+        context: dict[str, Any],
         expires_at: datetime | None,
     ) -> bool:
         """False — у аккаунта уже открыт challenge (FR-5.5, уникальный частичный индекс)."""
@@ -2234,16 +2506,13 @@ class StoreTx(ABC):
     async def answer_challenge(
         self,
         challenge_id: UUID,
-        nonce: bytes | None = None,
-        ciphertext: bytes | None = None,
-        *,
-        plaintext: str | None = None,
+        answer: str,
     ) -> bool:
-        """Сохранить зашифрованный ответ; False — challenge уже закрыт."""
+        """Сохранить ответ; False — challenge уже закрыт."""
 
     @abstractmethod
     async def resolve_challenge(self, challenge_id: UUID) -> bool:
-        """Закрыть challenge и стереть шифртекст ответа; False — уже закрыт."""
+        """Закрыть challenge и стереть ответ; False — уже закрыт."""
 
     @abstractmethod
     async def expired_challenges(self, limit: int) -> list[ChallengeRow]: ...
@@ -2251,14 +2520,16 @@ class StoreTx(ABC):
     # --------------------------------------------------------- секреты (P3.4)
 
     @abstractmethod
-    async def get_credentials(self, identity_id: UUID) -> StoredPayload | None: ...
+    async def get_credentials(self, identity_id: UUID) -> dict[str, Any] | None: ...
 
     @abstractmethod
-    async def get_session(self, identity_id: UUID, slot: str) -> tuple[StoredPayload, str] | None:
+    async def get_session(self, identity_id: UUID, slot: str) -> tuple[dict[str, Any], str] | None:
         """(payload, status) сессии слота."""
 
     @abstractmethod
-    async def get_session_record(self, identity_id: UUID, slot: str) -> tuple[StoredPayload, str, int] | None:
+    async def get_session_record(
+        self, identity_id: UUID, slot: str
+    ) -> tuple[dict[str, Any], str, int] | None:
         """(payload, status, revision) текущей записи слота одним чтением (D-357).
 
         Значение и ревизия из разных запросов могут принадлежать разным записям: между ними
@@ -2269,7 +2540,7 @@ class StoreTx(ABC):
     async def access_metadata(
         self, identity_id: UUID
     ) -> tuple[CredentialMetadataRow, list[SessionMetadataRow]]:
-        """Только metadata доступов; encrypted payload намеренно не возвращается."""
+        """Метаданные доступов без значений."""
 
     # --------------------------------------------------------- исходящие вебхуки (P8.3)
 
@@ -2280,7 +2551,7 @@ class StoreTx(ABC):
     async def get_webhook_endpoint(self, endpoint_id: UUID) -> WebhookEndpointRow | None: ...
 
     @abstractmethod
-    async def update_webhook_secret(self, endpoint_id: UUID, secret: StoredPayload) -> bool: ...
+    async def update_webhook_secret(self, endpoint_id: UUID, secret: dict[str, Any]) -> bool: ...
 
     @abstractmethod
     async def update_webhook_endpoint(
@@ -2336,7 +2607,7 @@ class StoreTx(ABC):
 
     @abstractmethod
     async def update_notification_channel(
-        self, channel_id: UUID, values: dict[str, Any], secret: StoredPayload | None
+        self, channel_id: UUID, values: dict[str, Any], secret: dict[str, Any] | None
     ) -> bool: ...
 
     @abstractmethod
@@ -2374,7 +2645,7 @@ class StoreTx(ABC):
 
     @abstractmethod
     async def create_import_run(self, run: NewImportRun, items: Sequence[NewImportItem]) -> bool:
-        """Atomically create a run and its encrypted, resumable staging rows."""
+        """Атомарно создать прогон и записи для возобновляемого импорта."""
 
     @abstractmethod
     async def active_import_runs(self, *, limit: int = 10) -> list[ImportRunRow]: ...
@@ -2528,6 +2799,16 @@ class Store(ABC):
         """Своя транзакция библиотеки, либо savepoint в сессии пользователя (ТЗ T-1, T-3)."""
 
     @abstractmethod
+    async def account_facet_counts(
+        self,
+        space: SpaceRef,
+        facets: FacetFilters,
+        *,
+        timeout_ms: int,
+    ) -> tuple[int, dict[str, dict[str, int]] | None]:
+        """Точное число по исходному фильтру и счётчики блоков в своей транзакции чтения."""
+
+    @abstractmethod
     async def schema_revisions(self) -> tuple[str, list[str]]:
         """(ревизия схемы, которую ожидает библиотека, фактические ревизии хранилища) — IMP-15.
 
@@ -2584,6 +2865,16 @@ class Store(ABC):
         actor: str,
         reason: str | None,
     ) -> RuntimeServiceRow: ...
+
+    @abstractmethod
+    async def get_service_view(self, service: str, owner: str | None) -> ServiceViewRow | None:
+        """Сохранённый вид сервиса: общий при owner=None, иначе личный."""
+
+    @abstractmethod
+    async def put_service_view(
+        self, service: str, owner: str | None, config: dict[str, Any], *, expected_revision: int, actor: str
+    ) -> ServiceViewRow:
+        """Записать вид целиком. Ревизия 0 означает отсутствие записи; иначе `ConcurrentModification`."""
 
     @abstractmethod
     async def ensure_space(
@@ -2766,8 +3057,10 @@ class Store(ABC):
         Категории: `quota_windows` (завершившиеся окна), `operation_keys` (истёкшие ключи),
         `lease_logs`, `lease_history` (закрытые аренды), `webhook_deliveries`, `notifications`,
         `events`, `import_runs`, `provider_operations` (завершённые), `metric_batches`,
-        `closed_challenges`, `rollup_hours`, `rollup_days`. Срок берётся из `retention` по имени
-        категории; у `webhook_deliveries` и `notifications` общий срок `deliveries`, у
+        `closed_challenges`, `rollup_hours`, `rollup_days`, `field_changes` (журнал полей: последняя
+        строка каждого поля аккаунта остаётся независимо от возраста), `field_hours` (пересчитанные
+        часы полей), `field_samples` (срезы остатков полей). Срок берётся из `retention`
+        по имени категории; у `webhook_deliveries` и `notifications` общий срок `deliveries`, у
         `quota_windows` срока нет.
 
         Вместе с событиями удаляются их доставки вебхуков; они входят в счёт `webhook_deliveries`.
@@ -2779,55 +3072,6 @@ class Store(ABC):
 
     @abstractmethod
     async def doctor(self, *, fix: bool, event_retention: timedelta | None = None) -> list[DoctorIssue]: ...
-
-    @abstractmethod
-    async def rotate_key(
-        self, envelope: Any, *, table: str, limit: int, after: tuple[Any, ...] | None = None
-    ) -> RotationBatch:
-        """Переобернуть до `limit` строк набора `table` (из `ROTATION_TABLES`) после курсора `after`.
-
-        Строки под неактивным ключом берутся по возрастанию первичного ключа; заблокированные
-        другой транзакцией пропускаются (их подберёт следующий проход), нерасшифровываемые
-        не меняются и возвращаются в `unreadable`.
-        """
-
-    @abstractmethod
-    async def inactive_key_usage(self, active: str) -> dict[str, dict[str, int]]:
-        """Набор → `key_id` → число строк с шифртекстом под ключом, отличным от `active`."""
-
-    @abstractmethod
-    async def convert_secret_storage(
-        self,
-        envelope: Any,
-        *,
-        table: str,
-        to: str,
-        limit: int,
-        space: str | None = None,
-    ) -> SecretConversionBatch:
-        """Атомарно перевести до `limit` строк credentials/session, не меняя доменные ревизии."""
-
-    @abstractmethod
-    async def plaintext_secret_counts(self, *, space: str | None = None) -> dict[str, int]:
-        """Число открытых строк credentials/session; нулевые наборы не возвращаются."""
-
-    @abstractmethod
-    async def stale_proxy_fingerprints(
-        self, active_key_id: str, limit: int, after: UUID | None
-    ) -> list[tuple[str, ProxyRow]]:
-        """(slug, прокси) с отпечатком не активным ключом или без ключа, по возрастанию id после `after`."""
-
-    @abstractmethod
-    async def rekey_secret_value_fingerprints(
-        self,
-        envelope: Any,
-        fingerprints: Any,
-        *,
-        table: str,
-        limit: int,
-        after: tuple[Any, ...] | None = None,
-    ) -> RotationBatch:
-        """Пересчитать HMAC значения credentials/session постранично; секрет наружу не отдавать."""
 
     @abstractmethod
     async def renew_leases(self, tokens: Sequence[UUID], ttl_seconds: float) -> dict[UUID, LeaseRenewal]:

@@ -1,5 +1,12 @@
 """Публичный API Identity Hub."""
 
+from identity_hub._compat import (
+    EnvSecretsProvider,
+    FileSecretsProvider,
+    SecretsProvider,
+    SecretValue,
+    StaticSecretsProvider,
+)
 from identity_hub.acceptance import AcceptPolicy
 from identity_hub.api.batch import BatchRejection, BatchResult
 from identity_hub.api.identities import (
@@ -15,6 +22,8 @@ from identity_hub.api.identities import (
 )
 from identity_hub.api.proxies import (
     Proxy,
+    ProxyCheckItem,
+    ProxyCheckResult,
     ProxyCreate,
     ProxyCreated,
     ProxyCreateManyResult,
@@ -34,13 +43,6 @@ from identity_hub.auth import (
 )
 from identity_hub.clock import Clock, SystemClock
 from identity_hub.context import LeaseContext, current_lease
-from identity_hub.crypto import (
-    EnvSecretsProvider,
-    FileSecretsProvider,
-    SecretValue,
-    StaticSecretsProvider,
-    generate_key,
-)
 from identity_hub.diagnostics import BlockerKind, DiagnosticPolicy
 from identity_hub.dispatch.notifications import (
     TelegramRateLimited,
@@ -50,8 +52,13 @@ from identity_hub.dispatch.notifications import (
 )
 from identity_hub.dispatch.webhooks import WebhookPolicy
 from identity_hub.domain.credentials import CredentialInput
+from identity_hub.domain.field_aggregate import AggregateGroup, FieldAggregate, Measure, MeasureResult
+from identity_hub.domain.field_changes import FieldHistoryEntry
+from identity_hub.domain.field_series import FieldBalance, FieldSeriesPoint
+from identity_hub.domain.fields import DataField, DataNamespace, FieldCatalog, FieldInfo
 from identity_hub.domain.verification import VerificationMode, VerificationSpec, VerificationTier
 from identity_hub.enums import (
+    AccountStatus,
     AuthState,
     Availability,
     ChangeSource,
@@ -86,7 +93,6 @@ from identity_hub.errors import (
     QuotaExhausted,
     RevisionConflict,
     SchemaIncompatible,
-    SecretConfigurationError,
     ServiceTemplateUnavailable,
     SpaceMismatch,
     StaleFencing,
@@ -129,7 +135,15 @@ from identity_hub.formats import (
     WebGl,
 )
 from identity_hub.hub import IdentityHub, Retention, SpaceHandle
-from identity_hub.importing import ImportRecord, ImportReport, OnExisting
+from identity_hub.importing import (
+    ImportCheckRecord,
+    ImportCheckReport,
+    ImportFieldError,
+    ImportProblem,
+    ImportRecord,
+    ImportReport,
+    OnExisting,
+)
 from identity_hub.lease import Lease
 from identity_hub.logging import LeaseContextFilter, LeaseLogPolicy, structlog_processor
 from identity_hub.maintenance import MaintenanceSchedule
@@ -152,13 +166,33 @@ from identity_hub.protocols import (
     ProbeContext,
     ProbeResult,
     Probes,
-    SecretsProvider,
     SessionRefresher,
     StandingProbe,
     VerificationProbe,
 )
 from identity_hub.proxies import ProxyHealthPolicy
 from identity_hub.proxy_assignment import AllOf, AnyOf, ProxyAssignment, ProxyBindingPolicy, RegionIn
+from identity_hub.proxy_replacement import ProxyReplacement, ProxyReplacementChange, ProxyRulesImpact
+from identity_hub.proxy_rules import (
+    ProxyAccountStatusRules,
+    ProxyAfterUnbindRule,
+    ProxyAssignmentRule,
+    ProxyFilters,
+    ProxyReplacementRule,
+    ProxyRuleBlock,
+    ProxyRules,
+    ProxyRuleSnapshot,
+    ProxyRuleSource,
+)
+from identity_hub.read.access import (
+    AccessDetail,
+    AccessSummary,
+    CredentialAccess,
+    SessionAccess,
+    SessionSummary,
+)
+from identity_hub.read.account_views import AccountProjectionPage, AccountViewOptions
+from identity_hub.read.search import AccountFacets
 from identity_hub.revalidation import (
     AuthRevalidationResult,
     CredentialVerdict,
@@ -180,15 +214,41 @@ from identity_hub.service_definitions import (
     RuntimeServiceDefinition,
     ServiceTemplate,
 )
+from identity_hub.service_views import (
+    SavedServiceView,
+    SeriesWidget,
+    ServiceView,
+    ServiceViews,
+    TotalWidget,
+    ViewCardBlock,
+    ViewColumn,
+    ViewConfig,
+    ViewFilterTab,
+    ViewPart,
+    ViewSort,
+    ViewSource,
+    ViewWarning,
+    ViewWarningCode,
+)
 from identity_hub.state import Observation, Override
 from identity_hub.store.base import LeaseFence
 from identity_hub.sync import ReconcileReport
 from identity_hub.verifications import Verification
 
-__version__ = "1.0.0a13"
+__version__ = "2.0.0a1"
+
+from identity_hub.sources import AccountSource, Upload, run_source_sync
 
 __all__ = [
     "AcceptPolicy",
+    "AccessDetail",
+    "AccessSummary",
+    "AccountFacets",
+    "AccountProjectionPage",
+    "AccountSource",
+    "AccountStatus",
+    "AccountViewOptions",
+    "AggregateGroup",
     "AllOf",
     "AlreadyExists",
     "AnyOf",
@@ -215,9 +275,12 @@ __all__ = [
     "Cookie",
     "Cookies",
     "CreateManyResult",
+    "CredentialAccess",
     "CredentialCandidate",
     "CredentialInput",
     "CredentialVerdict",
+    "DataField",
+    "DataNamespace",
     "DatabaseBusy",
     "DeliveryStatus",
     "DiagnosticPolicy",
@@ -227,6 +290,12 @@ __all__ = [
     "ErrorClassifier",
     "Event",
     "Fault",
+    "FieldAggregate",
+    "FieldBalance",
+    "FieldCatalog",
+    "FieldHistoryEntry",
+    "FieldInfo",
+    "FieldSeriesPoint",
     "FileImporter",
     "FileSecretsProvider",
     "FormatLossWarning",
@@ -239,6 +308,10 @@ __all__ = [
     "IdentityHub",
     "IdentityHubError",
     "IdentityRef",
+    "ImportCheckRecord",
+    "ImportCheckReport",
+    "ImportFieldError",
+    "ImportProblem",
     "ImportRecord",
     "ImportReport",
     "JsonValue",
@@ -265,6 +338,8 @@ __all__ = [
     "LoginOutcome",
     "LoginReport",
     "MaintenanceSchedule",
+    "Measure",
+    "MeasureResult",
     "Metric",
     "MetricsHook",
     "NotFound",
@@ -292,17 +367,31 @@ __all__ = [
     "ProbeResult",
     "Probes",
     "Proxy",
+    "ProxyAccountStatusRules",
+    "ProxyAfterUnbindRule",
     "ProxyAssignment",
     "ProxyAssignmentConflict",
+    "ProxyAssignmentRule",
     "ProxyBindingPolicy",
+    "ProxyCheckItem",
+    "ProxyCheckResult",
     "ProxyCreate",
     "ProxyCreateManyResult",
     "ProxyCreated",
     "ProxyDeleteManyResult",
     "ProxyDownPolicy",
+    "ProxyFilters",
     "ProxyGroup",
     "ProxyHealthPolicy",
     "ProxyPolicy",
+    "ProxyReplacement",
+    "ProxyReplacementChange",
+    "ProxyReplacementRule",
+    "ProxyRuleBlock",
+    "ProxyRuleSnapshot",
+    "ProxyRuleSource",
+    "ProxyRules",
+    "ProxyRulesImpact",
     "ProxyStatus",
     "ProxyUrl",
     "Quota",
@@ -319,19 +408,24 @@ __all__ = [
     "RuntimeServiceCreate",
     "RuntimeServiceDefinition",
     "SameSite",
+    "SavedServiceView",
     "SchemaIncompatible",
     "Screen",
-    "SecretConfigurationError",
     "SecretRef",
     "SecretValue",
     "SecretsProvider",
+    "SeriesWidget",
     "Service",
     "ServiceTemplate",
     "ServiceTemplateUnavailable",
+    "ServiceView",
+    "ServiceViews",
+    "SessionAccess",
     "SessionAdoptionOutcome",
     "SessionAdoptionResult",
     "SessionRefresher",
     "SessionStatus",
+    "SessionSummary",
     "SessionVerdict",
     "SessionVerificationOutcome",
     "SessionVerificationResult",
@@ -352,8 +446,10 @@ __all__ = [
     "TelegramUnavailable",
     "Throttle",
     "TokenSession",
+    "TotalWidget",
     "TransitionNotAllowed",
     "UpdateManyResult",
+    "Upload",
     "UserAgentData",
     "ValidationFailed",
     "Verification",
@@ -363,13 +459,22 @@ __all__ = [
     "VerificationSpec",
     "VerificationState",
     "VerificationTier",
+    "ViewCardBlock",
+    "ViewColumn",
+    "ViewConfig",
+    "ViewFilterTab",
+    "ViewPart",
+    "ViewSort",
+    "ViewSource",
+    "ViewWarning",
+    "ViewWarningCode",
     "Viewport",
     "WebGl",
     "WebhookPolicy",
     "__version__",
     "current_lease",
     "exit_code",
-    "generate_key",
     "http_status",
+    "run_source_sync",
     "structlog_processor",
 ]

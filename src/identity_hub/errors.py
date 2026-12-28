@@ -38,7 +38,6 @@ __all__ = [
     "QuotaExhausted",
     "RevisionConflict",
     "SchemaIncompatible",
-    "SecretConfigurationError",
     "ServiceTemplateUnavailable",
     "SpaceMismatch",
     "StaleFencing",
@@ -377,7 +376,7 @@ class DatabaseBusy(IdentityHubError):
 class StorageError(IdentityHubError):
     """Ошибка хранилища, не описанная другим типом: нарушение ограничения, потеря соединения.
 
-    В сообщении только SQLSTATE: SQL, параметры (среди них `token` аренды и шифртексты) и исходное
+    В сообщении только SQLSTATE: SQL, параметры (среди них `token` аренды и значения доступов) и исходное
     исключение драйвера наружу не выходят (S-8).
     """
 
@@ -425,12 +424,6 @@ class SchemaIncompatible(IdentityHubError):
         super().__init__(f"схема БД {actual or 'отсутствует'}, ожидается {expected}; {remedy}")
 
 
-class SecretConfigurationError(IdentityHubError):
-    """Ключи шифрования не настроены или не подходят. Материал ключей в сообщение не попадает."""
-
-    code = "secret_configuration_error"
-
-
 # ------------------------------------------------------------------ отображение кодов
 
 _HTTP_STATUS: dict[str, int] = {
@@ -459,8 +452,6 @@ _HTTP_STATUS: dict[str, int] = {
     "storage_error": 500,
     "schema_incompatible": 503,
     "service_template_unavailable": 503,
-    "secret_configuration_error": 500,
-    "decryption_failed": 500,
     "internal_error": 500,
 }
 
@@ -470,8 +461,6 @@ _EXIT_CODE: dict[str, int] = {
     "schema_incompatible": 3,
     "service_template_unavailable": 3,
     "database_busy": 4,
-    "secret_configuration_error": 5,
-    "decryption_failed": 5,
 }
 
 

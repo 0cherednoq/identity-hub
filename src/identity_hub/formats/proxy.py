@@ -1,4 +1,4 @@
-"""Masked proxy URL plus client-specific argument shapes."""
+"""URL прокси и параметры подключения для сетевых клиентов."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from importlib import import_module
 from typing import Any, Literal
 from urllib.parse import quote
 
-from identity_hub.crypto import SecretValue
+from identity_hub._compat import SecretValue
 from identity_hub.proxies import ParsedProxy, parse_proxy_url
 
 __all__ = ["ProxyUrl", "dump", "load"]
@@ -63,13 +63,16 @@ class ProxyDump:
 
 
 class ProxyUrl(SecretValue):
-    """Proxy URL that stays masked while exposing explicit client adapters."""
+    """URL прокси с адаптерами для сетевых клиентов."""
 
     __slots__ = ("_parsed",)
 
-    def __init__(self, value: str) -> None:
-        super().__init__(value)
-        self._parsed = parse_proxy_url(value)
+    _parsed: ParsedProxy
+
+    def __new__(cls, value: str) -> ProxyUrl:
+        url = super().__new__(cls, value)
+        url._parsed = parse_proxy_url(value)
+        return url
 
     @property
     def dump(self) -> ProxyDump:

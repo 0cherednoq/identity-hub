@@ -10,23 +10,25 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import fields, replace
+from dataclasses import asdict, fields, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from decimal import Decimal
+from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
-import pydantic_core
 from sqlalchemy import (
     BigInteger,
     Column,
+    Date,
     DateTime,
     Integer,
+    Interval,
     MetaData,
+    Numeric,
     String,
     Table,
     Text,
@@ -34,41 +36,64 @@ from sqlalchemy import (
     any_,
     case,
     delete,
+    exists,
+    false,
     func,
     literal,
+    literal_column,
     or_,
     select,
     text,
+    true,
     tuple_,
     update,
 )
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import column as sa_column
 from sqlalchemy import values as sa_values
-from sqlalchemy.dialects.postgresql import ARRAY, insert
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, insert
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.dialects.postgresql import array as pg_array
-from sqlalchemy.engine import Result
+from sqlalchemy.engine import Result, RowMapping
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import ColumnElement, Executable, Select
+from sqlalchemy.sql.base import ColumnCollection
+from sqlalchemy.sql.selectable import FromClause
 
 from identity_hub._ids import new_id
-from identity_hub.crypto.envelope import (
-    DecryptionFailed,
-    EncryptedPayload,
-    PlaintextPayload,
-    StoredPayload,
-    associated_data,
-    credential_associated_data,
+from identity_hub.domain.account_status import BLOCKED_STANDING
+from identity_hub.domain.field_aggregate import (
+    GROUP_LIMIT,
+    SYSTEM_GROUP_COLUMNS,
+    AggregateGroup,
+    AggregateSpec,
+    FieldAggregate,
+    enum_group_choices,
+    measure_result,
 )
+from identity_hub.domain.field_series import FieldBalance, FieldHourTotals
+from identity_hub.domain.fields import FieldInfo, FieldKind
 from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEGACY_FINGERPRINT_VERSION
+from identity_hub.domain.profile_query import (
+    DATE_PATTERN,
+    DATETIME_PATTERN,
+    DECIMAL_PATTERN,
+    NUMERIC_FRACTION_DIGITS,
+    NUMERIC_INTEGER_DIGITS,
+    NUMERIC_KINDS,
+    OFFSET_PATTERN,
+    ProfileCondition,
+    ProfileEquality,
+    ProfileSort,
+)
 from identity_hub.domain.provider_operations import CLAIMABLE as CLAIMABLE_OPERATIONS
 from identity_hub.domain.provider_operations import TERMINAL as TERMINAL_OPERATIONS
 from identity_hub.domain.provider_operations import resolve_outcome, resolve_recovery
 from identity_hub.domain.region_specs import AVAILABILITY, STANDING
 from identity_hub.domain.regions import RegionState
 from identity_hub.enums import (
+    AccountStatus,
     AuthState,
     Availability,
     ChangeSource,
@@ -108,6 +133,11 @@ from identity_hub.postgres.models import (
     CredentialsRecord,
     EventCursorRecord,
     EventRecord,
+    FieldChangeRecord,
+    FieldHourCoverageRecord,
+    FieldHourRecord,
+    FieldSampleCoverageRecord,
+    FieldSampleRecord,
     IdentityDataRecord,
     IdentityLinkRecord,
     IdentityRecord,
@@ -127,7 +157,9 @@ from identity_hub.postgres.models import (
     ProxyRecord,
     QuotaUsageRecord,
     RegionStateRecord,
+    ServiceProxyPolicyRecord,
     ServiceRecord,
+    ServiceViewRecord,
     SessionRecord,
     SpaceRecord,
     StateSnapshotCoverageRecord,
@@ -156,8 +188,8 @@ from identity_hub.store.base import (
     NOTIFY_CHANNEL,
     PICK_DEMOTE_CHUNK,
     UNCLEAN_LEASE_ENDS,
-    UNREADABLE_IMPORT_ITEM,
     AcceptanceRow,
+    AccessCredentialPageRow,
     AttentionChallengeRow,
     AttentionIdentityRow,
     CandidateQuery,
@@ -170,8 +202,10 @@ from identity_hub.store.base import (
     DoctorIssue,
     EventReadFilter,
     EventReadRow,
+    FieldChangeRow,
     IdempotencyClaim,
     IdempotencyRequest,
+    IdentityFieldChange,
     IdentityRow,
     ImportItemResult,
     ImportItemRow,
@@ -179,7 +213,9 @@ from identity_hub.store.base import (
     LeaseCounters,
     LeaseFence,
     LeaseHistoryRow,
+    LeaseLogRow,
     LeaseOptions,
+    LeasePoolRow,
     LeaseReadRow,
     LeaseRenewal,
     LeaseRow,
@@ -214,37 +250,41 @@ from identity_hub.store.base import (
     ProxyBindingHistoryRow,
     ProxyBindingRow,
     ProxyBoundIdentityRow,
+    ProxyDownBindingRow,
     ProxyGroupRow,
     ProxyPoolCapacityRow,
     ProxyReadRow,
     ProxyRow,
+    ProxySelection,
     QuotaCharge,
     QuotaWindow,
-    RotationBatch,
     RuntimeServiceRow,
     SearchFilter,
-    SecretConversionBatch,
+    ServiceProxyPolicyRow,
     ServiceRow,
+    ServiceViewRow,
+    SessionAccessRow,
     SessionHistoryRow,
     SessionMetadataRow,
     SessionWrite,
     SpaceRef,
     Store,
     StoreTx,
-    UnreadableSecret,
     VerificationRow,
     WebhookAttempt,
     WebhookDeliveryRow,
     WebhookEndpointReadRow,
     WebhookEndpointRow,
     YieldRequest,
-    credential_label,
     expiry_reason,
 )
+from identity_hub.store.facets import REGION_COLUMNS, FacetFilters
 
 __all__ = ["NOTIFY_CHANNEL", "PgStore", "PgTx"]
 
 _CURSOR_TX_END = 2**63 - 1
+# Свободные места прокси без общего предела в сумме свободных мест группы.
+_UNLIMITED_SLOTS = 1_000_000_000
 
 IDENTITIES = cast(Table, IdentityRecord.__table__)
 IMPORT_RUNS = cast(Table, ImportRunRecord.__table__)
@@ -255,6 +295,11 @@ CREDENTIALS = cast(Table, CredentialsRecord.__table__)
 SESSIONS = cast(Table, SessionRecord.__table__)
 LINKS = cast(Table, IdentityLinkRecord.__table__)
 DATA = cast(Table, IdentityDataRecord.__table__)
+FIELD_CHANGES = cast(Table, FieldChangeRecord.__table__)
+FIELD_HOURS = cast(Table, FieldHourRecord.__table__)
+FIELD_HOUR_COVERAGE = cast(Table, FieldHourCoverageRecord.__table__)
+FIELD_SAMPLES = cast(Table, FieldSampleRecord.__table__)
+FIELD_SAMPLE_COVERAGE = cast(Table, FieldSampleCoverageRecord.__table__)
 LEASES = cast(Table, LeaseRecord.__table__)
 HISTORY = cast(Table, LeaseHistoryRecord.__table__)
 LEASE_LOGS = cast(Table, LeaseLogRecord.__table__)
@@ -266,6 +311,8 @@ PROVIDER_OPERATIONS = cast(Table, ProviderOperationRecord.__table__)
 PROXIES = cast(Table, ProxyRecord.__table__)
 BINDINGS = cast(Table, BindingRecord.__table__)
 PROXY_GROUPS = cast(Table, ProxyGroupRecord.__table__)
+SERVICE_PROXY_POLICIES = cast(Table, ServiceProxyPolicyRecord.__table__)
+SERVICE_VIEWS = cast(Table, ServiceViewRecord.__table__)
 PROXY_ALLOCATIONS = cast(Table, ProxyAllocationRecord.__table__)
 CHALLENGES = cast(Table, ChallengeRecord.__table__)
 VERIFICATIONS = cast(Table, VerificationRecord.__table__)
@@ -296,6 +343,102 @@ NOT_NULL_SORTS = frozenset({"created_at", "error_score"})
 MAX_BIND_PARAMS = 8_000
 
 
+def _profile_sort_expression(profile: Any, service: Any, sort: ProfileSort) -> ColumnElement[Any]:
+    services_by_path: dict[tuple[str, ...], list[str]] = defaultdict(list)
+    for name, path in sort.paths.items():
+        services_by_path[path].append(name)
+    expressions = []
+    for path, names in services_by_path.items():
+        raw = profile[path]
+        expression = (
+            _typed_json_scalar(raw, sort.kind) if sort.cursor_kind != "string" else raw.astext.collate("C")
+        )
+        expressions.append((service.in_(names), expression))
+    result = case(*expressions)
+    return result if sort.cursor_kind != "string" else result.collate("C")
+
+
+def _typed_json_scalar(raw: Any, kind: FieldKind) -> ColumnElement[Any]:
+    value, json_type = raw.astext, func.jsonb_typeof(raw)
+    if kind == "decimal":
+        return _profile_decimal(value, json_type)
+    if kind in NUMERIC_KINDS:
+        number = case((json_type == "number", sa_cast(value, Numeric)))
+        return case((number == func.trunc(number), number)) if kind == "integer" else number
+    if kind == "date":
+        return case((and_(json_type == "string", value.op("~")(DATE_PATTERN)), sa_cast(value, Date)))
+    return _profile_datetime(value, json_type)
+
+
+def _aggregate_group_expression(raw: Any, field: FieldInfo) -> ColumnElement[Any]:
+    if field.kind == "enum":
+        choices = [(raw == literal(choice, JSONB), index) for index, choice in enum_group_choices(field)]
+        return case(*choices) if choices else literal(None, Integer)
+    if field.kind == "text":
+        return case((func.jsonb_typeof(raw) == "string", raw.astext)).collate("C")
+    if field.kind == "bool":
+        return case((func.jsonb_typeof(raw) == "boolean", raw.astext == "true"))
+    return _typed_json_scalar(raw, field.kind)
+
+
+def _profile_decimal(value: Any, json_type: Any) -> ColumnElement[Any]:
+    parts = func.regexp_match(value, DECIMAL_PATTERN, type_=ARRAY(Text))
+    whole = func.length(parts[1])
+    fraction = func.length(func.coalesce(parts[2], ""))
+    shift = sa_cast(func.coalesce(parts[3], "0"), Numeric)
+    # CASE не даёт PostgreSQL привести произвольную строку или число вне диапазона numeric.
+    valid = and_(
+        json_type == "string",
+        whole + fraction > 0,
+        whole + shift <= NUMERIC_INTEGER_DIGITS,
+        fraction - shift <= NUMERIC_FRACTION_DIGITS,
+    )
+    return case((valid, sa_cast(value, Numeric)))
+
+
+def _profile_datetime(value: Any, json_type: Any) -> ColumnElement[Any]:
+    # Смещение применяем отдельно, чтобы обработать весь допустимый в Python диапазон.
+    offset = case(
+        (value.op("~")(OFFSET_PATTERN), sa_cast(func.right(value, 6), Interval)),
+        else_=sa_cast(literal("00:00"), Interval),
+    )
+    local = func.regexp_replace(value, rf"(?:Z$|{OFFSET_PATTERN})", "")
+    utc = func.timezone("UTC", sa_cast(local, DateTime) - offset, type_=DateTime(timezone=True))
+    parsed = case((and_(json_type == "string", value.op("~")(DATETIME_PATTERN)), utc))
+    # Драйвер кодирует datetime.min и datetime.max как бесконечности.
+    first = sa_cast(literal("0001-01-01T00:00:00+00:00"), DateTime(timezone=True))
+    last = sa_cast(literal("9999-12-31T23:59:59.999999+00:00"), DateTime(timezone=True))
+    return case((parsed.between(first, last), parsed))
+
+
+def _account_status(columns: Any) -> ColumnElement[str]:
+    """SQL-вариант `domain.account_status.account_status` над колонками регионов."""
+    return case(
+        (columns.lifecycle == Lifecycle.RETIRED, AccountStatus.RETIRED.value),
+        (columns.standing.in_(sorted(BLOCKED_STANDING)), AccountStatus.BANNED.value),
+        (columns.auth_state != AuthState.AUTHENTICATED, AccountStatus.NEEDS_LOGIN.value),
+        (
+            or_(columns.lifecycle != Lifecycle.READY, columns.availability != Availability.AVAILABLE),
+            AccountStatus.PAUSED.value,
+        ),
+        else_=AccountStatus.WORKING.value,
+    )
+
+
+def _profile_condition(profile: Any, condition: ProfileCondition) -> ColumnElement[bool]:
+    if not isinstance(condition, ProfileEquality):
+        return cast(ColumnElement[bool], profile.contains(condition))
+    raw = profile[condition.path]
+    value, json_type = raw.astext, func.jsonb_typeof(raw)
+    if isinstance(condition.expected, Decimal):
+        expression = _profile_decimal(value, json_type)
+        expected = literal(condition.expected, Numeric)
+    else:
+        expression = _profile_datetime(value, json_type)
+        expected = literal(condition.expected, DateTime(timezone=True))
+    return expression == expected
+
+
 def _in_chunks(rows: list[dict[str, Any]]) -> Iterator[list[dict[str, Any]]]:
     """Разбить строки для `INSERT ... VALUES` так, чтобы уложиться в лимит параметров."""
     if not rows:
@@ -304,6 +447,29 @@ def _in_chunks(rows: list[dict[str, Any]]) -> Iterator[list[dict[str, Any]]]:
     size = max(1, MAX_BIND_PARAMS // per_row)
     for start in range(0, len(rows), size):
         yield rows[start : start + size]
+
+
+def _field_change_pairs(space_id: UUID) -> Any:
+    """CTE пар (сервис, поле) журнала пространства: обход индекса скачками, без чтения всех строк."""
+    change = FIELD_CHANGES.c
+    order = (change.service, change.field)
+    pairs = (
+        select(*order)
+        .where(change.space_id == space_id)
+        .order_by(*order)
+        .limit(1)
+        .cte("pairs", recursive=True)
+    )
+    following = (
+        select(*order)
+        .where(change.space_id == space_id, tuple_(*order) > tuple_(pairs.c.service, pairs.c.field))
+        .order_by(*order)
+        .limit(1)
+        .lateral("following")
+    )
+    return pairs.union_all(
+        select(following.c.service, following.c.field).select_from(pairs.join(following, true()))
+    )
 
 
 def _any_of(column: Any, values: Iterable[Any]) -> Any:
@@ -336,29 +502,6 @@ def _resume_deliveries(endpoint_id: UUID) -> Any:
 NOTIFICATION_CHANNELS = cast(Table, NotificationChannelRecord.__table__)
 
 
-def _stored_payload_columns(payload: StoredPayload, prefix: str = "") -> dict[str, Any]:
-    p = prefix
-    if isinstance(payload, PlaintextPayload):
-        return {
-            f"{p}payload": payload.value,
-            f"{p}key_id": None,
-            f"{p}wrapped_dek": None,
-            f"{p}nonce": None,
-            f"{p}ciphertext": None,
-        }
-    return {f"{p}payload": None, **payload.columns(p)}
-
-
-def _stored_payload(row: Any, prefix: str = "") -> StoredPayload:
-    p = prefix
-    value = row[f"{p}payload"]
-    if value is not None:
-        return PlaintextPayload(dict(value))
-    return EncryptedPayload(
-        row[f"{p}key_id"], row[f"{p}wrapped_dek"], row[f"{p}nonce"], row[f"{p}ciphertext"]
-    )
-
-
 NOTIFICATION_RULES = cast(Table, NotificationRuleRecord.__table__)
 NOTIFICATIONS = cast(Table, NotificationRecord.__table__)
 ACCEPTANCE = cast(Table, AcceptanceRecord.__table__)
@@ -367,7 +510,7 @@ LEASE_HISTORY_FIELDS = tuple(f.name for f in fields(LeaseHistoryRow))
 LEASE_READ_HISTORY_FIELDS = tuple(
     name for name in LEASE_HISTORY_FIELDS if name in LeaseReadRow.__dataclass_fields__
 )
-IDENTITY_FIELDS = tuple(f.name for f in fields(IdentityRow))
+IDENTITY_FIELDS = tuple(f.name for f in fields(IdentityRow) if f.name != "profile_sort_value")
 IMPORT_RUN_FIELDS = tuple(f.name for f in fields(ImportRunRow))
 PROVIDER_OPERATION_FIELDS = tuple(f.name for f in fields(ProviderOperationRow))
 REGION_FIELDS = tuple(f.name for f in fields(RegionState))
@@ -739,8 +882,6 @@ class PgTx(StoreTx):
             "note": row.note,
             "search_text": row.search_text,
         }
-        if row.profile_secret is not None:
-            values |= _stored_payload_columns(row.profile_secret, "profile_")
         return values
 
     def _credential_values(self, identity_id: UUID, record: NewCredentialRow) -> dict[str, Any]:
@@ -753,7 +894,7 @@ class PgTx(StoreTx):
             "public_value": record.public_value,
             "expires_at": record.expires_at,
             "value_fingerprint": record.value_fingerprint,
-            **_stored_payload_columns(record.payload),
+            "payload": record.payload,
         }
 
     def _session_values(self, identity_id: UUID, record: NewSessionRow) -> dict[str, Any]:
@@ -765,7 +906,7 @@ class PgTx(StoreTx):
             "expires_at": record.expires_at,
             "value_fingerprint": record.value_fingerprint,
             "written_by_fencing": 0,
-            **_stored_payload_columns(record.payload),
+            "payload": record.payload,
         }
 
     async def insert_identity(self, row: NewIdentity) -> bool:
@@ -786,8 +927,6 @@ class PgTx(StoreTx):
             "note": row.note,
             "search_text": row.search_text,
         }
-        if row.profile_secret is not None:
-            values |= _stored_payload_columns(row.profile_secret, "profile_")
         stmt = insert(IDENTITIES).values(**values).on_conflict_do_nothing()
         return bool((await self.execute(stmt)).rowcount)  # type: ignore[attr-defined]
 
@@ -815,7 +954,7 @@ class PgTx(StoreTx):
     async def put_credentials(
         self,
         identity_id: UUID,
-        payload: StoredPayload,
+        payload: dict[str, Any],
         *,
         value_fingerprint: str | None = None,
     ) -> None:
@@ -832,7 +971,7 @@ class PgTx(StoreTx):
         identity_id: UUID,
         kind: str,
         name: str,
-        payload: StoredPayload,
+        payload: dict[str, Any],
         *,
         public_value: dict[str, Any] | None = None,
         expires_at: datetime | None = None,
@@ -848,12 +987,12 @@ class PgTx(StoreTx):
             public_value=public_value,
             expires_at=expires_at,
             value_fingerprint=value_fingerprint,
-            **_stored_payload_columns(payload),
+            payload=payload,
         )
         upsert = stmt.on_conflict_do_update(
             index_elements=[c.identity_id, c.kind, c.name],
             set_={
-                **_stored_payload_columns(payload),
+                "payload": payload,
                 "public_value": stmt.excluded.public_value,
                 "expires_at": stmt.excluded.expires_at,
                 "value_fingerprint": stmt.excluded.value_fingerprint,
@@ -881,7 +1020,7 @@ class PgTx(StoreTx):
 
     async def get_credential(
         self, identity_id: UUID, kind: str, name: str
-    ) -> tuple[StoredPayload, CredentialRow] | None:
+    ) -> tuple[dict[str, Any], CredentialRow] | None:
         c = CREDENTIALS.c
         row = (
             (
@@ -889,10 +1028,6 @@ class PgTx(StoreTx):
                     select(
                         *_CREDENTIAL_COLUMNS,
                         c.payload,
-                        c.key_id,
-                        c.wrapped_dek,
-                        c.nonce,
-                        c.ciphertext,
                     ).where(
                         c.identity_id == identity_id,
                         c.space_id == self.space.id,
@@ -906,7 +1041,7 @@ class PgTx(StoreTx):
         )
         if row is None:
             return None
-        return _stored_payload(row), _credential_row(row)
+        return row["payload"], _credential_row(row)
 
     async def set_credential_lifecycle(
         self, identity_id: UUID, kind: str, name: str, lifecycle: str
@@ -930,6 +1065,105 @@ class PgTx(StoreTx):
             .one_or_none()
         )
         return _credential_row(row) if row is not None else None
+
+    async def access_credentials_page(self, ids: Sequence[UUID]) -> dict[UUID, AccessCredentialPageRow]:
+        i, c = IDENTITIES.c, CREDENTIALS.c
+        usable = and_(
+            c.lifecycle == "active",
+            or_(c.expires_at.is_(None), c.expires_at > func.now()),
+            c.last_rejected_at.is_(None),
+        )
+        # Сначала учитываем вид и пригодность, затем предпочитаем имя default и старшие записи.
+        ranked = (
+            select(
+                c.id,
+                c.identity_id,
+                func.count().over(partition_by=c.identity_id).label("total"),
+                func.row_number()
+                .over(
+                    partition_by=c.identity_id,
+                    order_by=(
+                        (c.kind == "default").desc(),
+                        case((and_(usable, c.last_verified_at.is_not(None)), 0), (usable, 1), else_=2),
+                        (c.name == "default").desc(),
+                        c.created_at,
+                        c.id,
+                    ),
+                )
+                .label("rank"),
+            )
+            .where(c.space_id == self.space.id, c.identity_id.in_(ids), c.lifecycle != "revoked")
+            .subquery()
+        )
+        rows = await self.execute(
+            select(
+                i.id.label("owner"),
+                i.service,
+                func.now().label("now"),
+                ranked.c.total,
+                *_CREDENTIAL_COLUMNS,
+                c.payload,
+            )
+            .select_from(IDENTITIES)
+            .outerjoin(ranked, and_(ranked.c.identity_id == i.id, ranked.c.rank == 1))
+            .outerjoin(CREDENTIALS, and_(ranked.c.id == c.id, c.kind == "default"))
+            .where(i.space_id == self.space.id, i.id.in_(ids))
+        )
+        return {
+            row["owner"]: AccessCredentialPageRow(
+                row["service"],
+                row["now"],
+                row["total"] or 0,
+                (_credential_row(row), row["payload"]) if row["id"] is not None else None,
+            )
+            for row in rows.mappings()
+        }
+
+    async def access_credential_values(self, identity_id: UUID) -> list[tuple[CredentialRow, dict[str, Any]]]:
+        c = CREDENTIALS.c
+        rows = await self.execute(
+            select(*_CREDENTIAL_COLUMNS, c.payload)
+            .where(c.identity_id == identity_id, c.space_id == self.space.id)
+            .order_by(c.kind, c.name)
+        )
+        return [(_credential_row(row), row["payload"]) for row in rows.mappings()]
+
+    async def access_sessions(
+        self, ids: Sequence[UUID], *, include_values: bool
+    ) -> dict[UUID, list[SessionAccessRow]]:
+        s = SESSIONS.c
+        columns = (
+            s.id,
+            s.identity_id,
+            s.slot,
+            s.status,
+            s.expires_at,
+            s.last_verified_at,
+            s.last_rejected_at,
+        )
+        query = select(*columns).where(s.space_id == self.space.id, s.identity_id.in_(ids))
+        if include_values:
+            query = query.add_columns(s.payload)
+        else:
+            cookies = s.payload["cookies"]
+            count = case((func.jsonb_typeof(cookies) == "array", func.jsonb_array_length(cookies)), else_=0)
+            query = query.add_columns(count.label("cookie_count")).where(s.status != SessionStatus.REVOKED)
+        rows = await self.execute(query.order_by(s.slot, s.created_at, s.id))
+        result: dict[UUID, list[SessionAccessRow]] = defaultdict(list)
+        for row in rows.mappings():
+            result[row["identity_id"]].append(
+                SessionAccessRow(
+                    row["id"],
+                    row["slot"],
+                    row["status"],
+                    row["expires_at"],
+                    row["last_verified_at"],
+                    row["last_rejected_at"],
+                    row.get("cookie_count"),
+                    row.get("payload"),
+                )
+            )
+        return result
 
     async def list_credentials(self, identity_id: UUID) -> list[CredentialRow]:
         c = CREDENTIALS.c
@@ -1070,7 +1304,7 @@ class PgTx(StoreTx):
         self,
         identity_id: UUID,
         slot: str,
-        payload: StoredPayload,
+        payload: dict[str, Any],
         *,
         fencing: int,
         expires_at: datetime | None = None,
@@ -1105,7 +1339,7 @@ class PgTx(StoreTx):
                         update(SESSIONS)
                         .where(c.id == current.id)
                         .values(
-                            **_stored_payload_columns(payload),
+                            payload=payload,
                             status=SessionStatus.ACTIVE,
                             expires_at=expires_at,
                             written_by_fencing=fencing,
@@ -1142,7 +1376,7 @@ class PgTx(StoreTx):
                         written_by_fencing=fencing,
                         revision=revision,
                         value_fingerprint=value_fingerprint,
-                        **_stored_payload_columns(payload),
+                        payload=payload,
                     )
                     .on_conflict_do_nothing(
                         index_elements=[c.identity_id, c.slot], index_where=text("status <> 'revoked'")
@@ -1230,43 +1464,6 @@ class PgTx(StoreTx):
 
     # --------------------------------------------------------- данные аккаунта
 
-    async def get_profile_secret(self, identity_id: UUID) -> StoredPayload | None:
-        c = IDENTITIES.c
-        row = (
-            (
-                await self.execute(
-                    select(
-                        c.profile_key_id,
-                        c.profile_wrapped_dek,
-                        c.profile_nonce,
-                        c.profile_ciphertext,
-                        c.profile_payload,
-                    ).where(c.id == identity_id, c.space_id == self.space.id)
-                )
-            )
-            .mappings()
-            .one_or_none()
-        )
-        if row is None or (row["profile_ciphertext"] is None and row["profile_payload"] is None):
-            return None
-        return _stored_payload(row, "profile_")
-
-    async def set_profile_secret(self, identity_id: UUID, payload: StoredPayload | None) -> None:
-        values: dict[str, Any] = (
-            _stored_payload_columns(payload, "profile_")
-            if payload
-            else dict.fromkeys(
-                (
-                    "profile_key_id",
-                    "profile_wrapped_dek",
-                    "profile_nonce",
-                    "profile_ciphertext",
-                    "profile_payload",
-                )
-            )
-        )
-        await self.update_identity(identity_id, values)
-
     async def incoming_links(self, identity_id: UUID) -> list[tuple[UUID, str]]:
         rows = await self.execute(
             select(LINKS.c.identity_id, LINKS.c.role).where(
@@ -1302,18 +1499,33 @@ class PgTx(StoreTx):
         result = await self.execute(
             delete(IDENTITIES).where(IDENTITIES.c.id == identity_id, IDENTITIES.c.space_id == self.space.id)
         )
-        return bool(result.rowcount)  # type: ignore[attr-defined]
-
-    async def load_data(self, identity_id: UUID, namespace: str) -> DataRow | None:
-        row = (
+        deleted = bool(result.rowcount)  # type: ignore[attr-defined]
+        if deleted:
+            change = FIELD_CHANGES.c
             await self.execute(
-                select(DATA.c.data, DATA.c.schema_version, DATA.c.version, DATA.c.updated_at).where(
-                    DATA.c.identity_id == identity_id,
-                    DATA.c.namespace == namespace,
-                    DATA.c.space_id == self.space.id,
+                delete(FIELD_CHANGES).where(
+                    change.space_id == self.space.id,
+                    change.identity_id == identity_id,
+                    change.old_text.is_not(None) | change.new_text.is_not(None),
                 )
             )
-        ).one_or_none()
+        return deleted
+
+    async def load_data(self, identity_id: UUID, namespace: str) -> DataRow | None:
+        return await self._read_data(identity_id, namespace, lock=False)
+
+    async def lock_data(self, identity_id: UUID, namespace: str) -> DataRow | None:
+        return await self._read_data(identity_id, namespace, lock=True)
+
+    async def _read_data(self, identity_id: UUID, namespace: str, *, lock: bool) -> DataRow | None:
+        stmt = select(DATA.c.data, DATA.c.schema_version, DATA.c.version, DATA.c.updated_at).where(
+            DATA.c.identity_id == identity_id,
+            DATA.c.namespace == namespace,
+            DATA.c.space_id == self.space.id,
+        )
+        if lock:
+            stmt = stmt.with_for_update(key_share=True)
+        row = (await self.execute(stmt)).one_or_none()
         return DataRow(row.data, row.schema_version, row.version, row.updated_at) if row else None
 
     async def save_data(
@@ -1358,6 +1570,294 @@ class PgTx(StoreTx):
             )
         version: int | None = (await self.execute(stmt)).scalar_one_or_none()
         return version
+
+    async def load_data_many(self, identity_ids: Sequence[UUID], namespace: str) -> dict[UUID, DataRow]:
+        if not identity_ids:
+            return {}
+        rows = await self.execute(
+            select(
+                DATA.c.identity_id, DATA.c.data, DATA.c.schema_version, DATA.c.version, DATA.c.updated_at
+            ).where(
+                _any_of(DATA.c.identity_id, identity_ids),
+                DATA.c.namespace == namespace,
+                DATA.c.space_id == self.space.id,
+            )
+        )
+        return {
+            row.identity_id: DataRow(row.data, row.schema_version, row.version, row.updated_at)
+            for row in rows
+        }
+
+    async def insert_field_changes_many(self, changes: Sequence[IdentityFieldChange]) -> None:
+        values = [
+            dict(
+                asdict(item.change),
+                space_id=self.space.id,
+                identity_id=item.identity_id,
+                service=item.service,
+            )
+            for item in changes
+        ]
+        for chunk in _in_chunks(values):
+            await self.execute(insert(FIELD_CHANGES).values(chunk))
+
+    async def field_history_keys(
+        self, identity_ids: Sequence[UUID], fields: Sequence[str]
+    ) -> set[tuple[UUID, str]]:
+        if not identity_ids or not fields:
+            return set()
+        change = FIELD_CHANGES.c
+        rows = await self.execute(
+            select(change.identity_id, change.field)
+            .where(
+                change.space_id == self.space.id,
+                _any_of(change.identity_id, identity_ids),
+                _any_of(change.field, fields),
+            )
+            .distinct()
+        )
+        return {(row.identity_id, row.field) for row in rows}
+
+    async def read_field_changes(
+        self,
+        identity_id: UUID,
+        field: str,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        before: tuple[datetime, int] | None = None,
+        limit: int | None = None,
+    ) -> list[FieldChangeRow]:
+        change = FIELD_CHANGES.c
+        stmt = select(FIELD_CHANGES).where(
+            change.space_id == self.space.id, change.identity_id == identity_id, change.field == field
+        )
+        if start is not None:
+            stmt = stmt.where(change.changed_at >= start)
+        if end is not None:
+            stmt = stmt.where(change.changed_at < end)
+        if before is not None:
+            stmt = stmt.where(tuple_(change.changed_at, change.id) < tuple_(before[0], before[1]))
+        stmt = stmt.order_by(change.changed_at.desc(), change.id.desc())
+        if limit is not None:
+            stmt = stmt.limit(limit)
+        rows = await self.execute(stmt)
+        return [FieldChangeRow(**row) for row in rows.mappings()]
+
+    # --------------------------------------------------------- часы и срезы полей
+
+    async def field_hours_bounds(self) -> tuple[datetime | None, datetime | None]:
+        space_id = self.space.id
+        coverage, change = FIELD_HOUR_COVERAGE.c, FIELD_CHANGES.c
+        pairs = _field_change_pairs(space_id)
+        # первая строка каждого поля берётся по индексу (space_id, service, field, changed_at)
+        first_of_pair = (
+            select(func.min(change.changed_at))
+            .where(
+                change.space_id == space_id, change.service == pairs.c.service, change.field == pairs.c.field
+            )
+            .scalar_subquery()
+        )
+        row = (
+            (
+                await self.execute(
+                    select(
+                        select(func.max(coverage.hour))
+                        .where(coverage.space_id == space_id)
+                        .scalar_subquery()
+                        .label("last_hour"),
+                        select(func.min(first_of_pair))
+                        .select_from(pairs)
+                        .scalar_subquery()
+                        .label("first_change"),
+                    )
+                )
+            )
+            .mappings()
+            .one()
+        )
+        return row["last_hour"], row["first_change"]
+
+    async def rebuild_field_hours(self, start: datetime, end: datetime) -> int:
+        space_id = self.space.id
+        # пересчёты одного пространства идут по очереди: иначе вставки покрытия столкнутся
+        lock = literal(f"identity_hub:field_hours:{space_id}")
+        await self.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(lock, 0))))
+        coverage = FIELD_HOUR_COVERAGE.c
+        # строки итогов уходят каскадом вместе с покрытием часов
+        await self.execute(
+            delete(FIELD_HOUR_COVERAGE).where(
+                coverage.space_id == space_id, coverage.hour >= start, coverage.hour < end
+            )
+        )
+        hours: list[dict[str, Any]] = []
+        cursor = start
+        while cursor < end:
+            hours.append({"space_id": space_id, "hour": cursor})
+            cursor += timedelta(hours=1)
+        for chunk in _in_chunks(hours):
+            await self.execute(insert(FIELD_HOUR_COVERAGE).values(chunk))
+        change = FIELD_CHANGES.c
+        pairs = _field_change_pairs(space_id)
+        moves = (
+            select(
+                pairs.c.service,
+                pairs.c.field,
+                func.date_trunc(literal_column("'hour'"), change.changed_at, literal_column("'UTC'")).label(
+                    "hour"
+                ),
+                change.delta,
+            )
+            .select_from(
+                pairs.join(
+                    FIELD_CHANGES,
+                    and_(
+                        change.space_id == space_id,
+                        change.service == pairs.c.service,
+                        change.field == pairs.c.field,
+                    ),
+                )
+            )
+            .where(
+                change.changed_at >= start,
+                change.changed_at < end,
+                change.kind == "change",
+                change.delta.is_not(None),
+            )
+            .subquery()
+        )
+        totals = select(
+            literal(space_id, PGUUID()).label("space_id"),
+            moves.c.service,
+            moves.c.field,
+            moves.c.hour,
+            func.coalesce(func.sum(moves.c.delta).filter(moves.c.delta > 0), 0).label("increase"),
+            func.coalesce(func.sum(-moves.c.delta).filter(moves.c.delta < 0), 0).label("decrease"),
+            func.count().label("changes"),
+        ).group_by(moves.c.service, moves.c.field, moves.c.hour)
+        result: Any = await self.execute(
+            insert(FIELD_HOURS).from_select(
+                ["space_id", "service", "field", "hour", "increase", "decrease", "changes"], totals
+            )
+        )
+        return int(result.rowcount or 0)
+
+    async def read_field_hours(
+        self, service: str, field: str, start: datetime, end: datetime
+    ) -> dict[datetime, FieldHourTotals]:
+        coverage, hours = FIELD_HOUR_COVERAGE.c, FIELD_HOURS.c
+        rows = await self.execute(
+            select(coverage.hour, hours.increase, hours.decrease, hours.changes)
+            .select_from(
+                FIELD_HOUR_COVERAGE.outerjoin(
+                    FIELD_HOURS,
+                    and_(
+                        hours.space_id == coverage.space_id,
+                        hours.service == service,
+                        hours.field == field,
+                        hours.hour == coverage.hour,
+                    ),
+                )
+            )
+            .where(coverage.space_id == self.space.id, coverage.hour >= start, coverage.hour < end)
+            .order_by(coverage.hour)
+        )
+        return {
+            row.hour: (
+                FieldHourTotals(row.increase, row.decrease, row.changes)
+                if row.changes is not None
+                else FieldHourTotals(Decimal(0), Decimal(0), 0)
+            )
+            for row in rows
+        }
+
+    async def save_field_samples(
+        self,
+        service: str,
+        taken_at: datetime,
+        samples: Mapping[str, Sequence[FieldBalance]],
+        *,
+        source: str,
+    ) -> int:
+        space_id = self.space.id
+        # строка покрытия блокируется первой: одновременные срезы одного часа идут по очереди
+        upsert = insert(FIELD_SAMPLE_COVERAGE).values(
+            space_id=space_id, service=service, taken_at=taken_at, source=source, fields=sorted(samples)
+        )
+        await self.execute(
+            upsert.on_conflict_do_update(
+                index_elements=["space_id", "service", "taken_at"],
+                set_={
+                    "captured_at": func.now(),
+                    "source": upsert.excluded.source,
+                    "fields": upsert.excluded.fields,
+                },
+            )
+        )
+        sample = FIELD_SAMPLES.c
+        await self.execute(
+            delete(FIELD_SAMPLES).where(
+                sample.space_id == space_id, sample.service == service, sample.taken_at == taken_at
+            )
+        )
+        rows = [
+            {
+                "space_id": space_id,
+                "service": service,
+                "field": field,
+                "standing": balance.standing,
+                "taken_at": taken_at,
+                "accounts": balance.accounts,
+                "total": balance.total,
+                "minimum": balance.minimum,
+                "maximum": balance.maximum,
+            }
+            for field, balances in samples.items()
+            for balance in balances
+        ]
+        for chunk in _in_chunks(rows):
+            await self.execute(insert(FIELD_SAMPLES).values(chunk))
+        return len(rows)
+
+    async def read_field_samples(
+        self, service: str, field: str, start: datetime, end: datetime
+    ) -> dict[datetime, tuple[FieldBalance, ...]]:
+        coverage, sample = FIELD_SAMPLE_COVERAGE.c, FIELD_SAMPLES.c
+        rows = await self.execute(
+            select(
+                coverage.taken_at,
+                sample.standing,
+                sample.accounts,
+                sample.total,
+                sample.minimum,
+                sample.maximum,
+            )
+            .select_from(
+                FIELD_SAMPLE_COVERAGE.outerjoin(
+                    FIELD_SAMPLES,
+                    and_(
+                        sample.space_id == coverage.space_id,
+                        sample.service == coverage.service,
+                        sample.taken_at == coverage.taken_at,
+                        sample.field == field,
+                    ),
+                )
+            )
+            .where(
+                coverage.space_id == self.space.id,
+                coverage.service == service,
+                coverage.taken_at >= start,
+                coverage.taken_at < end,
+                literal(field) == any_(coverage.fields),
+            )
+            .order_by(coverage.taken_at, sample.standing.collate("C"))
+        )
+        result: dict[datetime, list[FieldBalance]] = {}
+        for row in rows:
+            balances = result.setdefault(row.taken_at, [])
+            if row.standing is not None:
+                balances.append(FieldBalance(row.standing, row.accounts, row.total, row.minimum, row.maximum))
+        return {taken_at: tuple(balances) for taken_at, balances in result.items()}
 
     # --------------------------------------------------------- связи
 
@@ -1518,6 +2018,7 @@ class PgTx(StoreTx):
             conditions.append(i.labels.contains(query.labels))
         if query.profile:
             conditions.append(i.profile.contains(query.profile))
+        conditions.extend(_profile_condition(i.profile, item) for item in query.profile_equals)
         if query.among is not None:
             among = query.among if isinstance(query.among, Select) else list(query.among)
             conditions.append(i.id.in_(among))
@@ -2191,7 +2692,7 @@ class PgTx(StoreTx):
                 LEASES.c.lease_id == fence.lease_id,
                 LEASES.c.identity_id == fence.identity_id,
                 LEASES.c.token == fence.token,
-                LEASES.c.expires_at > func.now(),
+                LEASES.c.expires_at > func.statement_timestamp(),
             )
             if (await self.execute(owner)).scalar_one_or_none() is not None:
                 return
@@ -2299,22 +2800,22 @@ class PgTx(StoreTx):
             )
         return revoked
 
-    async def get_credentials(self, identity_id: UUID) -> StoredPayload | None:
+    async def get_credentials(self, identity_id: UUID) -> dict[str, Any] | None:
         found = await self.get_credential(identity_id, "default", "default")
         return found[0] if found is not None else None
 
-    async def get_session(self, identity_id: UUID, slot: str) -> tuple[StoredPayload, str] | None:
+    async def get_session(self, identity_id: UUID, slot: str) -> tuple[dict[str, Any], str] | None:
         record = await self.get_session_record(identity_id, slot)
         return None if record is None else (record[0], record[1])
 
-    async def get_session_record(self, identity_id: UUID, slot: str) -> tuple[StoredPayload, str, int] | None:
+    async def get_session_record(
+        self, identity_id: UUID, slot: str
+    ) -> tuple[dict[str, Any], str, int] | None:
         c = SESSIONS.c
         row = (
             (
                 await self.execute(
-                    select(
-                        c.payload, c.key_id, c.wrapped_dek, c.nonce, c.ciphertext, c.status, c.revision
-                    ).where(
+                    select(c.payload, c.status, c.revision).where(
                         c.identity_id == identity_id,
                         c.slot == slot,
                         c.space_id == self.space.id,
@@ -2327,7 +2828,7 @@ class PgTx(StoreTx):
         )
         if row is None:
             return None
-        return _stored_payload(row), row["status"], int(row["revision"])
+        return row["payload"], row["status"], int(row["revision"])
 
     async def access_metadata(
         self, identity_id: UUID
@@ -2561,7 +3062,6 @@ class PgTx(StoreTx):
             operation=request.operation,
             fingerprint_version=FINGERPRINT_VERSION,
             fingerprint=request.fingerprint,
-            fingerprint_key_id=request.fingerprint_key_id,
             attempt=1,
             outcome=None,
             expires_at=func.now() + request.ttl,
@@ -2573,7 +3073,7 @@ class PgTx(StoreTx):
                 and_(keys.fingerprint_version == LEGACY_FINGERPRINT_VERSION, literal(request.allow_legacy)),
                 and_(
                     keys.fingerprint_version != LEGACY_FINGERPRINT_VERSION,
-                    keys.fingerprint.in_(request.candidates),
+                    keys.fingerprint == request.fingerprint,
                 ),
             ),
         )
@@ -2586,7 +3086,6 @@ class PgTx(StoreTx):
                 "operation": stmt.excluded.operation,
                 "fingerprint_version": stmt.excluded.fingerprint_version,
                 "fingerprint": stmt.excluded.fingerprint,
-                "fingerprint_key_id": stmt.excluded.fingerprint_key_id,
                 "attempt": case((expired, 1), else_=keys.attempt + 1),
                 "outcome": None,
                 "result_type": None,
@@ -2609,7 +3108,6 @@ class PgTx(StoreTx):
                         keys.operation,
                         keys.fingerprint_version,
                         keys.fingerprint,
-                        keys.fingerprint_key_id,
                         keys.attempt,
                         keys.outcome,
                         keys.identity_id,
@@ -2628,7 +3126,7 @@ class PgTx(StoreTx):
                 (row.fingerprint_version == LEGACY_FINGERPRINT_VERSION and not request.allow_legacy)
                 or (
                     row.fingerprint_version != LEGACY_FINGERPRINT_VERSION
-                    and row.fingerprint != request.fingerprint_for(row.fingerprint_key_id)
+                    and row.fingerprint != request.fingerprint
                 )
             ):
                 raise IdempotencyConflict(row.operation)
@@ -2724,21 +3222,77 @@ class PgTx(StoreTx):
             .mappings()
             .one_or_none()
         )
-        result = ProxyGroupRow(**row) if row else None
+        result = _proxy_group_row(row) if row else None
         self._proxy_group_cache[name] = result
         return result
 
     async def proxy_store_group(self, row: ProxyGroupRow) -> None:
         if row.space_id != self.space.id:
             raise SpaceMismatch("proxy group belongs to another space")
-        stmt = insert(PROXY_GROUPS).values(**{f.name: getattr(row, f.name) for f in fields(row)})
+        values = {f.name: getattr(row, f.name) for f in fields(row)}
+        values.update(
+            title=row.title or row.name,
+            created_at=row.created_at or func.now(),
+            updated_at=row.updated_at or func.now(),
+        )
+        stmt = insert(PROXY_GROUPS).values(**values)
         await self.execute(
             stmt.on_conflict_do_update(
                 index_elements=[PROXY_GROUPS.c.space_id, PROXY_GROUPS.c.name],
-                set_={"capacity_accounting": row.capacity_accounting, "revision": row.revision},
+                set_={
+                    key: stmt.excluded[key] for key in values if key not in {"space_id", "name", "created_at"}
+                },
             )
         )
         self._proxy_group_cache[row.name] = row
+
+    async def proxy_list_groups(self) -> list[ProxyGroupRow]:
+        rows = await self.execute(
+            select(PROXY_GROUPS).where(PROXY_GROUPS.c.space_id == self.space.id).order_by(PROXY_GROUPS.c.name)
+        )
+        return [_proxy_group_row(row) for row in rows.mappings()]
+
+    async def proxy_delete_group(self, name: str) -> bool:
+        stmt = (
+            delete(PROXY_GROUPS)
+            .where(PROXY_GROUPS.c.space_id == self.space.id, PROXY_GROUPS.c.name == name)
+            .where(
+                ~select(PROXIES.c.id)
+                .where(PROXIES.c.space_id == self.space.id, PROXIES.c.pool == name)
+                .exists()
+            )
+            .returning(PROXY_GROUPS.c.name)
+        )
+        removed = (await self.execute(stmt)).scalar_one_or_none() is not None
+        if removed:
+            self._proxy_group_cache.pop(name, None)
+        return removed
+
+    async def get_service_proxy_policy(self, service: str) -> ServiceProxyPolicyRow | None:
+        table = SERVICE_PROXY_POLICIES
+        row = (await self.execute(select(table).where(table.c.service == service))).mappings().one_or_none()
+        return ServiceProxyPolicyRow(**row) if row is not None else None
+
+    async def put_service_proxy_policy(
+        self, service: str, settings: dict[str, Any], *, expected_revision: int, actor: str
+    ) -> ServiceProxyPolicyRow:
+        if (
+            await self.execute(select(ServiceRecord.name).where(ServiceRecord.name == service))
+        ).scalar_one_or_none() is None:
+            raise NotFound("service", service)
+        table = SERVICE_PROXY_POLICIES
+        values = dict(
+            settings=settings, revision=expected_revision + 1, updated_by=actor, updated_at=func.now()
+        )
+        if expected_revision == 0:
+            stmt = insert(table).values(service=service, **values).on_conflict_do_nothing()
+            row = (await self.execute(stmt.returning(table))).mappings().one_or_none()
+        else:
+            change = update(table).where(table.c.service == service, table.c.revision == expected_revision)
+            row = (await self.execute(change.values(**values).returning(table))).mappings().one_or_none()
+        if row is None:
+            raise ConcurrentModification("service_proxy_policy", service)
+        return ServiceProxyPolicyRow(**row)
 
     async def proxy_group_proxies(self, group: str) -> list[ProxyRow]:
         rows = (
@@ -3134,10 +3688,6 @@ class PgTx(StoreTx):
 
     async def insert_proxy(self, row: NewProxy) -> tuple[UUID, bool]:
         await self._proxy_ensure_groups([row.pool])
-        if row.aliases:
-            known = await self.proxy_by_fingerprint(row.aliases)
-            if known is not None:
-                return known, False
         stmt = (
             insert(PROXIES)
             .values(
@@ -3148,9 +3698,11 @@ class PgTx(StoreTx):
                 host=row.host,
                 port=row.port,
                 fingerprint=row.fingerprint,
-                fingerprint_key_id=row.fingerprint_key_id,
                 max_identities=row.max_identities,
-                **_stored_payload_columns(row.secret),
+                kind=self._proxy_insert_kind(row),
+                country=row.country,
+                country_source=row.country_source,
+                payload=row.secret,
             )
             .on_conflict_do_nothing(index_elements=[PROXIES.c.space_id, PROXIES.c.fingerprint])
             .returning(PROXIES.c.id)
@@ -3171,12 +3723,10 @@ class PgTx(StoreTx):
         await self._proxy_ensure_groups(sorted({row.pool for row in rows}))
         if not rows:
             return []
-        known = await self._proxies_by_fingerprint(
-            {fp for row in rows for fp in (row.fingerprint, *row.aliases)}
-        )
+        known = await self._proxies_by_fingerprint({row.fingerprint for row in rows})
         pending: dict[str, NewProxy] = {}
         for row in rows:
-            if not any(fp in known for fp in (row.fingerprint, *row.aliases)):
+            if row.fingerprint not in known:
                 pending.setdefault(row.fingerprint, row)  # повтор адреса в пачке: первая запись
         inserted: dict[str, ProxyRow] = {}
         if pending:
@@ -3192,9 +3742,11 @@ class PgTx(StoreTx):
                             "host": row.host,
                             "port": row.port,
                             "fingerprint": row.fingerprint,
-                            "fingerprint_key_id": row.fingerprint_key_id,
                             "max_identities": row.max_identities,
-                            **_stored_payload_columns(row.secret),
+                            "kind": self._proxy_insert_kind(row),
+                            "country": row.country,
+                            "country_source": row.country_source,
+                            "payload": row.secret,
                         }
                         for row in pending.values()
                     ]
@@ -3212,7 +3764,7 @@ class PgTx(StoreTx):
             if created is not None:
                 results.append((created, pending[row.fingerprint] is row))
             else:
-                found = next(known[fp] for fp in (row.fingerprint, *row.aliases) if fp in known)
+                found = known[row.fingerprint]
                 results.append((found, False))
         return results
 
@@ -3222,13 +3774,24 @@ class PgTx(StoreTx):
         )
         return {r["fingerprint"]: _proxy_row(r) for r in (await self.execute(stmt)).mappings()}
 
+    def _proxy_insert_kind(self, row: NewProxy) -> Any:
+        if row.kind is not None:
+            return row.kind
+        return (
+            select(PROXY_GROUPS.c.default_kind)
+            .where(PROXY_GROUPS.c.space_id == self.space.id, PROXY_GROUPS.c.name == row.pool)
+            .scalar_subquery()
+        )
+
     async def _proxy_ensure_groups(self, names: Sequence[str]) -> None:
         if names:
             for name in names:
                 self._proxy_group_cache.pop(name, None)
             await self.execute(
                 insert(PROXY_GROUPS)
-                .values([{"space_id": self.space.id, "name": name} for name in sorted(set(names))])
+                .values(
+                    [{"space_id": self.space.id, "name": name, "title": name} for name in sorted(set(names))]
+                )
                 .on_conflict_do_nothing(index_elements=[PROXY_GROUPS.c.space_id, PROXY_GROUPS.c.name])
             )
 
@@ -3270,9 +3833,13 @@ class PgTx(StoreTx):
                     PROXIES.c.id == proxy_id,
                     PROXIES.c.space_id == self.space.id,
                     PROXIES.c.status == ProxyStatus.ALIVE,
+                    PROXIES.c.enabled.is_(True),
                 )
                 # сложение в SQL: параллельные сообщения об ошибках не затирают друг друга (R2-F23)
-                .values(error_score=PROXIES.c.error_score + weight)
+                .values(
+                    error_score=PROXIES.c.error_score + weight,
+                    checked_at=func.coalesce(PROXIES.c.checked_at, func.now()),
+                )
                 .returning(PROXIES.c.error_score)
             )
         ).scalar_one_or_none()
@@ -3293,29 +3860,21 @@ class PgTx(StoreTx):
         ).scalar_one_or_none()
         return found
 
-    async def set_proxy_secret(
-        self, proxy_id: UUID, fingerprint: str, secret: StoredPayload, *, fingerprint_key_id: str | None
-    ) -> bool:
+    async def proxy_matches(self, fingerprints: Sequence[str]) -> dict[str, tuple[UUID, str]]:
+        stmt = select(PROXIES.c.fingerprint, PROXIES.c.id, PROXIES.c.pool).where(
+            PROXIES.c.space_id == self.space.id, _any_of(PROXIES.c.fingerprint, list(fingerprints))
+        )
+        return {row.fingerprint: (row.id, row.pool) for row in await self.execute(stmt)}
+
+    async def set_proxy_secret(self, proxy_id: UUID, fingerprint: str, secret: dict[str, Any]) -> bool:
         await validate_proxy_change(self, proxy_id, {"credentials": True})
         result = await self.execute(
             update(PROXIES)
             .where(PROXIES.c.id == proxy_id, PROXIES.c.space_id == self.space.id)
             .values(
                 fingerprint=fingerprint,
-                fingerprint_key_id=fingerprint_key_id,
-                **_stored_payload_columns(secret),
+                payload=secret,
             )
-        )
-        return bool(result.rowcount)  # type: ignore[attr-defined]
-
-    async def set_proxy_fingerprint(self, proxy_id: UUID, fingerprint: str, key_id: str | None) -> bool:
-        taken = await self.proxy_by_fingerprint([fingerprint])
-        if taken is not None and taken != proxy_id:
-            return False
-        result = await self.execute(
-            update(PROXIES)
-            .where(PROXIES.c.id == proxy_id, PROXIES.c.space_id == self.space.id)
-            .values(fingerprint=fingerprint, fingerprint_key_id=key_id)
         )
         return bool(result.rowcount)  # type: ignore[attr-defined]
 
@@ -3378,19 +3937,25 @@ class PgTx(StoreTx):
         return _proxy_row(row) if row else None
 
     async def choose_proxy(
-        self, pool: str, max_identities: int | None, *, claim: bool, proxy_id: UUID | None = None
+        self,
+        pool: str,
+        max_identities: int | None,
+        *,
+        claim: bool,
+        proxy_id: UUID | None = None,
+        selection: ProxySelection | None = None,
     ) -> ProxyRow | None:
         group = await self.proxy_group(pool)
-        if claim and group is not None and group.capacity_accounting == "allocations":
+        managed = group is not None and group.capacity_accounting == "allocations"
+        if claim and managed:
             raise ValidationFailed("managed proxy requires allocator")
-        capacity = PROXIES.c.max_identities if max_identities is None else literal(max_identities)
-        alive = [
-            PROXIES.c.space_id == self.space.id,
-            PROXIES.c.pool == pool,
-            PROXIES.c.status == ProxyStatus.ALIVE,
-            PROXIES.c.enabled.is_(True),
-            PROXIES.c.bound_count + PROXIES.c.reserved_count + PROXIES.c.draining_count < capacity,
-        ]
+        if claim and selection is not None and selection.service_limit is not None:
+            if proxy_id is None:
+                raise ValidationFailed("claim с лимитом сервиса требует proxy_id")
+            await self.proxy_lock_rows([proxy_id])
+        load = PROXIES.c.bound_count + PROXIES.c.reserved_count + PROXIES.c.draining_count
+        alive = [free > 0 for free in self._proxy_free_terms(pool, max_identities, selection, managed, load)]
+        alive.extend(self._proxy_choice_conditions(pool, selection))
         if proxy_id is not None:
             alive.append(PROXIES.c.id == proxy_id)
         candidates = list(
@@ -3399,7 +3964,7 @@ class PgTx(StoreTx):
                     select(PROXIES.c.id)
                     .where(*alive)
                     .order_by(
-                        PROXIES.c.bound_count + PROXIES.c.reserved_count + PROXIES.c.draining_count,
+                        load,
                         PROXIES.c.error_score,
                         PROXIES.c.id,
                     )
@@ -3425,6 +3990,100 @@ class PgTx(StoreTx):
             if row is not None:
                 return _proxy_row(row)
         return None
+
+    async def proxy_free_slots(
+        self, pool: str, max_identities: int | None, *, selection: ProxySelection | None = None
+    ) -> int | None:
+        group = await self.proxy_group(pool)
+        managed = group is not None and group.capacity_accounting == "allocations"
+        load = PROXIES.c.bound_count + PROXIES.c.reserved_count + PROXIES.c.draining_count
+        terms = self._proxy_free_terms(pool, max_identities, selection, managed, load)
+        free = func.least(*terms) if len(terms) > 1 else terms[0]
+        row = (
+            await self.execute(
+                select(
+                    func.coalesce(func.sum(free), 0).label("free"),
+                    func.coalesce(func.bool_or(free >= _UNLIMITED_SLOTS), False).label("unlimited"),
+                ).where(*(term > 0 for term in terms), *self._proxy_choice_conditions(pool, selection))
+            )
+        ).one()
+        return None if row.unlimited else int(row.free)
+
+    def _proxy_choice_conditions(self, pool: str, selection: ProxySelection | None) -> list[Any]:
+        """Условия выбора прокси без ёмкости: группа, здоровье, включён, не отдыхает, фильтры."""
+        conditions: list[Any] = [
+            PROXIES.c.space_id == self.space.id,
+            PROXIES.c.pool == pool,
+            PROXIES.c.status == ProxyStatus.ALIVE,
+            PROXIES.c.enabled.is_(True),
+            or_(PROXIES.c.resting_until.is_(None), PROXIES.c.resting_until <= func.now()),
+        ]
+        if selection is not None:
+            for column, values in (
+                (PROXIES.c.kind, selection.kinds),
+                (PROXIES.c.country, selection.countries),
+                (PROXIES.c.scheme, selection.schemes),
+            ):
+                if values:
+                    conditions.append(column.in_(values))
+        return conditions
+
+    def _proxy_free_terms(
+        self,
+        pool: str,
+        max_identities: int | None,
+        selection: ProxySelection | None,
+        managed: bool,
+        load: ColumnElement[int],
+    ) -> list[ColumnElement[int]]:
+        """Свободные места по каждому действующему пределу; NULL у прокси без общего предела."""
+        service_limit = selection.service_limit if selection is not None else None
+        terms: list[ColumnElement[int]] = []
+        # В bindings прежний max_identities политики заменяет предел прокси. Новый лимит
+        # сервиса считается поверх обоих ограничений.
+        if max_identities is None or service_limit is not None:
+            terms.append(func.coalesce(PROXIES.c.max_identities - load, _UNLIMITED_SLOTS))
+        if max_identities is not None:
+            terms.append(literal(max_identities) - load)
+        if selection is not None and service_limit is not None:
+            occupied = PROXY_ALLOCATIONS if managed else BINDINGS
+            proxy_key = occupied.c.active_proxy_id if managed else occupied.c.proxy_id
+            service_load = (
+                select(func.count(func.distinct(occupied.c.identity_id)))
+                .select_from(occupied.join(IDENTITIES, IDENTITIES.c.id == occupied.c.identity_id))
+                .where(
+                    proxy_key == PROXIES.c.id,
+                    occupied.c.space_id == self.space.id,
+                    IDENTITIES.c.service == selection.service,
+                )
+                .correlate(PROXIES)
+                .scalar_subquery()
+            )
+            terms.append(literal(service_limit) - service_load)
+        return terms
+
+    async def proxy_down_bindings(self, service: str) -> list[ProxyDownBindingRow]:
+        stmt = (
+            select(
+                BINDINGS.c.identity_id,
+                BINDINGS.c.proxy_id,
+                PROXIES.c.down_since,
+                BINDINGS.c.allocation_id,
+            )
+            .select_from(
+                BINDINGS.join(PROXIES, PROXIES.c.id == BINDINGS.c.proxy_id).join(
+                    IDENTITIES, IDENTITIES.c.id == BINDINGS.c.identity_id
+                )
+            )
+            .where(
+                BINDINGS.c.space_id == self.space.id,
+                IDENTITIES.c.service == service,
+                PROXIES.c.enabled.is_(True),
+                PROXIES.c.status != ProxyStatus.ALIVE,
+            )
+            .order_by(BINDINGS.c.identity_id)
+        )
+        return [ProxyDownBindingRow(**row) for row in (await self.execute(stmt)).mappings()]
 
     async def bind_proxy(self, identity_id: UUID, proxy_id: UUID, previous: UUID | None) -> None:
         await require_legacy(self, proxy_id)
@@ -3476,7 +4135,10 @@ class PgTx(StoreTx):
                         PROXIES.c.space_id == self.space.id,
                         PROXIES.c.status == ProxyStatus.ALIVE,
                         PROXIES.c.enabled.is_(True),
-                        PROXIES.c.bound_count < PROXIES.c.max_identities,
+                        or_(
+                            PROXIES.c.max_identities.is_(None),
+                            PROXIES.c.bound_count < PROXIES.c.max_identities,
+                        ),
                     )
                     .values(bound_count=PROXIES.c.bound_count + 1)
                     .returning(*PROXIES.c)
@@ -3555,6 +4217,9 @@ class PgTx(StoreTx):
         status: str | None,
         capacity: str | None,
         enabled: bool | None = None,
+        kind: str | None = None,
+        country: str | None = None,
+        scheme: str | None = None,
     ) -> list[ProxyReadRow]:
         binding_counts = (
             select(BINDINGS.c.proxy_id, func.count().label("bound_count"))
@@ -3595,6 +4260,11 @@ class PgTx(StoreTx):
                 PROXIES.c.checked_at,
                 PROXIES.c.pinned_until,
                 PROXIES.c.pending_observation,
+                PROXIES.c.kind,
+                PROXIES.c.country,
+                PROXIES.c.country_source,
+                PROXIES.c.down_since,
+                PROXIES.c.resting_until,
                 PROXIES.c.max_identities,
                 bound.label("bound_count"),
                 PROXIES.c.reserved_count,
@@ -3623,8 +4293,14 @@ class PgTx(StoreTx):
             stmt = stmt.where(PROXIES.c.status == status)
         if enabled is not None:
             stmt = stmt.where(PROXIES.c.enabled.is_(enabled))
+        if country is not None:
+            stmt = stmt.where(PROXIES.c.country == country)
+        if kind is not None:
+            stmt = stmt.where(PROXIES.c.kind == kind)
+        if scheme is not None:
+            stmt = stmt.where(PROXIES.c.scheme == scheme)
         if capacity == "available":
-            stmt = stmt.where(occupied < PROXIES.c.max_identities)
+            stmt = stmt.where(or_(PROXIES.c.max_identities.is_(None), occupied < PROXIES.c.max_identities))
         elif capacity == "full":
             stmt = stmt.where(occupied >= PROXIES.c.max_identities)
         elif capacity == "unbound":
@@ -3700,6 +4376,11 @@ class PgTx(StoreTx):
                         PROXIES.c.checked_at,
                         PROXIES.c.pinned_until,
                         PROXIES.c.pending_observation,
+                        PROXIES.c.kind,
+                        PROXIES.c.country,
+                        PROXIES.c.country_source,
+                        PROXIES.c.down_since,
+                        PROXIES.c.resting_until,
                         PROXIES.c.max_identities,
                         bound.label("bound_count"),
                         PROXIES.c.reserved_count,
@@ -3763,7 +4444,12 @@ class PgTx(StoreTx):
                     func.count()
                     .filter(PROXIES.c.status.not_in(("alive", "quarantined", "dead")))
                     .label("other"),
-                    func.sum(PROXIES.c.max_identities).label("max_identities"),
+                    case(
+                        (
+                            func.count(PROXIES.c.max_identities) == func.count(),
+                            func.sum(PROXIES.c.max_identities),
+                        ),
+                    ).label("max_identities"),
                     func.sum(bound).label("bound_count"),
                     func.sum(PROXIES.c.reserved_count).label("reserved_count"),
                     func.sum(PROXIES.c.draining_count).label("draining_count"),
@@ -3946,7 +4632,7 @@ class PgTx(StoreTx):
         identity_id: UUID,
         kind: str,
         hint: str,
-        context: StoredPayload,
+        context: dict[str, Any],
         expires_at: datetime | None,
     ) -> bool:
         stmt = (
@@ -3958,7 +4644,7 @@ class PgTx(StoreTx):
                 kind=kind,
                 hint=hint,
                 expires_at=expires_at,
-                **_stored_payload_columns(context, "context_"),
+                context_payload=context,
             )
             .on_conflict_do_nothing()
         )
@@ -3997,10 +4683,7 @@ class PgTx(StoreTx):
     async def answer_challenge(
         self,
         challenge_id: UUID,
-        nonce: bytes | None = None,
-        ciphertext: bytes | None = None,
-        *,
-        plaintext: str | None = None,
+        answer: str,
     ) -> bool:
         result = await self.execute(
             update(CHALLENGES)
@@ -4010,9 +4693,7 @@ class PgTx(StoreTx):
                 CHALLENGES.c.resolved_at.is_(None),
             )
             .values(
-                answer_nonce=nonce,
-                answer_ciphertext=ciphertext,
-                answer_payload=plaintext,
+                answer_payload=answer,
                 answered_at=func.now(),
             )
         )
@@ -4022,8 +4703,8 @@ class PgTx(StoreTx):
         result = await self.execute(
             update(CHALLENGES)
             .where(CHALLENGES.c.id == challenge_id, CHALLENGES.c.resolved_at.is_(None))
-            # ответ (SMS-код, пароль 2FA) после закрытия не нужен: шифртекст не хранится (R2-F20)
-            .values(resolved_at=func.now(), answer_nonce=None, answer_ciphertext=None, answer_payload=None)
+            # ответ (SMS-код, пароль 2FA) после закрытия не нужен: значение стирается (R2-F20)
+            .values(resolved_at=func.now(), answer_payload=None)
         )
         return bool(result.rowcount)  # type: ignore[attr-defined]
 
@@ -4058,11 +4739,7 @@ class PgTx(StoreTx):
         )
         if row is None:
             return None
-        evidence = (
-            _stored_payload(row, "evidence_")
-            if (row["evidence_ciphertext"] is not None or row["evidence_payload"] is not None)
-            else None
-        )
+        evidence = row["evidence_payload"]
         return VerificationRow(
             attempts=row["attempts"],
             started_at=row["started_at"],
@@ -4075,11 +4752,11 @@ class PgTx(StoreTx):
         )
 
     async def save_verification(
-        self, identity_id: UUID, factor: str, values: dict[str, Any], evidence: StoredPayload | None = None
+        self, identity_id: UUID, factor: str, values: dict[str, Any], evidence: dict[str, Any] | None = None
     ) -> None:
         data = dict(values)
         if evidence is not None:
-            data |= _stored_payload_columns(evidence, "evidence_")
+            data["evidence_payload"] = evidence
         stmt = insert(VERIFICATIONS).values(
             identity_id=identity_id, factor=factor, space_id=self.space.id, **data
         )
@@ -4167,16 +4844,52 @@ class PgTx(StoreTx):
         )
         return [(str(row["tag"]), int(row["total"])) for row in rows.mappings()]
 
-    async def search_identities(
+    @staticmethod
+    def _search_live_lease(now: ColumnElement[datetime]) -> ColumnElement[bool]:
+        return (
+            select(literal(1))
+            .where(LEASES.c.identity_id == IDENTITIES.c.id, LEASES.c.expires_at > now)
+            .exists()
+        )
+
+    @staticmethod
+    def _search_active_override(now: ColumnElement[datetime]) -> ColumnElement[bool]:
+        return (
+            select(literal(1))
+            .where(
+                REGION_STATES.c.identity_id == IDENTITIES.c.id,
+                REGION_STATES.c.pinned_until.is_not(None),
+                REGION_STATES.c.pinned_until > now,
+            )
+            .exists()
+        )
+
+    @staticmethod
+    def _search_eligible(now: ColumnElement[datetime]) -> ColumnElement[bool]:
+        i = IDENTITIES.c
+        currently_available = or_(
+            i.availability == Availability.AVAILABLE,
+            and_(
+                i.availability.in_([Availability.PAUSED, Availability.COOLING]),
+                i.availability_until.is_not(None),
+                i.availability_until <= now,
+            ),
+        )
+        return and_(
+            i.lifecycle == Lifecycle.READY,
+            i.standing.in_(["good", "limited"]),
+            i.auth_state == AuthState.AUTHENTICATED,
+            currently_available,
+        )
+
+    def _search_conditions(
         self,
         flt: SearchFilter,
-        *,
-        limit: int,
-        after: tuple[Any, UUID] | None,
-        count_limit: int | None,
-    ) -> tuple[list[IdentityRow], int | None]:
-        i = IDENTITIES.c
-        conditions: list[Any] = [i.space_id == self.space.id]
+        now: ColumnElement[datetime],
+        facet_columns: ColumnCollection[str, ColumnElement[Any]] | None = None,
+    ) -> list[Any]:
+        i = IDENTITIES.c if facet_columns is None else facet_columns
+        conditions: list[Any] = []
         if flt.exact_id is not None:
             conditions.append(i.id == flt.exact_id)
         if flt.short_id is not None:
@@ -4186,6 +4899,8 @@ class PgTx(StoreTx):
             conditions.append(i.service.in_(sorted(flt.services)))
         for column, values in flt.regions.items():
             conditions.append(i[column].in_(sorted(values)))
+        if flt.account_status:
+            conditions.append(_account_status(i).in_(sorted(flt.account_status)))
         if flt.any_region:
             wanted = sorted(flt.any_region)
             conditions.append(
@@ -4195,33 +4910,27 @@ class PgTx(StoreTx):
             conditions.append(i.tags.contains(sorted(flt.tags)))
         for column, variants in flt.contains:
             conditions.append(or_(*(i[column].contains(v) for v in variants)))
+        if flt.profile_conditions is not None:
+            conditions.append(
+                or_(
+                    false(),
+                    *(
+                        and_(
+                            i.service == service,
+                            *(
+                                or_(*(_profile_condition(i.profile, variant) for variant in group))
+                                for group in groups
+                            ),
+                        )
+                        for service, groups in flt.profile_conditions.items()
+                    ),
+                )
+            )
         for term in flt.terms:
             escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             conditions.append(i.search_text.ilike(f"%{escaped}%", escape="\\"))
-        now = await self.now()
-        live_lease = (
-            select(literal(1))
-            .where(
-                LEASES.c.identity_id == i.id,
-                LEASES.c.expires_at > now,
-            )
-            .exists()
-        )
-        currently_available = or_(
-            i.availability == Availability.AVAILABLE,
-            and_(
-                i.availability.in_([Availability.PAUSED, Availability.COOLING]),
-                i.availability_until.is_not(None),
-                i.availability_until <= now,
-            ),
-        )
-        eligible = and_(
-            i.lifecycle == Lifecycle.READY,
-            i.standing.in_(["good", "limited"]),
-            i.auth_state == AuthState.AUTHENTICATED,
-            currently_available,
-        )
         if flt.leased is not None:
+            live_lease = self._search_live_lease(now) if facet_columns is None else facet_columns.live_lease
             conditions.append(live_lease if flt.leased else ~live_lease)
         if flt.attention is not None:
             open_challenge = (
@@ -4236,16 +4945,11 @@ class PgTx(StoreTx):
             )
             conditions.append(attention if flt.attention else ~attention)
         if flt.eligible is not None:
+            eligible = self._search_eligible(now)
             conditions.append(eligible if flt.eligible else ~eligible)
         if flt.has_override is not None:
             override = (
-                select(literal(1))
-                .where(
-                    REGION_STATES.c.identity_id == i.id,
-                    REGION_STATES.c.pinned_until.is_not(None),
-                    REGION_STATES.c.pinned_until > now,
-                )
-                .exists()
+                self._search_active_override(now) if facet_columns is None else facet_columns.active_override
             )
             conditions.append(override if flt.has_override else ~override)
         if flt.requirement is not None:
@@ -4285,6 +4989,36 @@ class PgTx(StoreTx):
                 .exists()
             )
             conditions.append(proxy_match)
+        if flt.has_proxy is not None or flt.proxy_status:
+            assigned = (
+                select(literal(1)).where(BINDINGS.c.identity_id == i.id).exists()
+                if facet_columns is None
+                else facet_columns.proxy_status.is_not(None)
+            )
+            if flt.proxy_status:
+                statuses = sorted(flt.proxy_status)
+                status_match = (
+                    select(literal(1))
+                    .select_from(BINDINGS.join(PROXIES, BINDINGS.c.proxy_id == PROXIES.c.id))
+                    .where(BINDINGS.c.identity_id == i.id, PROXIES.c.status.in_(statuses))
+                    .exists()
+                    if facet_columns is None
+                    else facet_columns.proxy_status.in_(statuses)
+                )
+                conditions.append(or_(~assigned, status_match) if flt.has_proxy is False else status_match)
+            else:
+                conditions.append(assigned if flt.has_proxy else ~assigned)
+        if flt.proxy_country:
+            country = (
+                select(PROXIES.c.country)
+                .select_from(BINDINGS.join(PROXIES, BINDINGS.c.proxy_id == PROXIES.c.id))
+                .where(BINDINGS.c.identity_id == i.id)
+                .correlate(IDENTITIES)
+                .scalar_subquery()
+                if facet_columns is None
+                else facet_columns.proxy_country
+            )
+            conditions.append(func.coalesce(country, "none").in_(sorted(flt.proxy_country)))
         if flt.linked is not None:
             linked = (
                 select(literal(1))
@@ -4309,6 +5043,49 @@ class PgTx(StoreTx):
                 .exists()
             )
             conditions.append(waiting if flt.credential_unverified else ~waiting)
+        if flt.credentials_rejected is not None:
+            # Приоритет состояний совпадает с domain.credentials.access_state.
+            rejected = (
+                select(literal(1))
+                .where(
+                    CREDENTIALS.c.identity_id == i.id,
+                    CREDENTIALS.c.space_id == self.space.id,
+                    CREDENTIALS.c.lifecycle.not_in(("disabled", "revoked", "invalidated")),
+                    or_(CREDENTIALS.c.expires_at.is_(None), CREDENTIALS.c.expires_at > now),
+                    CREDENTIALS.c.last_rejected_at.is_not(None),
+                )
+                .exists()
+            )
+            conditions.append(rejected if flt.credentials_rejected else ~rejected)
+        if flt.verified:
+            credential_verified = (
+                select(func.max(CREDENTIALS.c.last_verified_at))
+                .where(
+                    CREDENTIALS.c.identity_id == i.id,
+                    CREDENTIALS.c.space_id == self.space.id,
+                    CREDENTIALS.c.lifecycle != "revoked",
+                )
+                .scalar_subquery()
+            )
+            session_verified = (
+                select(func.max(SESSIONS.c.last_verified_at))
+                .where(
+                    SESSIONS.c.identity_id == i.id,
+                    SESSIONS.c.space_id == self.space.id,
+                    SESSIONS.c.status != SessionStatus.REVOKED,
+                )
+                .scalar_subquery()
+            )
+            latest = func.greatest(credential_verified, session_verified)
+            day = now - func.make_interval(0, 0, 0, 0, 24, type_=Interval())
+            week = now - func.make_interval(0, 0, 0, 0, 168, type_=Interval())
+            buckets = {
+                "day": latest >= day,
+                "week": and_(latest < day, latest >= week),
+                "older": latest < week,
+                "never": latest.is_(None),
+            }
+            conditions.append(or_(*(buckets[value] for value in sorted(flt.verified))))
         if flt.session_unverified is not None:
             pending = (
                 select(literal(1))
@@ -4368,6 +5145,205 @@ class PgTx(StoreTx):
                     REGION_STATES.c.changed_at < flt.standing_changed_to
                 )
             conditions.append(standing_changed.exists())
+        if flt.auth_lost_from is not None or flt.auth_lost_to is not None:
+            auth_changed = select(literal(1)).where(
+                REGION_STATES.c.identity_id == i.id,
+                REGION_STATES.c.region == "auth",
+                REGION_STATES.c.key == "default",
+            )
+            if flt.auth_lost_from is not None:
+                auth_changed = auth_changed.where(REGION_STATES.c.changed_at >= flt.auth_lost_from)
+            if flt.auth_lost_to is not None:
+                auth_changed = auth_changed.where(REGION_STATES.c.changed_at < flt.auth_lost_to)
+            conditions.extend((i.auth_state != AuthState.AUTHENTICATED, auth_changed.exists()))
+        return conditions
+
+    def _account_facets_statement(self, facets: FacetFilters) -> Select[Any]:
+        now = func.now()
+        i = IDENTITIES.c
+        in_space = i.space_id == self.space.id
+        common = self._search_conditions(facets.common, now)
+        if not facets.choices:
+            return (
+                select(func.count().label("account_total")).select_from(IDENTITIES).where(in_space, *common)
+            )
+
+        by_country = "proxy_country" in facets.choices
+        accounts = select(*(i[column] for column in REGION_COLUMNS.values())).where(in_space, *common)
+        if "proxy" in facets.choices or by_country:
+            # PK привязки — identity_id, а внешний ключ гарантирует наличие прокси.
+            bound_proxies = BINDINGS.join(PROXIES, BINDINGS.c.proxy_id == PROXIES.c.id)
+            accounts = accounts.select_from(
+                IDENTITIES.outerjoin(bound_proxies, i.id == BINDINGS.c.identity_id)
+            )
+            if "proxy" in facets.choices:
+                accounts = accounts.add_columns(PROXIES.c.status.label("proxy_status"))
+            if by_country:
+                accounts = accounts.add_columns(PROXIES.c.country.label("proxy_country"))
+        if "leased" in facets.choices:
+            accounts = accounts.add_columns(self._search_live_lease(now).label("live_lease"))
+        if "has_override" in facets.choices:
+            accounts = accounts.add_columns(self._search_active_override(now).label("active_override"))
+        if "leased" in facets.choices or "has_override" in facets.choices:
+            # OFFSET 0 мешает PostgreSQL подставить EXISTS обратно в каждый FILTER агрегата.
+            accounts = accounts.offset(0)
+        rows = accounts.subquery("facet_accounts")
+
+        selected = {name: self._search_conditions(flt, now, rows.c) for name, flt in facets.selected.items()}
+        total_conditions = [condition for group in selected.values() for condition in group]
+        total = func.count().filter(*total_conditions) if total_conditions else func.count()
+        counts = [total.label("account_total")]
+        for name, choices in facets.choices.items():
+            others = [condition for block, group in selected.items() if block != name for condition in group]
+            if name == "proxy_country":
+                country_count = func.count().filter(*others) if others else func.count()
+                continue
+            for value, flt in choices.items():
+                counts.append(
+                    func.count()
+                    .filter(*others, *self._search_conditions(flt, now, rows.c))
+                    .label(f"{name}_{value}")
+                )
+        statement = select().add_columns(*counts).select_from(rows)
+        if not by_country:
+            return statement
+        grouped = (
+            statement.add_columns(rows.c.proxy_country, country_count.label("country_count"))
+            .group_by(rows.c.proxy_country)
+            .subquery("facet_countries")
+        )
+        countries = (
+            select(func.array_agg(PROXIES.c.country.distinct()))
+            .where(PROXIES.c.space_id == self.space.id, PROXIES.c.country.is_not(None))
+            .scalar_subquery()
+        )
+        return select(
+            *(func.coalesce(func.sum(grouped.c[count.name]), 0).label(count.name) for count in counts),
+            countries.label("space_proxy_countries"),
+            func.jsonb_object_agg(
+                func.coalesce(grouped.c.proxy_country, "none"), grouped.c.country_count
+            ).label("proxy_country_counts"),
+        )
+
+    async def aggregate_fields(self, service: str, flt: SearchFilter, spec: AggregateSpec) -> FieldAggregate:
+        i = IDENTITIES.c
+        source: FromClause = IDENTITIES
+        documents = {}
+        for index, namespace in enumerate(spec.namespaces):
+            data = DATA.alias(f"aggregate_data_{index}")
+            source = source.outerjoin(
+                data,
+                and_(
+                    data.c.identity_id == i.id, data.c.space_id == i.space_id, data.c.namespace == namespace
+                ),
+            )
+            documents[namespace] = data.c.data
+
+        def raw_field(field: FieldInfo) -> Any:
+            document = documents[field.namespace] if field.namespace is not None else i[field.source]
+            return document[field.path]
+
+        group_by = spec.group_by
+        if isinstance(group_by, FieldInfo):
+            key = _aggregate_group_expression(raw_field(group_by), group_by)
+        elif group_by is not None:
+            key = i[SYSTEM_GROUP_COLUMNS[group_by]].collate("C")
+        else:
+            key = literal(None, Integer)
+
+        columns = [key.label("group_key")]
+        for index, (field, action) in enumerate(spec.measures):
+            raw = raw_field(field)
+            columns.append(
+                (raw.astext if action == "count" else _typed_json_scalar(raw, field.kind)).label(
+                    f"value_{index}"
+                )
+            )
+            if action != "count":
+                columns.append(raw.astext.is_not(None).label(f"present_{index}"))
+        accounts = (
+            select(*columns)
+            .select_from(source)
+            .where(
+                i.space_id == self.space.id, i.service == service, *self._search_conditions(flt, func.now())
+            )
+            .subquery()
+        )
+        rows = accounts
+        if group_by is not None:
+            sizes = select(
+                *accounts.c, func.count().over(partition_by=accounts.c.group_key).label("group_size")
+            ).subquery()
+            # Пустая группа получает место в пределах лимита, если она присутствует.
+            ranked = select(
+                *sizes.c,
+                func.dense_rank()
+                .over(order_by=(sizes.c.group_key.is_not(None), sizes.c.group_size.desc(), sizes.c.group_key))
+                .label("group_rank"),
+            ).subquery()
+            other = ranked.c.group_rank > GROUP_LIMIT
+            rows = select(
+                *(col for col in ranked.c if col.key != "group_key"),
+                case((~other, ranked.c.group_key)).label("group_key"),
+                other.label("other"),
+            ).subquery()
+
+        counts = func.count().label("accounts")
+        summary = [counts]
+        for index, (_, action) in enumerate(spec.measures):
+            value = rows.c[f"value_{index}"]
+            present = func.count(value)
+            result = (
+                present if action == "count" else getattr(func, "sum" if action == "avg" else action)(value)
+            )
+            summary.extend(
+                (
+                    result.label(f"value_{index}"),
+                    present.label(f"with_value_{index}"),
+                    (
+                        func.count().filter(rows.c[f"present_{index}"], value.is_(None))
+                        if action != "count"
+                        else literal(0)
+                    ).label(f"invalid_{index}"),
+                )
+            )
+
+        stmt = select(*summary).select_from(rows)
+        if group_by is not None:
+            keys = (rows.c.group_key, rows.c.other)
+            is_total = func.grouping(*keys).label("is_total")
+            stmt = (
+                stmt.add_columns(*keys, is_total)
+                .group_by(func.grouping_sets(tuple_(*keys), tuple_()))
+                .order_by(is_total.desc(), rows.c.other, counts.desc(), rows.c.group_key.nulls_last())
+            )
+        groups = [
+            AggregateGroup(
+                key=spec.group_key(row.get("group_key")),
+                accounts=row["accounts"],
+                measures=tuple(
+                    measure_result(
+                        action, row[f"value_{index}"], row[f"with_value_{index}"], row[f"invalid_{index}"]
+                    )
+                    for index, (_, action) in enumerate(spec.measures)
+                ),
+                other=bool(row.get("other")),
+            )
+            for row in (await self.execute(stmt)).mappings()
+        ]
+        return FieldAggregate(groups[0], tuple(groups[1:]))
+
+    async def search_identities(
+        self,
+        flt: SearchFilter,
+        *,
+        limit: int,
+        after: tuple[Any, UUID] | None,
+        count_limit: int | Literal["exact"] | None,
+    ) -> tuple[list[IdentityRow], int | None]:
+        i = IDENTITIES.c
+        now = literal(await self.now(), type_=DateTime(timezone=True))
+        conditions = [i.space_id == self.space.id, *self._search_conditions(flt, now)]
         # строки сравниваются по кодам символов (COLLATE "C"): порядок не зависит от локали базы
         # и совпадает с MemoryStore (R2-P16)
         direct_sort = {
@@ -4380,12 +5356,12 @@ class PgTx(StoreTx):
             "service": i.service.collate("C"),
             "standing": i.standing.collate("C"),
         }
-        if flt.sort_by.startswith("profile:"):
-            sort_expr = i.profile[flt.sort_by.partition(":")[2]].astext.collate("C")
+        if flt.profile_sort is not None:
+            sort_expr = _profile_sort_expression(i.profile, i.service, flt.profile_sort)
         elif flt.sort_by == "eligible":
-            sort_expr = case((eligible, 1), else_=0)
+            sort_expr = case((self._search_eligible(now), 1), else_=0)
         elif flt.sort_by == "leased":
-            sort_expr = case((live_lease, 1), else_=0)
+            sort_expr = case((self._search_live_lease(now), 1), else_=0)
         elif flt.sort_by == "last_leased_at":
             sort_expr = (
                 select(func.max(HISTORY.c.acquired_at)).where(HISTORY.c.identity_id == i.id).scalar_subquery()
@@ -4434,13 +5410,20 @@ class PgTx(StoreTx):
         else:
             ordering = sort_expr.desc() if flt.sort_desc else sort_expr.asc()
         page = page.order_by(ordering, i.id.desc()).limit(limit)
+        if flt.profile_sort is not None:
+            page = page.add_columns(sort_expr.label("profile_sort_value"))
         rows = [
-            IdentityRow(**{f: r[f] for f in IDENTITY_FIELDS}) for r in (await self.execute(page)).mappings()
+            IdentityRow(**{f: r[f] for f in IDENTITY_FIELDS}, profile_sort_value=r.get("profile_sort_value"))
+            for r in (await self.execute(page)).mappings()
         ]
         total = None
         if count_limit is not None:
-            capped = select(i.id).where(*conditions).limit(count_limit + 1).subquery()
-            total = int((await self.execute(select(func.count()).select_from(capped))).scalar_one())
+            matching = select(i.id).where(*conditions)
+            if isinstance(count_limit, int):
+                matching = matching.limit(count_limit + 1)
+            total = int(
+                (await self.execute(select(func.count()).select_from(matching.subquery()))).scalar_one()
+            )
         return rows, total
 
     # --------------------------------------------------------- логи аренды
@@ -4448,6 +5431,37 @@ class PgTx(StoreTx):
     async def insert_lease_logs(self, rows: Sequence[dict[str, Any]]) -> None:
         if rows:
             await self.execute(insert(LEASE_LOGS).values([{**r, "space_id": self.space.id} for r in rows]))
+
+    async def lease_log_page(
+        self,
+        lease_id: UUID,
+        *,
+        limit: int,
+        after: int | None,
+        min_level: int | None,
+        since: datetime | None,
+        until: datetime | None,
+    ) -> list[LeaseLogRow]:
+        # индекс ix_ih_lease_logs_lease (lease_id, id) даёт и отбор, и порядок
+        stmt = select(
+            LEASE_LOGS.c.id,
+            LEASE_LOGS.c.lease_id,
+            LEASE_LOGS.c.identity_id,
+            LEASE_LOGS.c.ts,
+            LEASE_LOGS.c.level,
+            LEASE_LOGS.c.message,
+            LEASE_LOGS.c.fields,
+        ).where(LEASE_LOGS.c.lease_id == lease_id, LEASE_LOGS.c.space_id == self.space.id)
+        if after is not None:
+            stmt = stmt.where(LEASE_LOGS.c.id > after)
+        if min_level is not None:
+            stmt = stmt.where(LEASE_LOGS.c.level >= min_level)
+        if since is not None:
+            stmt = stmt.where(LEASE_LOGS.c.ts >= since)
+        if until is not None:
+            stmt = stmt.where(LEASE_LOGS.c.ts < until)
+        rows = (await self.execute(stmt.order_by(LEASE_LOGS.c.id).limit(limit))).mappings()
+        return [LeaseLogRow(**{**row, "fields": dict(row["fields"] or {})}) for row in rows]
 
     # --------------------------------------------------------- read-модели
 
@@ -4991,6 +6005,59 @@ class PgTx(StoreTx):
         ).mappings()
         return [self._lease_read_row(row) for row in rows]
 
+    async def lease_pool_rows(self, since: datetime) -> list[LeasePoolRow]:
+        stmt = (
+            select(
+                HISTORY.c.pool,
+                IDENTITIES.c.service,
+                func.count().filter(HISTORY.c.released_at.is_(None)).label("active"),
+                func.count().filter(HISTORY.c.acquired_at >= since).label("acquired"),
+                func.max(HISTORY.c.acquired_at).label("last_acquired_at"),
+            )
+            .select_from(
+                HISTORY.join(
+                    IDENTITIES,
+                    and_(
+                        IDENTITIES.c.id == HISTORY.c.identity_id,
+                        IDENTITIES.c.space_id == HISTORY.c.space_id,
+                    ),
+                )
+            )
+            .where(
+                HISTORY.c.space_id == self.space.id,
+                or_(
+                    HISTORY.c.acquired_at >= since,
+                    HISTORY.c.released_at.is_(None),
+                    HISTORY.c.released_at >= since,
+                ),
+            )
+            .group_by(HISTORY.c.pool, IDENTITIES.c.service)
+            .order_by(HISTORY.c.pool.collate("C"), IDENTITIES.c.service.collate("C"))
+        )
+        rows = (await self.execute(stmt)).mappings()
+        return [LeasePoolRow(**row) for row in rows]
+
+    async def update_space(self, *, title: str | None, timezone: str | None) -> tuple[SpaceRef, SpaceRef]:
+        columns = (SPACES.c.id, SPACES.c.slug, SPACES.c.title, SPACES.c.timezone)
+        locked = (
+            await self.execute(select(*columns).where(SPACES.c.id == self.space.id).with_for_update())
+        ).one_or_none()
+        if locked is None:
+            raise NotFound("space", self.space.slug)
+        before = SpaceRef(locked.id, locked.slug, locked.title, locked.timezone)
+        after = replace(
+            before,
+            title=before.title if title is None else title,
+            timezone=before.timezone if timezone is None else timezone,
+        )
+        if after != before:
+            await self.execute(
+                update(SPACES)
+                .where(SPACES.c.id == self.space.id)
+                .values(title=after.title, timezone=after.timezone)
+            )
+        return before, after
+
     async def identities_page(self, service: str, after: UUID | None, limit: int) -> list[IdentityRow]:
         stmt = select(IDENTITIES).where(
             IDENTITIES.c.space_id == self.space.id, IDENTITIES.c.service == service
@@ -5012,7 +6079,7 @@ class PgTx(StoreTx):
             "filter": row.filter,
             "min_severity": row.min_severity,
             "ordered": row.ordered,
-            **_stored_payload_columns(row.secret),
+            "payload": row.secret,
         }
         stored = (
             (await self.execute(insert(WEBHOOK_ENDPOINTS).values(**values).returning(WEBHOOK_ENDPOINTS)))
@@ -5036,14 +6103,14 @@ class PgTx(StoreTx):
         )
         return _webhook_endpoint_row(row, self.space.slug) if row else None
 
-    async def update_webhook_secret(self, endpoint_id: UUID, secret: StoredPayload) -> bool:
+    async def update_webhook_secret(self, endpoint_id: UUID, secret: dict[str, Any]) -> bool:
         result = await self.execute(
             update(WEBHOOK_ENDPOINTS)
             .where(
                 WEBHOOK_ENDPOINTS.c.id == endpoint_id,
                 WEBHOOK_ENDPOINTS.c.space_id == self.space.id,
             )
-            .values(**_stored_payload_columns(secret))
+            .values(payload=secret)
         )
         return bool(result.rowcount)  # type: ignore[attr-defined]
 
@@ -5229,7 +6296,7 @@ class PgTx(StoreTx):
                         kind="telegram",
                         title=row.title,
                         config=row.config,
-                        **_stored_payload_columns(row.secret),
+                        payload=row.secret,
                     )
                     .returning(NOTIFICATION_CHANNELS)
                 )
@@ -5267,15 +6334,15 @@ class PgTx(StoreTx):
         return NotificationChannelSecretRow(
             id=row["id"],
             config=dict(row["config"]),
-            secret=_stored_payload(row),
+            secret=row["payload"],
         )
 
     async def update_notification_channel(
-        self, channel_id: UUID, values: dict[str, Any], secret: StoredPayload | None
+        self, channel_id: UUID, values: dict[str, Any], secret: dict[str, Any] | None
     ) -> bool:
         changes = dict(values)
         if secret is not None:
-            changes.update(_stored_payload_columns(secret))
+            changes["payload"] = secret
         if not changes:
             return await self._notification_channel_exists(channel_id)
         result = await self.execute(
@@ -5479,7 +6546,7 @@ class PgTx(StoreTx):
                             "run_id": run.id,
                             "position": item.position,
                             "space_id": self.space.id,
-                            **_stored_payload_columns(item.payload),
+                            "payload": item.payload,
                         }
                         for item in items
                     ]
@@ -5569,10 +6636,6 @@ class PgTx(StoreTx):
                     IMPORT_ITEMS.c.run_id,
                     IMPORT_ITEMS.c.position,
                     IMPORT_ITEMS.c.claim_token,
-                    IMPORT_ITEMS.c.key_id,
-                    IMPORT_ITEMS.c.wrapped_dek,
-                    IMPORT_ITEMS.c.nonce,
-                    IMPORT_ITEMS.c.ciphertext,
                     IMPORT_ITEMS.c.payload,
                 )
             )
@@ -5587,7 +6650,7 @@ class PgTx(StoreTx):
                 run_id=row.run_id,
                 position=row.position,
                 claim_token=row.claim_token,
-                payload=_stored_payload(row._mapping),
+                payload=row._mapping["payload"],
             )
             for row in sorted(rows, key=lambda item: item.position)
         ]
@@ -5672,18 +6735,7 @@ class PgTx(StoreTx):
         if run.cancel_requested_at is not None and remaining_running == 0:
             terminal = "cancelled"
         elif remaining_open == 0:
-            unreadable = (
-                await self.execute(
-                    select(func.count())
-                    .select_from(IMPORT_ITEMS)
-                    .where(
-                        IMPORT_ITEMS.c.run_id == run_id,
-                        IMPORT_ITEMS.c.error_code == UNREADABLE_IMPORT_ITEM,
-                    )
-                )
-            ).scalar_one()
-            # нерасшифрованные записи — не «успех»: прогон failed, сами записи остаются (R2-S09)
-            terminal = "failed" if unreadable else "succeeded"
+            terminal = "succeeded"
         values: dict[str, Any] = {
             "processed": IMPORT_RUNS.c.processed + accepted,
             "created": IMPORT_RUNS.c.created + counts["created"],
@@ -5698,8 +6750,6 @@ class PgTx(StoreTx):
         await self.execute(update(IMPORT_RUNS).where(IMPORT_RUNS.c.id == run_id).values(**values))
         if terminal is not None:
             finished = delete(IMPORT_ITEMS).where(IMPORT_ITEMS.c.run_id == run_id)
-            if terminal == "failed":
-                finished = finished.where(IMPORT_ITEMS.c.error_code.is_distinct_from(UNREADABLE_IMPORT_ITEM))
             await self.execute(finished)
         return await self.get_import_run(run_id)
 
@@ -6252,6 +7302,12 @@ def _blocked_by_earlier_delivery(d: Any, ep: Any) -> Any:
     )
 
 
+def _service_view_row(row: Any) -> ServiceViewRow:
+    return ServiceViewRow(
+        row["service"], row["owner"], row["config"], row["revision"], row["updated_by"], row["updated_at"]
+    )
+
+
 def _webhook_endpoint_row(row: Any, space_slug: str) -> WebhookEndpointRow:
     return WebhookEndpointRow(
         id=row["id"],
@@ -6266,7 +7322,7 @@ def _webhook_endpoint_row(row: Any, space_slug: str) -> WebhookEndpointRow:
         disabled_reason=row["disabled_reason"],
         failure_streak=row["failure_streak"],
         created_at=row["created_at"],
-        secret=_stored_payload(row),
+        secret=row["payload"],
         ordered=bool(row["ordered"]),
     )
 
@@ -6321,9 +7377,7 @@ def _challenge_row(row: Any) -> ChallengeRow:
         identity_id=row["identity_id"],
         kind=row["kind"],
         hint=row["hint"],
-        context=_stored_payload(row, "context_"),
-        answer_nonce=row["answer_nonce"],
-        answer_ciphertext=row["answer_ciphertext"],
+        context=row["context_payload"],
         answer_payload=row["answer_payload"],
         created_at=row["created_at"],
         expires_at=row["expires_at"],
@@ -6348,9 +7402,15 @@ def _proxy_allocation_row(row: Any) -> ProxyAllocationRow:
     return ProxyAllocationRow(**{field.name: row[field.name] for field in fields(ProxyAllocationRow)})
 
 
+def _proxy_group_row(row: Any) -> ProxyGroupRow:
+    return ProxyGroupRow(
+        **(dict(row) | {"access": tuple(row["access"]) if row["access"] is not None else None})
+    )
+
+
 def _proxy_row(row: Any) -> ProxyRow:
     values = {f: row[f] for f in PROXY_FIELDS if f != "secret"}
-    return ProxyRow(**values, secret=_stored_payload(row))
+    return ProxyRow(**values, secret=row["payload"])
 
 
 def _counter_values(counters: LeaseCounters) -> dict[str, Any]:
@@ -6492,7 +7552,7 @@ _BUSY_SQLSTATES = frozenset(
 def _translate(exc: DBAPIError) -> IdentityHubError:
     """Ошибка драйвера → ошибка библиотеки без SQL и параметров (S-8, R2-S03).
 
-    Текст `DBAPIError` содержит `[parameters: ...]`: среди них `token` аренды и шифртексты.
+    Текст `DBAPIError` содержит `[parameters: ...]`: среди них `token` аренды и значения доступов.
     """
     sqlstate = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
     sqlstate = str(sqlstate) if sqlstate else None
@@ -6524,6 +7584,46 @@ class PgStore(Store):
                 yield session
         except DBAPIError as exc:  # ошибка вне отдельного запроса: connect, commit, savepoint
             raise _translate(exc) from None
+
+    async def account_facet_counts(
+        self,
+        space: SpaceRef,
+        facets: FacetFilters,
+        *,
+        timeout_ms: int,
+    ) -> tuple[int, dict[str, dict[str, int]] | None]:
+        row = await self._read_account_facet_counts(space, facets, timeout_ms)
+        if row is not None:
+            counts = {
+                name: {value: int(row[f"{name}_{value}"]) for value in choices}
+                for name, choices in facets.choices.items()
+            }
+            if "proxy_country" in counts:
+                countries = facets.proxy_country_keys.union(row["space_proxy_countries"] or ())
+                counts["proxy_country"] = dict.fromkeys(countries, 0) | (row["proxy_country_counts"] or {})
+            return int(row["account_total"]), counts
+        if facets.choices:
+            # После отмены запроса транзакция прервана. Повторяем только total в новой транзакции.
+            row = await self._read_account_facet_counts(
+                space, FacetFilters.split(facets.full, ()), timeout_ms
+            )
+        return (int(row["account_total"]) if row is not None else 0), None
+
+    async def _read_account_facet_counts(
+        self, space: SpaceRef, facets: FacetFilters, timeout_ms: int
+    ) -> RowMapping | None:
+        try:
+            async with self._own() as session:
+                await _execute(session, text("SET TRANSACTION READ ONLY"))
+                await _execute(session, text(f"SET LOCAL statement_timeout = {int(timeout_ms)}"))
+                await _execute(session, text("SET LOCAL jit = off"))
+                await self._bind(session, space)
+                tx = PgTx(self, session, space)
+                return (await tx.execute(tx._account_facets_statement(facets))).mappings().one()
+        except DatabaseBusy as exc:
+            if exc.sqlstate != "57014":
+                raise
+            return None
 
     @asynccontextmanager
     async def transaction(
@@ -6736,7 +7836,9 @@ class PgStore(Store):
                 record = (
                     await _execute(
                         session,
-                        select(ServiceRecord).where(ServiceRecord.idempotency_key == idempotency_key),
+                        select(ServiceRecord)
+                        .where(ServiceRecord.idempotency_key == idempotency_key)
+                        .with_for_update(),
                         execution_options=self.options,
                     )
                 ).scalar_one_or_none()
@@ -6750,6 +7852,18 @@ class PgStore(Store):
                 ).scalar_one_or_none()
             if record is None or record.origin != "runtime":
                 raise AlreadyExists("service", definition.name)
+            if (
+                idempotency_key is not None
+                and record.idempotency_key == idempotency_key
+                and record.idempotency_fingerprint is None
+            ):
+                await _execute(
+                    session,
+                    update(ServiceRecord)
+                    .where(ServiceRecord.name == record.name)
+                    .values(idempotency_fingerprint=fingerprint),
+                    execution_options=self.options,
+                )
             return self._runtime_service_row(record), False
 
     async def get_service_definition(self, name: str) -> RuntimeServiceRow | None:
@@ -6764,6 +7878,44 @@ class PgStore(Store):
                 )
             ).scalar_one_or_none()
         return self._runtime_service_row(record) if record is not None else None
+
+    async def get_service_view(self, service: str, owner: str | None) -> ServiceViewRow | None:
+        table = SERVICE_VIEWS
+        stmt = select(table).where(table.c.service == service, table.c.owner.is_not_distinct_from(owner))
+        async with self.sessionmaker() as session:
+            row = (await _execute(session, stmt, execution_options=self.options)).mappings().one_or_none()
+        return _service_view_row(row) if row is not None else None
+
+    async def put_service_view(
+        self, service: str, owner: str | None, config: dict[str, Any], *, expected_revision: int, actor: str
+    ) -> ServiceViewRow:
+        table = SERVICE_VIEWS
+        values = dict(config=config, revision=expected_revision + 1, updated_by=actor, updated_at=func.now())
+        async with self._own() as session:
+            exists = select(ServiceRecord.name).where(ServiceRecord.name == service)
+            if (await _execute(session, exists, execution_options=self.options)).scalar_one_or_none() is None:
+                raise NotFound("service", service)
+            if expected_revision == 0:
+                stmt: Any = (
+                    insert(table)
+                    .values(id=new_id(), service=service, owner=owner, **values)
+                    .on_conflict_do_nothing()
+                )
+            else:
+                stmt = (
+                    update(table)
+                    .where(
+                        table.c.service == service,
+                        table.c.owner.is_not_distinct_from(owner),
+                        table.c.revision == expected_revision,
+                    )
+                    .values(**values)
+                )
+            result = await _execute(session, stmt.returning(table), execution_options=self.options)
+            row = result.mappings().one_or_none()
+        if row is None:
+            raise ConcurrentModification("service_view", service if owner is None else f"{service}:{owner}")
+        return _service_view_row(row)
 
     async def list_service_definitions(
         self, *, template: str | None = None, enabled: bool | None = None
@@ -7420,10 +8572,6 @@ class PgStore(Store):
                         d.attempt.label("delivery_attempt"),
                         ep.id.label("endpoint_id"),
                         ep.url.label("endpoint_url"),
-                        ep.key_id,
-                        ep.wrapped_dek,
-                        ep.nonce,
-                        ep.ciphertext,
                         ep.payload,
                     )
                     .select_from(WEBHOOK_DELIVERIES)
@@ -7441,7 +8589,7 @@ class PgStore(Store):
                     attempt=row["delivery_attempt"],
                     endpoint_id=row["endpoint_id"],
                     url=row["endpoint_url"],
-                    secret=_stored_payload(row),
+                    secret=row["payload"],
                     event=_event(row),
                 )
                 for row in rows
@@ -7581,10 +8729,6 @@ class PgStore(Store):
                         NOTIFICATION_RULES,
                         SPACES.c.slug.label("space_slug"),
                         c.config.label("channel_config"),
-                        c.key_id,
-                        c.wrapped_dek,
-                        c.nonce,
-                        c.ciphertext,
                         c.payload,
                     )
                     .join(NOTIFICATION_CHANNELS, c.id == r.channel_id)
@@ -7598,7 +8742,7 @@ class PgStore(Store):
                     rule=_notification_rule_row(row),
                     space_slug=row["space_slug"],
                     channel_config=dict(row["channel_config"]),
-                    channel_secret=_stored_payload(row),
+                    channel_secret=row["payload"],
                 )
                 for row in rows
             ]
@@ -7693,10 +8837,6 @@ class PgStore(Store):
                             n.event_ids,
                             r.template,
                             c.config.label("channel_config"),
-                            c.key_id,
-                            c.wrapped_dek,
-                            c.nonce,
-                            c.ciphertext,
                             c.payload,
                         )
                         .join(NOTIFICATION_RULES, r.id == n.rule_id)
@@ -7726,7 +8866,7 @@ class PgStore(Store):
                     channel_id=row["channel_id"],
                     template=row["template"],
                     channel_config=dict(row["channel_config"]),
-                    channel_secret=_stored_payload(row),
+                    channel_secret=row["payload"],
                     events=tuple(events[event_id] for event_id in row["event_ids"] if event_id in events),
                 )
                 for row in rows
@@ -7864,9 +9004,43 @@ class PgStore(Store):
             if name in names:
                 table, conditions = build()
                 counts[name] = await self._delete_batches(table, conditions, batch_size)
-        if names & {"lease_history", "events"}:
+        if names & {"lease_history", "events", "field_changes", "field_hours", "field_samples"}:
             # по пространствам: условие ложится на индексы (space_id, released_at) и (space_id, occurred_at)
             spaces = [space.id for space in await self.maintenance_spaces()]
+            # итоги часов и строки срезов уходят каскадом вместе с покрытием; ключи покрытия
+            # начинаются с space_id
+            for name, table, moment in (
+                ("field_hours", FIELD_HOUR_COVERAGE, FIELD_HOUR_COVERAGE.c.hour),
+                ("field_samples", FIELD_SAMPLE_COVERAGE, FIELD_SAMPLE_COVERAGE.c.taken_at),
+            ):
+                if name in names:
+                    counts[name] = 0
+                    for space_id in spaces:
+                        counts[name] += await self._delete_batches(
+                            table, [table.c.space_id == space_id, older(moment, name)], batch_size
+                        )
+            if "field_changes" in names:
+                counts["field_changes"] = 0
+                change, newer = FIELD_CHANGES.c, FIELD_CHANGES.alias("newer").c
+                for space_id in spaces:
+                    # по каждому полю: условие ложится на индекс (space_id, service, field, changed_at)
+                    for service, field in await self._field_change_series(space_id):
+                        counts["field_changes"] += await self._delete_batches(
+                            FIELD_CHANGES,
+                            [
+                                change.space_id == space_id,
+                                change.service == service,
+                                change.field == field,
+                                older(change.changed_at, "field_changes"),
+                                # последняя строка поля аккаунта остаётся: без неё неизвестен остаток
+                                exists().where(
+                                    newer.identity_id == change.identity_id,
+                                    newer.field == change.field,
+                                    tuple_(newer.changed_at, newer.id) > tuple_(change.changed_at, change.id),
+                                ),
+                            ],
+                            batch_size,
+                        )
             if "lease_history" in names:
                 counts["lease_history"] = 0
                 for space_id in spaces:
@@ -8022,6 +9196,15 @@ class PgStore(Store):
             return delete(table).where(key == any_(ids))
         return delete(table).where(key.in_(select(*keys).where(*conditions).limit(batch_size)))
 
+    async def _field_change_series(self, space_id: UUID) -> list[tuple[str, str]]:
+        """Пары (сервис, поле) журнала пространства: обход индекса скачками, без чтения всех строк."""
+        pairs = _field_change_pairs(space_id)
+        async with self.sessionmaker() as session:
+            rows = await _execute(
+                session, select(pairs.c.service, pairs.c.field), execution_options=self.options
+            )
+            return [(row.service, row.field) for row in rows]
+
     async def _delete_batches(self, table: Table, conditions: Sequence[Any], batch_size: int) -> int:
         """Удалять пачками, каждая в своей транзакции, пока подходящие строки не кончатся."""
         total = 0
@@ -8061,23 +9244,6 @@ class PgStore(Store):
                 return events, deliveries
 
     # --------------------------------------------------------- doctor / rotate-key
-
-    async def stale_proxy_fingerprints(
-        self, active_key_id: str, limit: int, after: UUID | None
-    ) -> list[tuple[str, ProxyRow]]:
-        p = PROXIES.c
-        stmt = (
-            select(PROXIES, SPACES.c.slug)
-            .join(SPACES, SPACES.c.id == p.space_id)
-            .where(or_(p.fingerprint_key_id.is_(None), p.fingerprint_key_id != active_key_id))
-            .order_by(p.id)
-            .limit(limit)
-        )
-        if after is not None:
-            stmt = stmt.where(p.id > after)
-        async with self.sessionmaker() as session:
-            rows = (await _execute(session, stmt, execution_options=self.options)).mappings()
-            return [(row["slug"], _proxy_row(row)) for row in rows]
 
     async def renew_leases(self, tokens: Sequence[UUID], ttl_seconds: float) -> dict[UUID, LeaseRenewal]:
         if not tokens:
@@ -8323,276 +9489,6 @@ class PgStore(Store):
                     execution_options=self.options,
                 )
         return issues
-
-    def _rotation_specs(self) -> dict[str, tuple[Table, str, Callable[[Any], bytes]]]:
-        return {
-            "credentials": (
-                CREDENTIALS,
-                "",
-                lambda r: credential_associated_data(r["identity_id"], r["kind"], r["name"]),
-            ),
-            "sessions": (
-                SESSIONS,
-                "",
-                lambda r: associated_data("ih_sessions", r["identity_id"], r["slot"]),
-            ),
-            "challenges": (
-                CHALLENGES,
-                "context_",
-                lambda r: associated_data("ih_challenges", r["identity_id"], str(r["id"])),
-            ),
-            "verifications": (
-                VERIFICATIONS,
-                "evidence_",
-                lambda r: associated_data("ih_verifications", r["identity_id"], r["factor"]),
-            ),
-            "proxies": (PROXIES, "", lambda r: associated_data("ih_proxies", r["id"])),
-            "webhooks": (
-                WEBHOOK_ENDPOINTS,
-                "",
-                lambda r: associated_data("ih_webhook_endpoints", r["id"]),
-            ),
-            "notification_channels": (
-                NOTIFICATION_CHANNELS,
-                "",
-                lambda r: associated_data("ih_notification_channels", r["id"]),
-            ),
-            "profiles": (
-                IDENTITIES,
-                "profile_",
-                lambda r: associated_data("ih_identities", r["id"], "profile"),
-            ),
-            # незавершённый импорт: без него удаление старого ключа делает записи нечитаемыми (R2-S09)
-            "import_items": (
-                IMPORT_ITEMS,
-                "",
-                lambda r: associated_data("ih_import_items", r["run_id"], str(r["position"])),
-            ),
-        }
-
-    async def rotate_key(
-        self, envelope: Any, *, table: str, limit: int, after: tuple[Any, ...] | None = None
-    ) -> RotationBatch:
-        target, prefix, aad_of = self._rotation_specs()[table]
-        active = envelope.active_key_id
-        size = max(1, limit)
-        primary = list(target.primary_key.columns)
-        key = target.c[f"{prefix}key_id"]
-        stmt = select(target).where(target.c[f"{prefix}ciphertext"].is_not(None), key != active)
-        if after is not None:
-            bound = [literal(value, type_=column.type) for column, value in zip(primary, after, strict=True)]
-            stmt = stmt.where(tuple_(*primary) > tuple_(*bound))
-        rotated = 0
-        unreadable: list[UnreadableSecret] = []
-        async with self._own() as session:
-            rows = list(
-                (
-                    await _execute(
-                        session,
-                        # заблокированные строки пропускаются: их подберёт следующий проход (R2-S08)
-                        stmt.order_by(*primary).limit(size).with_for_update(skip_locked=True),
-                        execution_options=self.options,
-                    )
-                ).mappings()
-            )
-            for row in rows:
-                payload = EncryptedPayload(
-                    row[f"{prefix}key_id"],
-                    row[f"{prefix}wrapped_dek"],
-                    row[f"{prefix}nonce"],
-                    row[f"{prefix}ciphertext"],
-                )
-                try:
-                    # у challenge тем же DEK зашифрован ответ — формат AAD не меняем
-                    renewed = envelope.rewrap(payload, aad_of(row), upgrade=table != "challenges")
-                except DecryptionFailed:
-                    if table == "credentials":
-                        label = credential_label(row["identity_id"], row["kind"], row["name"])
-                    elif table == "sessions":  # запись слота: id аккаунта и слот, как до 0023
-                        label = f"{row['identity_id']}/{row['slot']}"
-                    else:
-                        label = "/".join(str(row[column.name]) for column in primary)
-                    unreadable.append(UnreadableSecret(table, label))
-                    continue
-                await _execute(
-                    session,
-                    update(target)
-                    .where(*[column == row[column.name] for column in primary])
-                    .values(
-                        # nonce и шифротекст меняются, когда строка переходит на AAD v1 (IMP-16)
-                        **renewed.columns(prefix)
-                    ),
-                    execution_options=self.options,
-                )
-                rotated += 1
-        cursor = tuple(rows[-1][column.name] for column in primary) if len(rows) >= size else None
-        return RotationBatch(rotated, tuple(unreadable), cursor)
-
-    async def rekey_secret_value_fingerprints(
-        self,
-        envelope: Any,
-        fingerprints: Any,
-        *,
-        table: str,
-        limit: int,
-        after: tuple[Any, ...] | None = None,
-    ) -> RotationBatch:
-        target, _prefix, aad_of = self._rotation_specs()[table]
-        if table not in {"credentials", "sessions"}:
-            raise ValidationFailed("value fingerprints exist only for credentials and sessions")
-        size = max(1, limit)
-        primary = list(target.primary_key.columns)
-        stmt = select(target)
-        if after is not None:
-            bound = [literal(value, type_=column.type) for column, value in zip(primary, after, strict=True)]
-            stmt = stmt.where(tuple_(*primary) > tuple_(*bound))
-        updated = 0
-        unreadable: list[UnreadableSecret] = []
-        async with self._own() as session:
-            rows = list(
-                (
-                    await _execute(
-                        session,
-                        stmt.order_by(*primary).limit(size).with_for_update(skip_locked=True),
-                        execution_options=self.options,
-                    )
-                ).mappings()
-            )
-            for row in rows:
-                payload = _stored_payload(row)
-                try:
-                    value = (
-                        payload.value
-                        if isinstance(payload, PlaintextPayload)
-                        else envelope.open_json(payload, aad_of(row))
-                    )
-                except DecryptionFailed:
-                    label = (
-                        credential_label(row["identity_id"], row["kind"], row["name"])
-                        if table == "credentials"
-                        else f"{row['identity_id']}/{row['slot']}"
-                    )
-                    unreadable.append(UnreadableSecret(table, label))
-                    continue
-                canonical = json.dumps(
-                    pydantic_core.to_jsonable_python(value),
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                )
-                fingerprint = fingerprints.tag(canonical)
-                if row["value_fingerprint"] == fingerprint:
-                    continue
-                await _execute(
-                    session,
-                    update(target)
-                    .where(*[column == row[column.name] for column in primary])
-                    .values(value_fingerprint=fingerprint),
-                    execution_options=self.options,
-                )
-                updated += 1
-        cursor = tuple(rows[-1][column.name] for column in primary) if len(rows) >= size else None
-        return RotationBatch(updated, tuple(unreadable), cursor)
-
-    async def inactive_key_usage(self, active: str) -> dict[str, dict[str, int]]:
-        usage: dict[str, dict[str, int]] = {}
-        async with self.sessionmaker() as session:
-            for name, (target, prefix, _aad) in self._rotation_specs().items():
-                key = target.c[f"{prefix}key_id"]
-                rows = await _execute(
-                    session,
-                    select(key, func.count())
-                    .where(target.c[f"{prefix}ciphertext"].is_not(None), key != active)
-                    .group_by(key),
-                    execution_options=self.options,
-                )
-                counts = {str(row[0]): int(row[1]) for row in cast(Any, rows)}
-                if counts:
-                    usage[name] = counts
-        return usage
-
-    async def convert_secret_storage(
-        self,
-        envelope: Any,
-        *,
-        table: str,
-        to: str,
-        limit: int,
-        space: str | None = None,
-    ) -> SecretConversionBatch:
-        target, prefix, aad_of = self._rotation_specs()[table]
-        c = target.c
-        wanted = (
-            c[f"{prefix}ciphertext"].is_not(None) if to == "plaintext" else c[f"{prefix}payload"].is_not(None)
-        )
-        stmt = (
-            select(target, SPACES.c.slug.label("_space_slug"))
-            .join(SPACES, SPACES.c.id == c.space_id)
-            .where(wanted)
-            .order_by(*target.primary_key.columns)
-            .limit(limit)
-            .with_for_update(of=target)
-        )
-        if space is not None:
-            stmt = stmt.where(SPACES.c.slug == space)
-        counts: Counter[str] = Counter()
-        async with self._own() as session:
-            rows = list((await _execute(session, stmt, execution_options=self.options)).mappings())
-            for row in rows:
-                aad = aad_of(row)
-                if to == "plaintext":
-                    current = EncryptedPayload(
-                        row[f"{prefix}key_id"],
-                        row[f"{prefix}wrapped_dek"],
-                        row[f"{prefix}nonce"],
-                        row[f"{prefix}ciphertext"],
-                    )
-                    value = envelope.open_json(current, aad)
-                    if not isinstance(value, dict):
-                        raise ValidationFailed("секрет должен быть JSON-объектом")
-                    payload: StoredPayload = PlaintextPayload(value)
-                else:
-                    plaintext = PlaintextPayload(dict(row[f"{prefix}payload"]))
-                    payload = envelope.seal(pydantic_core.to_json(plaintext.value), aad)
-                changes = _stored_payload_columns(payload, prefix)
-                if table == "challenges":
-                    if to == "plaintext" and row["answer_ciphertext"] is not None:
-                        answer = envelope.open_sibling(
-                            current,
-                            aad,
-                            row["answer_nonce"],
-                            row["answer_ciphertext"],
-                            "answer",
-                        ).decode()
-                        changes.update(answer_nonce=None, answer_ciphertext=None, answer_payload=answer)
-                    elif to == "encrypted" and row["answer_payload"] is not None:
-                        assert isinstance(payload, EncryptedPayload)
-                        nonce, ciphertext = envelope.seal_sibling(
-                            payload, aad, row["answer_payload"].encode(), "answer"
-                        )
-                        changes.update(answer_nonce=nonce, answer_ciphertext=ciphertext, answer_payload=None)
-                await _execute(
-                    session,
-                    update(target)
-                    .where(*[column == row[column.name] for column in target.primary_key.columns])
-                    .values(**changes),
-                    execution_options=self.options,
-                )
-                counts[row["_space_slug"]] += 1
-        return SecretConversionBatch(len(rows), dict(counts))
-
-    async def plaintext_secret_counts(self, *, space: str | None = None) -> dict[str, int]:
-        counts: dict[str, int] = {}
-        async with self.sessionmaker() as session:
-            for name, (target, prefix, _aad) in self._rotation_specs().items():
-                c = target.c
-                stmt = select(func.count()).select_from(target).where(c[f"{prefix}payload"].is_not(None))
-                if space is not None:
-                    stmt = stmt.join(SPACES, SPACES.c.id == c.space_id).where(SPACES.c.slug == space)
-                count = int((await _execute(session, stmt, execution_options=self.options)).scalar_one())
-                if count:
-                    counts[name] = count
-        return counts
 
     async def metrics_snapshot(self, slugs: frozenset[str] | None = None) -> MetricsSnapshot:
         cursor_lag: dict[str, int] = {}

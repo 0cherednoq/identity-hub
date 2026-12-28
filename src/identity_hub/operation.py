@@ -206,6 +206,8 @@ async def operation_scope(
         lease._count(kind, ok=True)
         try:
             await _record_success(lease, op)
+            if lease.proxy_id is not None and not op.duplicate:
+                await space._report_proxy_success(lease.proxy_id, actor=lease.holder)  # type: ignore[attr-defined]
         except Exception as exc:
             # Действие на платформе уже выполнено: сбой учёта не превращает успех в ошибку (R1-11).
             # Исход ключа остаётся неизвестным — повтор получит duplicate=True и не выполнит действие.

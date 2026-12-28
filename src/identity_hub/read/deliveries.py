@@ -11,7 +11,7 @@ from uuid import UUID
 
 from identity_hub._space import SpaceBase
 from identity_hub.errors import ValidationFailed
-from identity_hub.events import CATALOG, matches_any, scrub, severity_at_least
+from identity_hub.events import CATALOG, event_data, matches_any, severity_at_least
 from identity_hub.store.base import EventReadFilter, EventReadRow, NotificationRuleRow
 
 _ACTIONS_REASON = "Actions become available in A3.8."
@@ -248,7 +248,7 @@ class DeliveriesReadMixin(SpaceBase):
                     enabled=row.enabled,
                     event_types=tuple(row.event_types),
                     min_severity=row.min_severity,
-                    filter=scrub(row.filter),
+                    filter=event_data(row.filter),
                     digest_seconds=row.digest_seconds,
                     template_configured=row.template is not None,
                     preview_24h=preview_counts[row.id],
@@ -262,7 +262,7 @@ class DeliveriesReadMixin(SpaceBase):
                     masked_target=_mask_webhook_url(row.url),
                     description=row.description,
                     event_types=tuple(row.event_types),
-                    filter=scrub(row.filter),
+                    filter=event_data(row.filter),
                     min_severity=row.min_severity,
                     enabled=row.enabled,
                     disabled_reason=_disabled_reason(row.disabled_reason),

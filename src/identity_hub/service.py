@@ -10,10 +10,12 @@ from __future__ import annotations
 import inspect
 import ipaddress
 import re
+import warnings
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import InitVar, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any, Generic, get_args
 from urllib.parse import urlsplit
 
@@ -21,6 +23,7 @@ from pydantic import BaseModel, ConfigDict
 
 from identity_hub.acceptance import AcceptPolicy
 from identity_hub.diagnostics import DEFAULT_DIAGNOSTIC_POLICY, DiagnosticPolicy
+from identity_hub.domain.fields import DataNamespace, FieldCatalog, build_catalog
 from identity_hub.domain.region_specs import REGIONS
 from identity_hub.domain.regions import Normalizer, RegionSpec
 from identity_hub.domain.verification import VERIFICATION, VerificationSpec, VerificationTier
@@ -41,6 +44,8 @@ from identity_hub.protocols import (
     _MappingClassifier,
 )
 from identity_hub.proxy_assignment import ProxyBindingPolicy, predicate_regions
+from identity_hub.proxy_rules import ProxyRuleBlock, ProxyRules, declared_blocks
+from identity_hub.sources import AccountSource, _FilesSource
 
 __all__ = [
     "PROBE_OPERATION",
@@ -177,18 +182,32 @@ class ProxyPolicy:
     """Привязка прокси (FR-8.2, 8.3). `group` — группа прокси, из которой выдаются адреса."""
 
     group: str = ""
-    sticky: bool = True
+    sticky: bool | None = None  # None — привязка по умолчанию, без явного правила
     max_identities: int | None = None  # None — берётся из прокси (ih_proxies.max_identities)
-    on_proxy_down: ProxyDownPolicy = ProxyDownPolicy.WAIT
+    on_proxy_down: ProxyDownPolicy | None = None
     binding: ProxyBindingPolicy | None = None
+    rules: ProxyRules | None = field(default=None, kw_only=True)
+    initial: frozenset[ProxyRuleBlock] = field(default_factory=frozenset, kw_only=True)
 
     def __post_init__(self) -> None:
-        if not self.group:
+        if not self.group and self.rules is None:
             raise ValueError("ProxyPolicy: нужна группа прокси (group)")
+        if self.rules is not None and self.rules.groups is not None:
+            first = next(iter(self.rules.groups), "")
+            if self.group and self.group != first:
+                raise ValueError("ProxyPolicy.group должен совпадать с первой группой rules.groups")
+            object.__setattr__(self, "group", first)
+        object.__setattr__(self, "initial", frozenset(self.initial))
+        if self.initial - declared_blocks(self).keys():
+            raise ValueError("ProxyPolicy.initial: можно указать только объявленные блоки")
         if self.binding is not None:
             if not isinstance(self.binding, ProxyBindingPolicy):
                 raise ValueError("ProxyPolicy.binding: нужен ProxyBindingPolicy")
-            if not self.sticky:
+            if self.sticky is False or (
+                self.rules is not None
+                and self.rules.assignment is not None
+                and self.rules.assignment.mode == "unbound"
+            ):
                 raise ValueError("ProxyPolicy.binding требует sticky=True")
 
 
@@ -254,7 +273,7 @@ class Service(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unp
     # N > 1 — не больше N держателей, None — без лимита.
     max_holders: int | None = 1
     proxy_policy: ProxyPolicy | None = None
-    profile_encrypted: bool = False  # D-003
+    profile_encrypted: InitVar[bool | None] = None
     importers: tuple[FileImporter, ...] = ()
     quarantine_threshold: float = 5.0  # error_score, при котором availability → quarantined
     # Нормализация external_ref (IMP-08): уникальность и поиск — по результату. Смена функции
@@ -263,12 +282,17 @@ class Service(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unp
     normalize_ref_version: int = 0
     # виды credentials кроме `default` (его схема — `credentials`): пароль, TOTP, API-ключи (IMP-09)
     credential_kinds: Mapping[str, type[BaseModel]] = field(default_factory=dict)
+    data: Mapping[str, DataNamespace | type[BaseModel]] = field(default_factory=dict, kw_only=True)
+    fields: FieldCatalog = field(init=False, repr=False)
     # Default import acceptance policy; a per-import policy takes precedence (D-317).
     default_accept: AcceptPolicy | None = None
     # Отклонённая адаптером пара сразу выключается из ручного выбора (D-319).
     disable_rejected_credentials: bool = False
     # Допуск явной диагностики (auth.revalidate); None — политика по умолчанию (D-335).
     diagnostics: DiagnosticPolicy | None = None
+    login_field: str | None = field(default=None, kw_only=True)
+    password_field: str | None = field(default=None, kw_only=True)
+    sources: tuple[AccountSource, ...] = field(default=(), kw_only=True)
 
     def diagnostic_policy(self) -> DiagnosticPolicy:
         """Политика диагностического допуска сервиса или политика по умолчанию."""
@@ -327,7 +351,18 @@ class Service(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unp
             raise ValidationFailed("имя credentials: от 1 до 128 символов")
         return kind, name
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, profile_encrypted: bool | None) -> None:
+        for name, value in (("login_field", self.login_field), ("password_field", self.password_field)):
+            if value is not None and (
+                not isinstance(value, str) or value not in self.credentials.model_fields
+            ):
+                raise ValidationFailed(f"{name}: укажите имя поля схемы credentials")
+        if profile_encrypted is False:
+            warnings.warn("profile_encrypted устарел; уберите параметр", DeprecationWarning, stacklevel=3)
+        elif profile_encrypted is not None:
+            raise ValidationFailed(
+                "profile_encrypted удалён; уберите параметр и переведите базу на версии 1.x"
+            )
         limit = self.max_holders
         if limit is not None and (type(limit) is not int or limit < 1):
             raise ValidationFailed("max_holders: целое число от 1 или None (без лимита)")
@@ -342,6 +377,13 @@ class Service(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unp
                 object.__setattr__(self, "error_classifier", _MappingClassifier(self.error_classifier))
         if errors:
             raise ValidationFailed(f"сервис {self.name!r} объявлен некорректно", errors)
+        # При dataclasses.replace адаптер строится заново из актуальных importers.
+        sources = tuple(source for source in self.sources if not isinstance(source, _FilesSource))
+        if self.importers:
+            sources = (*sources, _FilesSource(self.importers))
+        object.__setattr__(self, "sources", sources)
+        object.__setattr__(self, "data", MappingProxyType(dict(self.data)))
+        object.__setattr__(self, "fields", build_catalog(self.profile, self.attributes, self.data))
         self.validate_proxy_policy(self.proxy_policy)
         if PROBE_OPERATION not in self.operations:
             ops = {
@@ -438,8 +480,6 @@ class Service(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unp
         }
         if unknown_filterable:
             errors.append(f"filterable_profile: нет в схеме profile: {sorted(unknown_filterable)}")
-        if self.profile_encrypted and any("." in path for path in self.filterable_profile):
-            errors.append("filterable_profile: вложенные пути несовместимы с profile_encrypted")
         profile_fields = set(self.profile.model_fields)
         unknown_searchable = set(self.searchable_profile) - profile_fields
         if unknown_searchable:
