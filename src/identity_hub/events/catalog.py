@@ -12,6 +12,7 @@ from uuid import UUID
 from pydantic import BaseModel, SecretBytes, SecretStr
 
 from identity_hub.enums import Severity
+from identity_hub.events._codes import EVENT_NAMES_0059
 
 __all__ = [
     "CATALOG",
@@ -141,6 +142,10 @@ _NOT_AGGREGATE = frozenset({"identity.quota.exhausted", "identity.state.drift"})
 
 
 CATALOG: Mapping[str, EventSpec] = _specs()
+
+# Keep decommissioned names decodable for the lifetime of the delivery journal.
+EVENT_CODES: Mapping[str, int] = {name: code for code, name in enumerate(EVENT_NAMES_0059, 1)}
+EVENT_NAMES: Mapping[int, str] = {code: name for name, code in EVENT_CODES.items()}
 
 
 def spec_of(event_type: str) -> EventSpec:

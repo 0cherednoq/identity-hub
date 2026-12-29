@@ -10,7 +10,6 @@ import pytest
 from tests.fixtures.services import FAKE_TG
 
 from identity_hub import IdentityCreate, IdentityHub, SpaceHandle, ValidationFailed
-from identity_hub.read.events import EventFilters
 
 pytestmark = [pytest.mark.conformance]
 
@@ -36,13 +35,7 @@ async def _history(space: SpaceHandle, lease_id: Any) -> Any:
     return row
 
 
-async def _event(space: SpaceHandle, lease_id: Any, event_type: str) -> Any:
-    page = await space.admin.event_page(filters=EventFilters(lease_id=lease_id, include_journal=True))
-    (item,) = [item for item in page.items if item.type == event_type]
-    return item
-
-
-async def test_purpose_and_ref_reach_lease_history_and_events(space: SpaceHandle) -> None:
+async def test_purpose_and_ref_reach_lease_history(space: SpaceHandle) -> None:
     await _ready(space)
     pool = space.pools.define("work", service="fake_tg", holder="w")
 
@@ -54,12 +47,10 @@ async def test_purpose_and_ref_reach_lease_history_and_events(space: SpaceHandle
     assert live is not None and (live.purpose, live.ref) == ("download", "job:42")
     history = await _history(space, lease.lease_id)
     assert (history.purpose, history.ref) == ("download", "job:42")
-    acquired = await _event(space, lease.lease_id, "lease.acquired")
-    assert acquired.data["purpose"] == "download" and acquired.data["ref"] == "job:42"
 
     await lease.release()
-    released = await _event(space, lease.lease_id, "lease.released")
-    assert released.data["purpose"] == "download" and released.data["ref"] == "job:42"
+    history = await _history(space, lease.lease_id)
+    assert (history.purpose, history.ref) == ("download", "job:42")
 
 
 async def test_fields_are_empty_by_default(space: SpaceHandle) -> None:

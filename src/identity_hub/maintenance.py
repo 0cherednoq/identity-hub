@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from identity_hub._space import logger
+from identity_hub.domain.retention import SHORT_WINDOWS, validate_cleanup
 from identity_hub.errors import describe_error
 from identity_hub.metrics import record_metric
 
@@ -27,6 +28,10 @@ class MaintenanceSchedule:
     cleanup_daily_seconds: float = 86400
     batch_size: int = 500
     cleanup_batch_size: int = 1000  # строк на одну транзакцию удаления
+    cleanup_pause_seconds: float = 0.01  # между полными пачками, вне транзакции и пула
+
+    def __post_init__(self) -> None:
+        validate_cleanup(self.cleanup_batch_size, self.cleanup_pause_seconds)
 
 
 @dataclass(slots=True)
@@ -190,6 +195,7 @@ class Maintenance:
     def _retention(self) -> dict[str, timedelta]:
         retention: Retention = self.hub.retention
         return {
+            **{name: window for name in SHORT_WINDOWS if (window := getattr(retention, name)) is not None},
             "events": retention.events,
             "lease_history": retention.lease_history,
             "lease_logs": retention.lease_logs,
@@ -197,13 +203,8 @@ class Maintenance:
             "operation_keys": retention.operation_keys,
             "import_runs": retention.import_runs,
             "provider_operations": retention.provider_operations,
-            "metric_batches": retention.metric_batches,
             "closed_challenges": retention.closed_challenges,
-            "rollup_hours": retention.rollup_hours,
-            "rollup_days": retention.rollup_days,
             "field_changes": retention.field_changes,
-            "field_hours": retention.field_hours,
-            "field_samples": retention.field_samples,
         }
 
     async def _hourly(self) -> MaintenanceReport:
@@ -211,6 +212,7 @@ class Maintenance:
             self._retention(),
             frozenset({"quota_windows", "operation_keys"}),
             batch_size=self.schedule.cleanup_batch_size,
+            pause_seconds=self.schedule.cleanup_pause_seconds,
         )
         return MaintenanceReport(Counter(counts))
 
@@ -227,16 +229,12 @@ class Maintenance:
                     "events",
                     "import_runs",
                     "provider_operations",
-                    "metric_batches",
                     "closed_challenges",
-                    "rollup_hours",
-                    "rollup_days",
                     "field_changes",
-                    "field_hours",
-                    "field_samples",
                 }
             ),
             batch_size=self.schedule.cleanup_batch_size,
+            pause_seconds=self.schedule.cleanup_pause_seconds,
         )
         for name, count in counts.items():
             if name.startswith("events_held_by:"):

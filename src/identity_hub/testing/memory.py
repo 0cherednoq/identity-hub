@@ -35,10 +35,9 @@ from identity_hub.domain.field_aggregate import (
     enum_group_choices,
     measure_result,
 )
-from identity_hub.domain.field_changes import decimal_add
-from identity_hub.domain.field_series import FieldBalance, FieldHourTotals
 from identity_hub.domain.fields import FieldInfo
-from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEGACY_FINGERPRINT_VERSION
+from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEASE_FAMILY, LEGACY_FINGERPRINT_VERSION
+from identity_hub.domain.idempotency import namespace as key_namespace
 from identity_hub.domain.profile_query import (
     NUMERIC_FRACTION_DIGITS,
     NUMERIC_INTEGER_DIGITS,
@@ -51,6 +50,14 @@ from identity_hub.domain.provider_operations import TERMINAL as TERMINAL_OPERATI
 from identity_hub.domain.provider_operations import resolve_outcome, resolve_recovery
 from identity_hub.domain.region_specs import AVAILABILITY, STANDING
 from identity_hub.domain.regions import RegionState
+from identity_hub.domain.retention import (
+    LEASE_EVENTS,
+    PROXY_EVENTS,
+    allocation_cutoffs,
+    completed_before,
+    event_cutoffs,
+    validate_cleanup,
+)
 from identity_hub.enums import (
     AuthState,
     Availability,
@@ -81,8 +88,6 @@ from identity_hub.proxy_allocator import (
     require_legacy,
     validate_proxy_change,
 )
-from identity_hub.rollups import BucketSize, RollupDelta, RollupKey, RollupRow
-from identity_hub.snapshots import StateSnapshotFrame, StateSnapshotRow
 from identity_hub.store.base import (
     NO_LEASE_OPTIONS,
     PICK_DEMOTE_CHUNK,
@@ -240,14 +245,6 @@ class _MemoryState:
     data: dict[tuple[UUID, str], DataRow] = field(default_factory=dict)
     field_changes: dict[int, FieldChangeRow] = field(default_factory=dict)
     next_field_change_id: int = 1
-    # пересчитанные часы пространства → время пересчёта; итоги только у часов с изменениями
-    field_hour_coverage: dict[tuple[UUID, datetime], datetime] = field(default_factory=dict)
-    field_hours: dict[tuple[UUID, str, str, datetime], FieldHourTotals] = field(default_factory=dict)
-    # срез (пространство, сервис, час) → (время записи, источник, поля среза)
-    field_sample_coverage: dict[tuple[UUID, str, datetime], tuple[datetime, str, frozenset[str]]] = field(
-        default_factory=dict
-    )
-    field_samples: dict[tuple[UUID, str, str, str, datetime], FieldBalance] = field(default_factory=dict)
     # lease_id → строка: у аккаунта столько строк, сколько держателей (D-354)
     leases: dict[UUID, LeaseRow] = field(default_factory=dict)
     history: dict[UUID, LeaseHistoryRow] = field(default_factory=dict)
@@ -281,10 +278,7 @@ class _MemoryState:
     lease_logs: list[dict[str, Any]] = field(default_factory=list)
     events: list[tuple[Event, UUID, bool]] = field(default_factory=list)
     cursors: dict[str, int] = field(default_factory=dict)
-    rollups: dict[RollupKey, float] = field(default_factory=dict)
-    metric_batches: dict[UUID, datetime] = field(default_factory=dict)  # квитанция → время записи
-    state_snapshots: dict[tuple[UUID, str, str, str, datetime], int] = field(default_factory=dict)
-    snapshot_coverage: dict[tuple[UUID, datetime], tuple[datetime, str, bool]] = field(default_factory=dict)
+    cursor_external_only: dict[str, bool] = field(default_factory=dict)
     webhook_endpoints: dict[UUID, WebhookEndpointRow] = field(default_factory=dict)
     webhook_deliveries: dict[int, WebhookDeliveryRow] = field(default_factory=dict)
     notification_channels: dict[UUID, tuple[NotificationChannelRow, dict[str, Any], UUID]] = field(
@@ -524,6 +518,15 @@ class MemoryTx(StoreTx):
         row = self._own(identity_id)
         if row is None or any(getattr(row, key) != value for key, value in (expected or {}).items()):
             return False
+        for column in ("lifecycle", "availability"):
+            if column in values and getattr(row, column) != values[column]:
+                values = {**values, f"{column}_changed_at": self._now}
+        if (
+            values.get("auth_state") == AuthState.AUTHENTICATED
+            and row.auth_state != AuthState.AUTHENTICATED
+            and row.first_authenticated_at is None
+        ):
+            values = {**values, "first_authenticated_at": self._now}
         self.state.identities[identity_id] = replace(row, **values, updated_at=self._now)
         return True
 
@@ -612,10 +615,13 @@ class MemoryTx(StoreTx):
             service=row.service,
             external_ref=row.external_ref,
             lifecycle=row.lifecycle,
+            lifecycle_changed_at=self._now,
+            availability_changed_at=self._now,
             standing=row.standing,
             standing_code=None,
             standing_until=None,
             auth_state=row.auth_state,
+            first_authenticated_at=self._now if row.auth_state == AuthState.AUTHENTICATED else None,
             availability="available",
             availability_until=None,
             requirements=[],
@@ -1142,114 +1148,6 @@ class MemoryTx(StoreTx):
         )
         return rows if limit is None else rows[:limit]
 
-    async def field_hours_bounds(self) -> tuple[datetime | None, datetime | None]:
-        hours = [hour for space_id, hour in self.state.field_hour_coverage if space_id == self.space.id]
-        changes = [
-            row.changed_at for row in self.state.field_changes.values() if row.space_id == self.space.id
-        ]
-        return max(hours, default=None), min(changes, default=None)
-
-    async def rebuild_field_hours(self, start: datetime, end: datetime) -> int:
-        space_id = self.space.id
-        for key in [
-            key for key in self.state.field_hour_coverage if key[0] == space_id and start <= key[1] < end
-        ]:
-            del self.state.field_hour_coverage[key]
-        for hour_key in [
-            hour_key
-            for hour_key in self.state.field_hours
-            if hour_key[0] == space_id and start <= hour_key[3] < end
-        ]:
-            del self.state.field_hours[hour_key]
-        cursor = start
-        while cursor < end:
-            self.state.field_hour_coverage[space_id, cursor] = self._now
-            cursor += timedelta(hours=1)
-        totals: dict[tuple[UUID, str, str, datetime], FieldHourTotals] = {}
-        for row in sorted(self.state.field_changes.values(), key=lambda row: row.id):
-            if (
-                row.space_id != space_id
-                or not start <= row.changed_at < end
-                or row.kind != "change"
-                or row.delta is None
-            ):
-                continue
-            hour = row.changed_at.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
-            total_key = (space_id, row.service, row.field, hour)
-            current = totals.get(total_key, FieldHourTotals(Decimal(0), Decimal(0), 0))
-            totals[total_key] = FieldHourTotals(
-                decimal_add(current.increase, row.delta) if row.delta > 0 else current.increase,
-                decimal_add(current.decrease, row.delta.copy_negate()) if row.delta < 0 else current.decrease,
-                current.changes + 1,
-            )
-        self.state.field_hours.update(totals)
-        return len(totals)
-
-    async def read_field_hours(
-        self, service: str, field: str, start: datetime, end: datetime
-    ) -> dict[datetime, FieldHourTotals]:
-        space_id = self.space.id
-        return {
-            hour: self.state.field_hours.get(
-                (space_id, service, field, hour), FieldHourTotals(Decimal(0), Decimal(0), 0)
-            )
-            for covered, hour in sorted(self.state.field_hour_coverage)
-            if covered == space_id and start <= hour < end
-        }
-
-    async def save_field_samples(
-        self,
-        service: str,
-        taken_at: datetime,
-        samples: Mapping[str, Sequence[FieldBalance]],
-        *,
-        source: str,
-    ) -> int:
-        space_id = self.space.id
-        self.state.field_sample_coverage[space_id, service, taken_at] = (
-            self._now,
-            source,
-            frozenset(samples),
-        )
-        for key in [
-            key
-            for key in self.state.field_samples
-            if key[0] == space_id and key[1] == service and key[4] == taken_at
-        ]:
-            del self.state.field_samples[key]
-        written = 0
-        for field_key, balances in samples.items():
-            for balance in balances:
-                self.state.field_samples[space_id, service, field_key, balance.standing, taken_at] = balance
-                written += 1
-        return written
-
-    async def read_field_samples(
-        self, service: str, field: str, start: datetime, end: datetime
-    ) -> dict[datetime, tuple[FieldBalance, ...]]:
-        space_id = self.space.id
-        result: dict[datetime, tuple[FieldBalance, ...]] = {}
-        for (covered, name, taken_at), (_, _, keys) in sorted(self.state.field_sample_coverage.items()):
-            if covered != space_id or name != service or field not in keys or not start <= taken_at < end:
-                continue
-            result[taken_at] = tuple(
-                sorted(
-                    (
-                        balance
-                        for (
-                            row_space,
-                            row_service,
-                            row_field,
-                            _,
-                            at,
-                        ), balance in self.state.field_samples.items()
-                        if (row_space, row_service, row_field, at) == (space_id, service, field, taken_at)
-                    ),
-                    key=lambda balance: balance.standing,
-                )
-            )
-        return result
-
     async def delete_link(self, identity_id: UUID, role: str) -> UUID | None:
         if self._own(identity_id) is None:
             return None
@@ -1652,6 +1550,7 @@ class MemoryTx(StoreTx):
             0,
             0,
             None,
+            exclusive=lease.exclusive,
             purpose=options.purpose,
             ref=options.ref,
             hold_deadline=hold_deadline,
@@ -1959,6 +1858,8 @@ class MemoryTx(StoreTx):
             status_changed_at=self._now,
             status_source="command",
             checked_at=None,
+            last_check_success_at=None,
+            last_check_failure_at=None,
             pinned_until=None,
             pending_observation=None,
             max_identities=row.max_identities,
@@ -2632,6 +2533,8 @@ class MemoryTx(StoreTx):
                     status_changed_at=proxy.status_changed_at,
                     status_source=proxy.status_source,
                     checked_at=proxy.checked_at,
+                    last_check_success_at=proxy.last_check_success_at,
+                    last_check_failure_at=proxy.last_check_failure_at,
                     pinned_until=proxy.pinned_until,
                     pending_observation=proxy.pending_observation,
                     max_identities=proxy.max_identities,
@@ -3110,11 +3013,12 @@ class MemoryTx(StoreTx):
             return False
         if flt.created_to is not None and row.created_at >= flt.created_to:
             return False
-        if (flt.last_leased_from is not None or flt.last_leased_to is not None) and not any(
-            (flt.last_leased_from is None or item.acquired_at >= flt.last_leased_from)
-            and (flt.last_leased_to is None or item.acquired_at < flt.last_leased_to)
-            for item in self.state.history.values()
-            if item.identity_id == row.id
+        if flt.last_leased_from is not None and (
+            row.last_leased_at is None or row.last_leased_at < flt.last_leased_from
+        ):
+            return False
+        if flt.last_leased_to is not None and (
+            row.last_leased_at is None or row.last_leased_at >= flt.last_leased_to
         ):
             return False
         if (flt.synced_from is not None or flt.synced_to is not None) and not any(
@@ -3363,13 +3267,6 @@ class MemoryTx(StoreTx):
             return int(self._search_is_eligible(row))
         if flt.sort_by == "leased":
             return int(bool(self._live(row.id)))
-        if flt.sort_by == "last_leased_at":
-            values = [
-                history.acquired_at
-                for history in self.state.history.values()
-                if history.identity_id == row.id
-            ]
-            return max(values, default=None)
         if flt.sort_by == "synced_at":
             values = [
                 state.synced_at
@@ -3450,14 +3347,6 @@ class MemoryTx(StoreTx):
             proxy = await self.get_binding(identity_id)
             if proxy is not None:
                 found[identity_id] = proxy
-        return found
-
-    async def last_lease_for(self, ids: Sequence[UUID]) -> dict[UUID, LeaseHistoryRow]:
-        found: dict[UUID, LeaseHistoryRow] = {}
-        for identity_id in ids:
-            history = await self.lease_history(identity_id, limit=1, before=None)
-            if history:
-                found[identity_id] = history[0]
         return found
 
     async def quota_usage_for(self, ids: Sequence[UUID]) -> dict[UUID, list[QuotaWindow]]:
@@ -3655,7 +3544,7 @@ class MemoryTx(StoreTx):
                         if challenge is not None
                         else None
                     ),
-                    updated_at=identity.updated_at,
+                    availability_changed_at=identity.availability_changed_at,
                 )
             )
         return result
@@ -5071,9 +4960,16 @@ class MemoryStore(Store):
         async with consumer_lock:
             async with self._lock:
                 created = consumer not in self._state.cursors
+                if created:
+                    self._state.cursor_external_only[consumer] = external_only
+                elif self._state.cursor_external_only.get(consumer, external_only) != external_only:
+                    raise ValueError("Create a new consumer when changing its event scope")
                 if start_now and created:
-                    self._state.cursors[consumer] = max((e.id for e, _, _ in self._state.events), default=0)
-                cursor = self._state.cursors.get(consumer, 0)
+                    self._state.cursors[consumer] = max(
+                        (e.id for e, _, visible in self._state.events if visible or not external_only),
+                        default=0,
+                    )
+                cursor = self._state.cursors.setdefault(consumer, 0)
                 oldest = next(
                     (event for event, _, external in self._state.events if external or not external_only),
                     None,
@@ -5096,152 +4992,6 @@ class MemoryStore(Store):
                     self._state.cursors.get(consumer, 0), events[handled - 1].id
                 )
             return handled
-
-    async def rollup_source_events(self, space_slug: str, start: datetime, end: datetime) -> list[Event]:
-        async with self._lock:
-            return [
-                deepcopy(event)
-                for event, _, _ in self._state.events
-                if event.space == space_slug and start <= event.occurred_at < end
-            ]
-
-    async def replace_rollups(self, rows: Sequence[RollupRow]) -> None:
-        async with self._lock:
-            for row in rows:
-                self._state.rollups[row.key] = row.value
-
-    async def apply_metric_rollup_batch(self, batch_id: UUID, rows: Sequence[RollupDelta]) -> bool:
-        async with self._lock:
-            if batch_id in self._state.metric_batches:
-                return False
-            self._state.metric_batches[batch_id] = self.clock.now()
-            for delta in rows:
-                row = delta.row
-                if delta.additive:
-                    self._state.rollups[row.key] = self._state.rollups.get(row.key, 0) + row.value
-                else:
-                    self._state.rollups[row.key] = row.value
-            return True
-
-    async def event_rollup_rows(
-        self, space_id: UUID, bucket_size: BucketSize, start: datetime, end: datetime
-    ) -> list[RollupRow]:
-        async with self._lock:
-            return [
-                RollupRow(key, value)
-                for key, value in self._state.rollups.items()
-                if key.space_id == space_id
-                and key.bucket_size is bucket_size
-                and start <= key.bucket_start < end
-                and not key.metric.startswith("telemetry.")
-            ]
-
-    async def clear_rollups(self, space_id: UUID, start: datetime, end: datetime) -> int:
-        async with self._lock:
-            keys = [
-                key
-                for key in self._state.rollups
-                if key.space_id == space_id
-                and start <= key.bucket_start < end
-                and not key.metric.startswith("telemetry.")  # как в PostgreSQL: телеметрия остаётся
-            ]
-            for key in keys:
-                del self._state.rollups[key]
-            return len(keys)
-
-    async def purge_minute_rollups(self, before: datetime) -> int:
-        async with self._lock:
-            keys = [
-                key
-                for key in self._state.rollups
-                if key.bucket_size is BucketSize.MINUTE and key.bucket_start < before
-            ]
-            for key in keys:
-                del self._state.rollups[key]
-            return len(keys)
-
-    async def read_rollups(
-        self,
-        space_slug: str,
-        *,
-        metric: str,
-        bucket_size: BucketSize,
-        start: datetime,
-        end: datetime,
-        service: str | None,
-        dims: tuple[tuple[str, str], ...] | None,
-    ) -> list[RollupRow]:
-        async with self._lock:
-            space = self._state.spaces.get(space_slug)
-            if space is None:
-                return []
-            return sorted(
-                (
-                    RollupRow(key, value)
-                    for key, value in self._state.rollups.items()
-                    if key.space_id == space.id
-                    and key.metric == metric
-                    and key.bucket_size is bucket_size
-                    and start <= key.bucket_start < end
-                    and (service is None or key.service == service)
-                    and (dims is None or key.dims == dims)
-                ),
-                key=lambda row: (row.key.bucket_start, row.key.service, row.key.dims),
-            )
-
-    async def capture_state_snapshot(self, taken_at: datetime, *, source: str) -> int:
-        async with self._lock:
-            space_ids = {space.id for space in self._state.spaces.values()}
-            for space_id in space_ids:
-                self._state.snapshot_coverage[space_id, taken_at] = (
-                    self.clock.now(),
-                    source,
-                    True,
-                )
-            for key in [key for key in self._state.state_snapshots if key[-1] == taken_at]:
-                del self._state.state_snapshots[key]
-            counts: defaultdict[tuple[UUID, str, str, str, datetime], int] = defaultdict(int)
-            for (identity_id, region, region_key), row in self._state.regions.items():
-                identity = self._state.identities.get(identity_id)
-                if identity is None:
-                    continue
-                name = f"{region}:{region_key}" if region_key else region
-                counts[identity.space_id, identity.service, name, row.state, taken_at] += 1
-            self._state.state_snapshots.update(counts)
-            return len(counts)
-
-    async def read_state_snapshots(
-        self, space_slug: str, start: datetime, end: datetime
-    ) -> list[StateSnapshotFrame]:
-        async with self._lock:
-            space = self._state.spaces.get(space_slug)
-            if space is None:
-                return []
-            frames: list[StateSnapshotFrame] = []
-            for (space_id, taken_at), (captured_at, source, complete) in sorted(
-                self._state.snapshot_coverage.items(), key=lambda item: item[0][1]
-            ):
-                if space_id != space.id or not (start <= taken_at < end):
-                    continue
-                rows = tuple(
-                    StateSnapshotRow(space_id, service, region, state, at, count)
-                    for (row_space, service, region, state, at), count in sorted(
-                        self._state.state_snapshots.items(), key=lambda item: item[0][1:]
-                    )
-                    if row_space == space_id and at == taken_at
-                )
-                frames.append(StateSnapshotFrame(taken_at, captured_at, source, complete, rows))
-            return frames
-
-    async def purge_state_snapshots(self, before: datetime) -> int:
-        async with self._lock:
-            coverage = [key for key in self._state.snapshot_coverage if key[1] < before]
-            for coverage_key in coverage:
-                del self._state.snapshot_coverage[coverage_key]
-            rows = [key for key in self._state.state_snapshots if key[-1] < before]
-            for row_key in rows:
-                del self._state.state_snapshots[row_key]
-            return len(coverage)
 
     @asynccontextmanager
     async def listen(self, channel: str) -> AsyncIterator[asyncio.Event | None]:
@@ -5577,18 +5327,56 @@ class MemoryStore(Store):
         async with self._lock:
             return sorted(self._state.spaces.values(), key=lambda row: row.slug)
 
+    def _cycle_expired(self, event: Event, space_id: UUID, external: bool, cutoff: datetime) -> bool:
+        if event.lease_id is None or event.occurred_at >= cutoff:
+            return False
+        history = self._state.history.get(event.lease_id)
+        if (
+            history is None
+            or self._state.history_spaces.get(event.lease_id) != space_id
+            or history.identity_id != event.identity_id
+            or history.released_at is None
+            or history.released_at >= cutoff
+        ):
+            return False
+        if not external:
+            return event.type in LEASE_EVENTS
+        if event.type not in PROXY_EVENTS or history.proxy_allocation_id is None:
+            return False
+        allocation = self._state.proxy_allocations.get(history.proxy_allocation_id)
+        return (
+            allocation is not None
+            and allocation.space_id == space_id
+            and allocation.identity_id == event.identity_id
+            and allocation.proxy_id == history.proxy_id == event.proxy_id
+            and allocation.state == "released"
+            and allocation.ended_at is not None
+            and allocation.ended_at < cutoff
+        )
+
     async def cleanup_maintenance(
-        self, retention: Mapping[str, timedelta], names: frozenset[str], *, batch_size: int = 1000
+        self,
+        retention: Mapping[str, timedelta],
+        names: frozenset[str],
+        *,
+        batch_size: int = 1000,
+        pause_seconds: float = 0.0,
     ) -> dict[str, int]:
+        validate_cleanup(batch_size, pause_seconds)
         async with self._lock:  # в памяти транзакций нет: `batch_size` на результат не влияет
             now = self.clock.now()
             result: dict[str, int] = {}
+            window = retention.get("completed_work")
+            early = completed_before(now, window) if window is not None else None
+            shorter = event_cutoffs(now, retention) if "events" in names else {}
+            cycles = early is not None and {"events", "lease_history"} <= names
+            keep_history: set[UUID] = set()
             never = datetime.max.replace(tzinfo=UTC)  # незавершённое не удаляется, как NULL в SQL
             if "quota_windows" in names:
-                keys = [key for key in self._state.quotas if key[3] + timedelta(seconds=key[2]) <= now]
-                for key in keys:
-                    del self._state.quotas[key]
-                result["quota_windows"] = len(keys)
+                quota_keys = [key for key in self._state.quotas if key[3] + timedelta(seconds=key[2]) <= now]
+                for quota_key in quota_keys:
+                    del self._state.quotas[quota_key]
+                result["quota_windows"] = len(quota_keys)
             if "operation_keys" in names:
                 expired = [slot for slot, row in self._state.operation_keys.items() if row.expires_at <= now]
                 for slot in expired:
@@ -5596,85 +5384,113 @@ class MemoryStore(Store):
                 result["operation_keys"] = len(expired)
             cleanups: dict[str, tuple[Any, Callable[[Any], datetime]]] = {
                 "lease_logs": (self._state.lease_logs, lambda item: item["ts"]),
-                "lease_history": (self._state.history, lambda item: item.released_at or never),
-                "events": (self._state.events, lambda item: item[0].occurred_at),
-                "webhook_deliveries": (self._state.webhook_deliveries, lambda item: item.created_at),
-                "notifications": (self._state.notifications, lambda item: item["scheduled_at"]),
+                "webhook_deliveries": (
+                    self._state.webhook_deliveries,
+                    lambda item: (item.delivered_at or never) if item.status == "succeeded" else never,
+                ),
+                "notifications": (
+                    self._state.notifications,
+                    lambda item: (
+                        (item.get("sent_at") or item["scheduled_at"])
+                        if item["status"] == "succeeded"
+                        else never
+                    ),
+                ),
                 "import_runs": (
                     self._state.import_runs,
                     lambda item: item.finished_at or never,
                 ),
                 "provider_operations": (
                     self._state.provider_operations,
-                    lambda item: item.finished_at or never,
+                    lambda item: (item.finished_at or never) if item.state in TERMINAL_OPERATIONS else never,
                 ),
-                "metric_batches": (self._state.metric_batches, lambda item: item),
                 "closed_challenges": (self._state.challenges, lambda item: item.resolved_at or never),
             }
-            # порядок фиксирован: доставки удалённых событий прибавляются к счёту `webhook_deliveries`
+            # Keep delivery work until an explicit terminal success.
+            cleanups["events"] = (self._state.events, lambda item: item[0].occurred_at)
+            cleanups["lease_history"] = (self._state.history, lambda item: item.released_at or never)
             for name in [name for name in cleanups if name in names]:
                 collection, timestamp = cleanups[name]
                 retention_key = "deliveries" if name in {"webhook_deliveries", "notifications"} else name
                 cutoff = now - retention[retention_key]
-                if isinstance(collection, list):
+                if name == "events":
+
+                    def event_expired(item: tuple[Event, UUID, bool], ordinary: datetime = cutoff) -> bool:
+                        event, _, external = item
+                        deadline = shorter.get(event.type, ordinary) if external else ordinary
+                        return event.occurred_at < deadline
+
+                    held = {row.event_id for row in self._state.webhook_deliveries.values()}
+                    for notification in self._state.notifications.values():
+                        if notification["status"] != "succeeded":
+                            held.update(notification["event_ids"])
                     old_count = len(collection)
-                    cursor_floor = min(self._state.cursors.values()) if self._state.cursors else None
-                    cursor_holders = (
-                        tuple(
-                            sorted(
-                                consumer
-                                for consumer, cursor in self._state.cursors.items()
-                                if cursor == cursor_floor
-                            )
-                        )
-                        if cursor_floor is not None
-                        else ()
-                    )
-                    gone = (
-                        {
-                            item[0].event_id
-                            for item in collection
-                            if timestamp(item) < cutoff
-                            and (cursor_floor is None or item[0].id < cursor_floor)
+                    for external in (True, False):
+                        readers = {
+                            key: value
+                            for key, value in self._state.cursors.items()
+                            if external or not self._state.cursor_external_only.get(key, False)
                         }
-                        if name == "events"
-                        else set()
-                    )
-                    collection[:] = [
-                        item
-                        for item in collection
-                        if timestamp(item) >= cutoff
-                        or (name == "events" and cursor_floor is not None and item[0].id >= cursor_floor)
-                    ]
-                    result[name] = old_count - len(collection)
-                    if name == "events":
-                        retained = sum(
-                            timestamp(item) < cutoff and item[0].id >= cursor_floor
+                        floor = min(readers.values(), default=None)
+                        if floor is not None:
+                            retained = sum(
+                                event_expired(item) and item[2] == external and item[0].id >= floor
+                                for item in collection
+                            )
+                            if retained:
+                                result["events_retained"] = result.get("events_retained", 0) + retained
+                                for consumer, cursor_id in readers.items():
+                                    if cursor_id == floor:
+                                        label = f"events_held_by:{consumer}"
+                                        result[label] = result.get(label, 0) + retained
+                        collection[:] = [
+                            item
                             for item in collection
-                            if cursor_floor is not None
-                        )
-                        if retained:
-                            result["events_retained"] = retained
-                            for consumer in cursor_holders:
-                                result[f"events_held_by:{consumer}"] = retained
-                        orphaned = [
-                            delivery_id
-                            for delivery_id, row in self._state.webhook_deliveries.items()
-                            if row.event_id in gone
+                            if item[2] != external
+                            or (
+                                not event_expired(item)
+                                and not (
+                                    cycles
+                                    and early is not None
+                                    and self._cycle_expired(item[0], item[1], item[2], early)
+                                )
+                            )
+                            or item[0].event_id in held
+                            or (floor is not None and item[0].id >= floor)
                         ]
-                        for delivery_id in orphaned:
-                            del self._state.webhook_deliveries[delivery_id]
-                        result["webhook_deliveries"] = result.get("webhook_deliveries", 0) + len(orphaned)
+                    if cycles:
+                        for event, _, external in self._state.events:
+                            if event.lease_id is not None and (
+                                event.type in PROXY_EVENTS or (not external and event.type in LEASE_EVENTS)
+                            ):
+                                keep_history.add(event.lease_id)
+                    result[name] = old_count - len(collection)
+                elif isinstance(collection, list):
+                    old_count = len(collection)
+                    collection[:] = [item for item in collection if timestamp(item) >= cutoff]
+                    result[name] = old_count - len(collection)
                 else:
                     retained_owners = (
                         {row.owner_lease_id for row in self._state.proxy_allocations.values()}
                         if name == "lease_history"
                         else set()
                     )
+                    if name == "lease_history" and cycles and early is not None:
+                        cutoff = max(cutoff, early)
+                        retained_owners.update(keep_history)
                     keys = [
                         key
                         for key, item in collection.items()
-                        if timestamp(item) < cutoff and key not in retained_owners
+                        if key not in retained_owners
+                        and (
+                            timestamp(item) < cutoff
+                            or (
+                                name == "provider_operations"
+                                and early is not None
+                                and item.request_key is None
+                                and timestamp(item) < early
+                            )
+                        )
                     ]
                     for key in keys:
                         del collection[key]
@@ -5684,11 +5500,19 @@ class MemoryStore(Store):
                         ]:
                             del self._state.import_items[item_key]
                     if name == "lease_history":
-                        for lease_id in [k for k in self._state.history_spaces if k not in collection]:
-                            del self._state.history_spaces[lease_id]
+                        for lease_id in keys:
+                            self._state.history_spaces.pop(lease_id, None)
+                            self._state.history_tokens.pop(lease_id, None)
                     result[name] = len(keys)
             if "proxy_allocations" in names:
-                cutoff = now - max(retention["lease_history"], retention["operation_keys"])
+                ordinary, unkeyed = allocation_cutoffs(now, retention, early if cycles else None)
+                protected_spaces = set()
+                if unkeyed > ordinary:
+                    protected_spaces = {
+                        key.space_id
+                        for (ns, _), key in self._state.operation_keys.items()
+                        if ns == key_namespace(key.space_id, LEASE_FAMILY) and key.expires_at > now
+                    }
                 referenced = {row.proxy_allocation_id for row in self._state.history.values()}
                 referenced.update(self._state.binding_allocations.values())
                 referenced.update(
@@ -5699,40 +5523,12 @@ class MemoryStore(Store):
                     for row in self._state.proxy_allocations.values()
                     if row.state == "released"
                     and row.ended_at is not None
-                    and row.ended_at < cutoff
+                    and row.ended_at < (ordinary if row.space_id in protected_spaces else unkeyed)
                     and row.id not in referenced
                 ]
                 for allocation_id in gone_allocations:
                     del self._state.proxy_allocations[allocation_id]
                 result["proxy_allocations"] = len(gone_allocations)
-            for name, size in (("rollup_hours", BucketSize.HOUR), ("rollup_days", BucketSize.DAY)):
-                if name not in names:
-                    continue
-                cutoff = now - retention[name]
-                rollup_keys = [
-                    key
-                    for key in self._state.rollups
-                    if key.bucket_size == size and key.bucket_start < cutoff
-                ]
-                for rollup_key in rollup_keys:
-                    del self._state.rollups[rollup_key]
-                result[name] = len(rollup_keys)
-            if "field_hours" in names:
-                cutoff = now - retention["field_hours"]
-                stale_hours = [key for key in self._state.field_hour_coverage if key[1] < cutoff]
-                for coverage_key in stale_hours:
-                    del self._state.field_hour_coverage[coverage_key]
-                for hour_key in [key for key in self._state.field_hours if key[3] < cutoff]:
-                    del self._state.field_hours[hour_key]
-                result["field_hours"] = len(stale_hours)
-            if "field_samples" in names:
-                cutoff = now - retention["field_samples"]
-                stale_samples = [key for key in self._state.field_sample_coverage if key[2] < cutoff]
-                for sample_coverage in stale_samples:
-                    del self._state.field_sample_coverage[sample_coverage]
-                for sample_key in [key for key in self._state.field_samples if key[4] < cutoff]:
-                    del self._state.field_samples[sample_key]
-                result["field_samples"] = len(stale_samples)
             if "field_changes" in names:
                 cutoff = now - retention["field_changes"]
                 latest: dict[tuple[UUID, UUID, str], tuple[datetime, int]] = {}

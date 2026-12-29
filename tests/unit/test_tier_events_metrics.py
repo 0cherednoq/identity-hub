@@ -113,4 +113,3 @@ async def test_broken_metrics_backend_never_breaks_domain_operations() -> None:
     async with lease.operation("view_balance"):
         pass
     await lease.release()
-    await hub._metrics_reporter.collect()

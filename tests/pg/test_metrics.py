@@ -6,7 +6,7 @@ import pytest
 
 from identity_hub.events import EventDraft
 from identity_hub.hub import IdentityHub, SpaceHandle
-from identity_hub.metrics import RecordingMetrics
+from identity_hub.metrics import RecordingMetrics, collect_gauges
 from tests.pg.helpers import make_identity
 
 pytestmark = pytest.mark.pg
@@ -29,7 +29,7 @@ async def test_metrics_hook_called_at_required_points(hub: IdentityHub, space: S
     async with space._tx() as tx:
         await space._emit(tx, EventDraft("pool.capacity.low", actor="metrics"))
     await hub.dispatcher.drain()
-    await hub._metrics_reporter.collect()
+    await collect_gauges(hub)
 
     names = {event.name for event in metrics.events}
     assert names >= {

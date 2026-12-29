@@ -1,13 +1,12 @@
-"""IMP-23 (I8.8a): `space.admin`, `space.analytics`, `space.maintenance`."""
+"""IMP-23 (I8.8a): `space.admin`, `space.maintenance`."""
 
 from __future__ import annotations
 
-from datetime import timedelta
 from uuid import uuid4
 
 import pytest
 
-from identity_hub import IdentityCreate, IdentityHub, Lifecycle, SpaceHandle
+from identity_hub import IdentityCreate, Lifecycle, SpaceHandle
 
 pytestmark = [pytest.mark.conformance]
 
@@ -40,13 +39,6 @@ async def test_admin_audit_records_event(space: SpaceHandle) -> None:
     )
     page = await space.admin.event_page()
     assert any(item.type == "admin.bulk.executed" for item in page.items)
-
-
-async def test_analytics_reports(hub_under_test: IdentityHub, space: SpaceHandle) -> None:
-    now = hub_under_test.clock.now()
-    funnel = await space.analytics.funnel(start=now - timedelta(days=1), end=now)
-    utilization = await space.analytics.utilization(start=now - timedelta(days=1), end=now)
-    assert funnel is not None and utilization is not None
 
 
 async def test_maintenance_operations(space: SpaceHandle) -> None:

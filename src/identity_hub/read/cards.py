@@ -43,7 +43,7 @@ class RegionInfo:
     state: str
     code: str | None
     until: datetime | None
-    changed_at: datetime
+    changed_at: datetime | None
     source: str
     changed_by: str | None
     reason: str | None
@@ -53,6 +53,8 @@ class RegionInfo:
     pending_observation: str | None
     version: int
     retryable: bool | None = None
+    last_authenticated_at: datetime | None = None
+    last_session_invalid_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +234,8 @@ def _region_info(region: str, key: str, state: RegionState) -> RegionInfo:
         pending_observation=state.pending_observation,
         version=state.version,
         retryable=state.retryable,
+        last_authenticated_at=state.last_authenticated_at,
+        last_session_invalid_at=state.last_session_invalid_at,
     )
 
 
@@ -288,7 +292,7 @@ class CardsMixin(SpaceBase):
                 identity.lifecycle,
                 None,
                 None,
-                identity.updated_at,
+                identity.lifecycle_changed_at,
                 "command",
                 None,
                 None,
@@ -304,7 +308,7 @@ class CardsMixin(SpaceBase):
                 identity.availability,
                 None,
                 identity.availability_until,
-                identity.updated_at,
+                identity.availability_changed_at,
                 "command",
                 None,
                 None,

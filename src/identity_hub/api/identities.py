@@ -106,6 +106,10 @@ class Identity:
     revision: int
     created_at: datetime
     updated_at: datetime
+    first_authenticated_at: datetime | None
+    lifecycle_changed_at: datetime | None
+    availability_changed_at: datetime | None
+    last_leased_at: datetime | None
 
     @property
     def ref(self) -> IdentityRef:
@@ -123,6 +127,10 @@ class Identity:
             standing_code=row.standing_code,
             standing_until=row.standing_until,
             auth=AuthState(row.auth_state),
+            first_authenticated_at=row.first_authenticated_at,
+            lifecycle_changed_at=row.lifecycle_changed_at,
+            availability_changed_at=row.availability_changed_at,
+            last_leased_at=row.last_leased_at,
             auth_code=auth_code,
             availability=Availability(row.availability),
             availability_until=row.availability_until,

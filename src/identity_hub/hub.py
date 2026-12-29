@@ -17,7 +17,6 @@ from identity_hub._space import SpaceBase, logger
 from identity_hub.acceptance import AcceptanceWorker
 from identity_hub.admin_audit import AdminAuditMixin
 from identity_hub.api.admin import Admin
-from identity_hub.api.analytics import Analytics
 from identity_hub.api.auth import Auth
 from identity_hub.api.data import IdentityData
 from identity_hub.api.fields import Fields
@@ -36,6 +35,7 @@ from identity_hub.dispatch.dispatcher import Dispatcher
 from identity_hub.dispatch.notifications import NotificationDispatcher, TelegramTransport
 from identity_hub.dispatch.webhooks import WebhookDispatcher, WebhookPolicy
 from identity_hub.doctor import Doctor
+from identity_hub.domain.retention import SHORT_WINDOWS
 from identity_hub.errors import (
     AlreadyExists,
     Blocker,
@@ -48,7 +48,6 @@ from identity_hub.errors import (
     describe_error,
 )
 from identity_hub.events import EventDraft
-from identity_hub.field_totals import FieldTotals
 from identity_hub.heartbeat import HeartbeatBatcher
 from identity_hub.identities import IdentitiesMixin
 from identity_hub.identity_data import IdentityDataMixin
@@ -56,13 +55,7 @@ from identity_hub.importing import ImportingMixin, ImportRunner
 from identity_hub.links import LinksMixin
 from identity_hub.logging import LeaseLogPolicy, LeaseLogSink
 from identity_hub.maintenance import Maintenance, MaintenanceSchedule
-from identity_hub.metrics import (
-    CompositeMetrics,
-    MetricsHook,
-    MetricsReporter,
-    NullMetrics,
-    RollupMetricsBuffer,
-)
+from identity_hub.metrics import MetricsHook, NullMetrics
 from identity_hub.pool import PoolsMixin
 from identity_hub.protocols import TCreds, TSession
 from identity_hub.provider_worker import ProviderOperationsWorker
@@ -70,7 +63,6 @@ from identity_hub.proxies import ProxiesMixin, ProxyHealthPolicy
 from identity_hub.proxy_recovery import ProxyRecovery
 from identity_hub.read.access import AccessMixin
 from identity_hub.read.admin_state import AdminStateMixin
-from identity_hub.read.analytics import AnalyticsMixin
 from identity_hub.read.background import BackgroundSnapshot
 from identity_hub.read.cards import CardsMixin
 from identity_hub.read.deliveries import DeliveriesReadMixin
@@ -82,7 +74,6 @@ from identity_hub.read.proxies import ProxyReadMixin
 from identity_hub.read.search import SearchMixin
 from identity_hub.read.services import ServiceDescriptor
 from identity_hub.revalidation import RevalidationMixin
-from identity_hub.rollups import StatsRollups
 from identity_hub.secrets_admin import CredentialsMixin, SecretsAdminMixin, SessionRevokeMixin
 from identity_hub.service import Service
 from identity_hub.service_definitions import (
@@ -92,7 +83,6 @@ from identity_hub.service_definitions import (
     validate_template,
 )
 from identity_hub.service_views import ServiceViews
-from identity_hub.snapshots import StateSnapshots
 from identity_hub.state import StateMixin
 from identity_hub.store.base import ServiceRow, SpaceRef, Store
 from identity_hub.sync import SyncMixin
@@ -124,15 +114,31 @@ class Retention:
     operation_keys: timedelta = timedelta(days=7)
     import_runs: timedelta = timedelta(days=90)
     provider_operations: timedelta = timedelta(days=30)
-    rollup_minutes: timedelta = timedelta(hours=48)
-    rollup_hours: timedelta = timedelta(days=90)
-    rollup_days: timedelta = timedelta(days=730)
-    state_snapshots: timedelta = timedelta(days=365)
-    metric_batches: timedelta = timedelta(days=7)  # квитанции записи метрик (защита от повтора пачки)
     closed_challenges: timedelta = timedelta(days=30)  # закрытые вопросы платформы
     field_changes: timedelta = timedelta(days=365)  # журнал полей; последняя строка поля остаётся
-    field_hours: timedelta = timedelta(days=730)  # приросты полей по часам
-    field_samples: timedelta = timedelta(days=730)  # срезы остатков полей на начало часа
+
+    # Optional early cleanup of closed work, independent of the reporting process.
+    completed_work: timedelta | None = None
+    login_failures: timedelta | None = None
+    auth_changes: timedelta | None = None
+    identity_updates: timedelta | None = None
+    session_updates: timedelta | None = None
+    released_allocations: timedelta | None = None
+
+    @classmethod
+    def compact(cls, details: timedelta = timedelta(days=2)) -> Self:
+        """Короткая история частых операций, включая все обновления сессий.
+
+        По умолчанию два дня подробностей дают запас на сбор закрытых суток.
+        Срок ответов с ключом, аудит других типов и защита доставки не меняются.
+        """
+        return cls(**dict.fromkeys(SHORT_WINDOWS, details))
+
+    def __post_init__(self) -> None:
+        for name in SHORT_WINDOWS:
+            window = getattr(self, name)
+            if window is not None and window <= timedelta(0):
+                raise ValueError(f"{name} must be positive")
 
 
 class IdentityHub:
@@ -226,18 +232,7 @@ class IdentityHub:
         self.maintenance = Maintenance(self, maintenance)
         self.dispatcher.add_pump(self.maintenance.run_due)
         self.doctor = Doctor(self)
-        self._metric_rollups = RollupMetricsBuffer(self)
-        self.metrics: MetricsHook = CompositeMetrics(self._metric_rollups, metrics or NullMetrics())
-        self.dispatcher.add_pump(self._metric_rollups.flush)
-        self._metrics_reporter = MetricsReporter(self)
-        self.dispatcher.add_pump(self._metrics_reporter.run_due)
-        self._rollups = StatsRollups(self)
-        self.dispatcher.add_consumer("stats-rollups", self._rollups.handle_events, include_internal=True)
-        self.dispatcher.add_pump(self._rollups.run_due)
-        self._state_snapshots = StateSnapshots(self)
-        self.dispatcher.add_pump(self._state_snapshots.run_due)
-        self._field_totals = FieldTotals(self)
-        self.dispatcher.add_pump(self._field_totals.run_due)
+        self.metrics: MetricsHook = metrics if metrics is not None else NullMetrics()
         self.events = self.dispatcher  # hub.events.subscribe(name, fn, types=...) — ТЗ §11
         # external_ref и labels (телефон, email) не уходят в события и вебхуки (D-152)
         self.redact_refs_in_events = redact_refs_in_events
@@ -440,32 +435,15 @@ class IdentityHub:
         )
         self._started = True
 
-    async def flush_metrics(self) -> int:
-        """Записать накопленные метрики в rollups; возвращает число записанных значений.
-
-        В процессе с диспетчером это делает он сам. Воркеру без диспетчера стоит вызывать метод
-        периодически, иначе телеметрия остаётся в памяти (с пределом) и теряется при остановке.
-        """
-        total = 0
-        for _ in range(self._metric_rollups.max_retries + 1):
-            written = await self._metric_rollups.flush()
-            total += written
-            if not self._metric_rollups._retries:
-                break
-        return total
-
     async def aclose(self) -> None:
-        """Штатно завершить работу хаба: сбросить буферы и закрыть созданный хабом HTTP-клиент.
+        """Записать потери аренд и закрыть созданный хабом транспорт Telegram.
 
-        Записывает накопленные метрики и события `worker.leases_lost`, закрывает транспорт
-        Telegram, если его создал хаб. Повторный вызов безопасен. Сессии БД и диспетчер,
-        запущенный через `dispatcher.running()`, закрывает вызывающий.
+        Повторный вызов безопасен. Сессии БД и диспетчер закрывает вызывающий.
         """
-        for label, step in (("метрики", self.flush_metrics), ("потери аренд", self.flush_lease_losses)):
-            try:
-                await step()
-            except Exception as exc:
-                logger.warning("закрытие хаба: %s не записаны: %s", label, describe_error(exc))
+        try:
+            await self.flush_lease_losses()
+        except Exception as exc:
+            logger.warning("закрытие хаба: потери аренд не записаны: %s", describe_error(exc))
         if self._owns_telegram_transport and not self._closed:
             close = getattr(self._notification_dispatcher.transport, "aclose", None)
             if close is not None:
@@ -657,7 +635,6 @@ class Spaces:
 
 class SpaceHandle(
     AdminStateMixin,
-    AnalyticsMixin,
     AdminAuditMixin,
     CardsMixin,
     AccessMixin,
@@ -748,11 +725,6 @@ class SpaceHandle(
     def admin(self) -> Admin:
         """Read-модели админки и аудит её действий (IMP-23)."""
         return Admin(self)
-
-    @cached_property
-    def analytics(self) -> Analytics:
-        """Аналитические отчёты из rollups и снимков состояния (IMP-23)."""
-        return Analytics(self)
 
     @cached_property
     def maintenance(self) -> SpaceMaintenance:

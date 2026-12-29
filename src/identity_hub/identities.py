@@ -396,7 +396,9 @@ class IdentitiesMixin(SpaceBase):
             "auth",
             DEFAULT_SLOT,
             None,
-            RegionState(state=prepared.row.auth_state, changed_at=now, change_source=source),
+            RegionState(
+                state=prepared.row.auth_state, changed_at=now, change_source=source
+            ).record_auth_entry(now),
         )
         if prepared.links:
             targets = set(prepared.links.values())

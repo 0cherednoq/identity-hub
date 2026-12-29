@@ -2,7 +2,7 @@
 
 This runbook is for maintainers releasing `identity-hub`. The `master` branch publishes the
 1.x line to PyPI using Trusted Publishing. The `next` branch releases 2.x alphas through
-GitHub with verified distributions.
+GitHub. A separate, explicit PyPI publication can reuse the verified GitHub assets.
 
 ## Configure PyPI publishing for the 1.x line
 
@@ -57,8 +57,7 @@ The workflow in `master` also uploads the distributions to PyPI.
 The `next` branch carries the `2.0.0aN` line while `master` keeps `1.x`. Its pinned artifacts are
 available directly from the GitHub pre-release.
 
-1. Keep `2.x` on GitHub while `1.x` is still in alpha. Consumers that install from PyPI continue
-   to resolve the `1.x` line.
+1. Pin the exact alpha in consuming applications. Both major versions have pre-releases on PyPI.
 2. Set the version to `2.0.0aN` on `next` and add its `CHANGELOG.md` section with the schema revision.
 3. Create the GitHub Release with target `next`, tag `v2.0.0aN`, and the **pre-release** option, so it is
    not shown as the latest release.
@@ -67,6 +66,11 @@ available directly from the GitHub pre-release.
 
 Projects that use `next` need their own database or `db_schema`: after its migrations, `1.x` processes
 refuse to start on the same schema.
+
+For a requested PyPI publication from `next`, wait for both GitHub assets. Use the existing
+`release.yml` manual workflow with the approved publication ref and `release_tag` set to the
+published tag. It verifies the attestation for each asset before uploading to PyPI. Do not rebuild.
+Verify that SHA-256 digests for the wheel and sdist match between GitHub and PyPI.
 
 ## Verify the release
 
@@ -78,7 +82,7 @@ refuse to start on the same schema.
    ```bash
    uv venv --python 3.12 /tmp/identity-hub-release-check
    uv pip install --python /tmp/identity-hub-release-check/bin/python \
-     "identity-hub[postgres,alembic] @ https://github.com/0cherednoq/identity-hub/releases/download/v2.0.0a1/identity_hub-2.0.0a1-py3-none-any.whl"
+     "identity-hub[postgres,alembic] @ https://github.com/0cherednoq/identity-hub/releases/download/v2.0.0a2/identity_hub-2.0.0a2-py3-none-any.whl"
    /tmp/identity-hub-release-check/bin/identity-hub --help
    ```
 

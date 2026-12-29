@@ -21,14 +21,11 @@ from identity_hub.clock import Clock
 from identity_hub.domain.credentials import is_login_candidate
 from identity_hub.domain.field_aggregate import AggregateSpec, FieldAggregate
 from identity_hub.domain.field_changes import FieldChange
-from identity_hub.domain.field_series import FieldBalance, FieldHourTotals
 from identity_hub.domain.profile_query import ProfileCondition, ProfileEquality, ProfileSort
 from identity_hub.domain.regions import RegionState
 from identity_hub.enums import AccountStatus, LeaseEndReason
 from identity_hub.errors import ValidationFailed
 from identity_hub.events import Event, EventDraft, event_data
-from identity_hub.rollups import BucketSize, RollupDelta, RollupRow
-from identity_hub.snapshots import StateSnapshotFrame
 
 if TYPE_CHECKING:
     from identity_hub.store.facets import FacetFilters
@@ -315,7 +312,7 @@ class AttentionIdentityRow:
     requirements: tuple[dict[str, Any], ...]
     regions: tuple[tuple[str, str, RegionState], ...]
     challenge: AttentionChallengeRow | None
-    updated_at: datetime
+    availability_changed_at: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,6 +369,9 @@ class IdentityRow:
     normalized_ref: str = ""  # Service.normalize_ref(external_ref), IMP-08
     normalize_version: int = 0
     revision: int = 0  # число команд, изменивших агрегат (IMP-07, D-205)
+    first_authenticated_at: datetime | None = None  # первая известная авторизация default
+    lifecycle_changed_at: datetime | None = None
+    availability_changed_at: datetime | None = None
     last_leased_at: datetime | None = None  # последний захват аренды (IMP-01, D-209)
     # место в порядке выборки LRU: захват ставит время, исчерпанная квота переносит в хвост (N1.3b)
     pick_order_at: datetime | None = None
@@ -739,6 +739,8 @@ class ProxyRow:
     status_changed_at: datetime
     status_source: str
     checked_at: datetime | None
+    last_check_success_at: datetime | None
+    last_check_failure_at: datetime | None
     pinned_until: datetime | None
     pending_observation: str | None
     max_identities: int | None
@@ -798,6 +800,8 @@ class ProxyReadRow:
     status_changed_at: datetime
     status_source: str
     checked_at: datetime | None
+    last_check_success_at: datetime | None
+    last_check_failure_at: datetime | None
     pinned_until: datetime | None
     pending_observation: str | None
     max_identities: int | None
@@ -1189,6 +1193,7 @@ class LeaseHistoryRow:
     hold_deadline: datetime | None = None
     priority: int = 0
     proxy_allocation_id: UUID | None = None
+    exclusive: bool | None = None
     proxy_request: dict[str, Any] | None = None
 
 
@@ -1749,49 +1754,6 @@ class StoreTx(ABC):
 
     # --------------------------------------------------------- часы и срезы полей (BN5.5)
 
-    @abstractmethod
-    async def field_hours_bounds(self) -> tuple[datetime | None, datetime | None]:
-        """Последний пересчитанный час пространства и время первой строки его журнала полей."""
-
-    @abstractmethod
-    async def rebuild_field_hours(self, start: datetime, end: datetime) -> int:
-        """Пересчитать часы `[start, end)` пространства из журнала целиком; вернуть число строк итогов.
-
-        Границы — начала часов UTC. Итоги этих часов заменяются, а сами часы отмечаются
-        пересчитанными, поэтому час без изменений читается как ноль. Повтор даёт тот же
-        результат. В прирост входят только строки `change` с числовой разницей.
-        """
-
-    @abstractmethod
-    async def read_field_hours(
-        self, service: str, field: str, start: datetime, end: datetime
-    ) -> dict[datetime, FieldHourTotals]:
-        """Итоги пересчитанных часов `[start, end)` поля; пересчитанный час без изменений — нули."""
-
-    @abstractmethod
-    async def save_field_samples(
-        self,
-        service: str,
-        taken_at: datetime,
-        samples: Mapping[str, Sequence[FieldBalance]],
-        *,
-        source: str,
-    ) -> int:
-        """Заменить срез сервиса на `taken_at`: остатки полей по `standing`; вернуть число строк.
-
-        Ключи `samples` — все поля среза: поле без строк отмечается срезом без аккаунтов.
-        """
-
-    @abstractmethod
-    async def read_field_samples(
-        self, service: str, field: str, start: datetime, end: datetime
-    ) -> dict[datetime, tuple[FieldBalance, ...]]:
-        """Срезы поля `start <= taken_at < end`, строки по возрастанию `standing`.
-
-        Срез, в который поле входило, но без аккаунтов со значением, — пустой кортеж. Срез без
-        этого поля в ответ не попадает.
-        """
-
     # --------------------------------------------------------- связи (P2.6)
 
     @abstractmethod
@@ -1818,11 +1780,6 @@ class StoreTx(ABC):
     @abstractmethod
     async def bindings_for(self, ids: Sequence[UUID]) -> dict[UUID, ProxyRow]:
         """Привязанные прокси нескольких аккаунтов одним запросом (`I6.2`)."""
-        ...
-
-    @abstractmethod
-    async def last_lease_for(self, ids: Sequence[UUID]) -> dict[UUID, LeaseHistoryRow]:
-        """Последняя запись истории аренд каждого аккаунта одним запросом (`I6.2`)."""
         ...
 
     @abstractmethod
@@ -2921,54 +2878,6 @@ class Store(ABC):
         """
 
     @abstractmethod
-    async def rollup_source_events(self, space_slug: str, start: datetime, end: datetime) -> list[Event]:
-        """Read committed internal and external events in an occurrence-time range."""
-
-    @abstractmethod
-    async def replace_rollups(self, rows: Sequence[RollupRow]) -> None:
-        """Upsert absolute values for rollup keys; repeating the call is a no-op."""
-
-    @abstractmethod
-    async def apply_metric_rollup_batch(self, batch_id: UUID, rows: Sequence[RollupDelta]) -> bool:
-        """Apply a buffered metric batch exactly once and return whether it was new."""
-
-    @abstractmethod
-    async def event_rollup_rows(
-        self, space_id: UUID, bucket_size: BucketSize, start: datetime, end: datetime
-    ) -> list[RollupRow]:
-        """Корзины событий пространства заданного размера в `[start, end)`, без `telemetry.*`."""
-
-    @abstractmethod
-    async def clear_rollups(self, space_id: UUID, start: datetime, end: datetime) -> int: ...
-
-    @abstractmethod
-    async def purge_minute_rollups(self, before: datetime) -> int: ...
-
-    @abstractmethod
-    async def read_rollups(
-        self,
-        space_slug: str,
-        *,
-        metric: str,
-        bucket_size: BucketSize,
-        start: datetime,
-        end: datetime,
-        service: str | None,
-        dims: tuple[tuple[str, str], ...] | None,
-    ) -> list[RollupRow]: ...
-
-    @abstractmethod
-    async def capture_state_snapshot(self, taken_at: datetime, *, source: str) -> int: ...
-
-    @abstractmethod
-    async def read_state_snapshots(
-        self, space_slug: str, start: datetime, end: datetime
-    ) -> list[StateSnapshotFrame]: ...
-
-    @abstractmethod
-    async def purge_state_snapshots(self, before: datetime) -> int: ...
-
-    @abstractmethod
     def listen(self, channel: str) -> AbstractAsyncContextManager[asyncio.Event | None]:
         """Подписка на NOTIFY: событие взводится при уведомлении; None — LISTEN недоступен (опрос)."""
 
@@ -3050,22 +2959,35 @@ class Store(ABC):
 
     @abstractmethod
     async def cleanup_maintenance(
-        self, retention: Mapping[str, timedelta], names: frozenset[str], *, batch_size: int = 1000
+        self,
+        retention: Mapping[str, timedelta],
+        names: frozenset[str],
+        *,
+        batch_size: int = 1000,
+        pause_seconds: float = 0.0,
     ) -> dict[str, int]:
         """Удалить по времени хранилища данные категорий `names`; вернуть число строк по категориям.
 
         Категории: `quota_windows` (завершившиеся окна), `operation_keys` (истёкшие ключи),
         `lease_logs`, `lease_history` (закрытые аренды), `webhook_deliveries`, `notifications`,
-        `events`, `import_runs`, `provider_operations` (завершённые), `metric_batches`,
-        `closed_challenges`, `rollup_hours`, `rollup_days`, `field_changes` (журнал полей: последняя
-        строка каждого поля аккаунта остаётся независимо от возраста), `field_hours` (пересчитанные
-        часы полей), `field_samples` (срезы остатков полей). Срок берётся из `retention`
+        `events`, `import_runs`, `provider_operations` (завершённые),
+        `closed_challenges`, `field_changes` (последняя строка поля аккаунта сохраняется).
+        Срок берётся из `retention`
         по имени категории; у `webhook_deliveries` и `notifications` общий срок `deliveries`, у
         `quota_windows` срока нет.
 
-        Вместе с событиями удаляются их доставки вебхуков; они входят в счёт `webhook_deliveries`.
+        При совместной уборке events и lease_history срок completed_work позволяет
+        раньше удалить подробности закрытых циклов. Для операций провайдера этот
+        срок применим только к завершённым запросам без request_key.
+        При уборке events сроки login_failures, auth_changes, identity_updates
+        и session_updates относятся к отдельным внешним типам из EVENT_WINDOWS.
+        Якорь курсора и непрочитанные события остаются. Срок released_allocations
+        позволяет убрать назначения без удерживающих ссылок и ключей выдачи.
+        События с доставкой вебхука или незавершённым уведомлением защищены.
         Удаление идёт пачками не больше `batch_size` строк, каждая — в своей транзакции: сбой
         посреди чистки не откатывает уже удалённое, а долгая транзакция не держит блокировки.
+        PostgreSQL ждёт pause_seconds после полной пачки, уже вернув подключение в пул.
+        В памяти нет отдельных транзакций и нет паузы.
         """
 
     # --------------------------------------------------------- doctor / rotate-key (P9.2)

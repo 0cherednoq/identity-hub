@@ -30,7 +30,7 @@ class HumanQueueItem:
     urgency: QueueUrgency
     deadline: datetime | None
     expired: bool
-    occurred_at: datetime
+    occurred_at: datetime | None
     action_tab: Literal["state", "verification"]
     action_available: bool
     action_unavailable_reason: str
@@ -75,7 +75,7 @@ def _item(
     key: str,
     reason: str,
     deadline: datetime | None,
-    occurred_at: datetime,
+    occurred_at: datetime | None,
     now: datetime,
     tab: Literal["state", "verification"],
     details: dict[str, str | int | float | bool | None],
@@ -135,7 +135,7 @@ def _items(fact: AttentionIdentityRow, now: datetime, service: Any) -> list[Huma
                 key=code,
                 reason=f"Требование платформы: {code}",
                 deadline=_datetime(requirement.get("deadline")),
-                occurred_at=_datetime(requirement.get("since")) or fact.updated_at,
+                occurred_at=_datetime(requirement.get("since")),
                 now=now,
                 tab="verification",
                 details={"code": code, "instruction": None},
@@ -191,7 +191,7 @@ def _items(fact: AttentionIdentityRow, now: datetime, service: Any) -> list[Huma
                 key="availability",
                 reason="Аккаунт находится в карантине",
                 deadline=None,
-                occurred_at=fact.updated_at,
+                occurred_at=fact.availability_changed_at,
                 now=now,
                 tab="state",
                 details={"error_score": fact.error_score},

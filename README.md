@@ -1,7 +1,7 @@
 # Identity Hub
 
 [![CI](https://github.com/0cherednoq/identity-hub/actions/workflows/library-ci.yml/badge.svg)](https://github.com/0cherednoq/identity-hub/actions/workflows/library-ci.yml)
-[![PyPI 1.x](https://img.shields.io/pypi/v/identity-hub.svg?label=PyPI%201.x&cacheSeconds=300)](https://pypi.org/project/identity-hub/)
+[![PyPI](https://img.shields.io/pypi/v/identity-hub.svg?cacheSeconds=300)](https://pypi.org/project/identity-hub/)
 [![Python](https://img.shields.io/pypi/pyversions/identity-hub.svg?cacheSeconds=300)](https://pypi.org/project/identity-hub/)
 [![License](https://img.shields.io/pypi/l/identity-hub.svg?cacheSeconds=300)](LICENSE)
 
@@ -17,10 +17,19 @@ Telegram, бирж или других платформ. Она не являе�
 
 ## Установка через uv
 
-Альфа `2.0.0a1` с PostgreSQL и миграциями Alembic доступна в GitHub Releases.
+Для установки альфы `2.0.0a2` с PostgreSQL и миграциями Alembic из PyPI закрепите версию.
 
 ```bash
-uv add "identity-hub[postgres,alembic] @ https://github.com/0cherednoq/identity-hub/releases/download/v2.0.0a1/identity_hub-2.0.0a1-py3-none-any.whl"
+uv add "identity-hub[postgres,alembic]==2.0.0a2"
+```
+
+При обновлении до схемы `0065` сначала прочитайте [инструкцию по миграции](docs/upgrade.md).
+Встроенные сводки удаляются. [Отдельная аналитика](docs/admin/ANALYTICS.md) по умолчанию отключена.
+
+Тот же пакет доступен в GitHub Releases.
+
+```bash
+uv add "identity-hub[postgres,alembic] @ https://github.com/0cherednoq/identity-hub/releases/download/v2.0.0a2/identity_hub-2.0.0a2-py3-none-any.whl"
 ```
 
 Линейка `1.x` устанавливается из PyPI и требует отдельной схемы PostgreSQL.

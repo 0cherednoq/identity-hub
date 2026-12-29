@@ -35,11 +35,20 @@ def memory_hub() -> IdentityHub:
 @pytest.mark.parametrize(
     ("principal", "status", "payload"),
     [
-        (Principal("Оператор"), 200, {"name": "Оператор", "permissions": ["read"], "spaces": None}),
+        (
+            Principal("Оператор"),
+            200,
+            {"name": "Оператор", "analytics": "off", "permissions": ["read"], "spaces": None},
+        ),
         (
             Principal("Оператор", frozenset({"write", "read"}), frozenset({"test", "prod"})),
             200,
-            {"name": "Оператор", "permissions": ["read", "write"], "spaces": ["prod", "test"]},
+            {
+                "name": "Оператор",
+                "analytics": "off",
+                "permissions": ["read", "write"],
+                "spaces": ["prod", "test"],
+            },
         ),
         (None, 401, {"error": {"code": "unauthorized", "message": "Требуется вход", "details": []}}),
         (

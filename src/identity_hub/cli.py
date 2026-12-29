@@ -10,7 +10,6 @@ import logging
 import os
 import sys
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import datetime
 from typing import cast
 from urllib.parse import urlsplit
 
@@ -69,36 +68,6 @@ def _parser() -> argparse.ArgumentParser:
     _factory_argument(renormalize, inherited=True)
     renormalize.add_argument("--service", required=True, help="имя сервиса")
     renormalize.add_argument("--batch-size", type=int, default=1000)
-    rollups = sub.add_parser("rollups", help="перестроить или очистить временные роллапы")
-    _factory_argument(rollups)
-    action = rollups.add_mutually_exclusive_group(required=True)
-    action.add_argument("--rebuild", action="store_true", help="перестроить диапазон из ih_events")
-    action.add_argument(
-        "--purge-minutes", action="store_true", help="удалить минутные корзины старше 48 часов"
-    )
-    rollups.add_argument("--space", help="slug пространства для --rebuild")
-    rollups.add_argument("--start", help="начало диапазона ISO 8601 для --rebuild")
-    rollups.add_argument("--end", help="конец диапазона ISO 8601 для --rebuild")
-    rollups.add_argument(
-        "--force",
-        action="store_true",
-        help="перестроить диапазон старше срока хранения событий: его история будет стёрта",
-    )
-    rollups.add_argument("--before", help="необязательная граница ISO 8601 для --purge-minutes")
-    _yes_argument(rollups)
-
-    snapshots = sub.add_parser("snapshots", help="создать или очистить почасовые снимки состояния")
-    _factory_argument(snapshots)
-    snapshot_action = snapshots.add_mutually_exclusive_group(required=True)
-    snapshot_action.add_argument(
-        "--backfill-current",
-        action="store_true",
-        help="снять только текущее состояние без синтетической истории",
-    )
-    snapshot_action.add_argument("--purge", action="store_true", help="удалить старые снимки")
-    snapshots.add_argument("--before", help="граница ISO 8601 для --purge")
-    _yes_argument(snapshots)
-
     fields = sub.add_parser("fields", help="журнал изменений полей с history=True")
     _factory_argument(fields)
     fields_sub = fields.add_subparsers(dest="fields_command")
@@ -136,12 +105,6 @@ def _factory_argument(parser: argparse.ArgumentParser, *, inherited: bool = Fals
     )
 
 
-def _yes_argument(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--yes", action="store_true", help="подтвердить команду, которая удаляет или перезаписывает данные"
-    )
-
-
 def _check_arguments(args: argparse.Namespace) -> None:
     """Проверить и разобрать аргументы до подключения к базе; ошибки — только `_UsageError`."""
     command = args.command
@@ -158,23 +121,6 @@ def _check_arguments(args: argparse.Namespace) -> None:
             raise _UsageError("укажите команду fields: init-history")
         if args.batch_size < 1:
             raise _UsageError("--batch-size должен быть положительным")
-    destructive: str | None = None
-    if command == "rollups":
-        if args.rebuild:
-            if not args.space or not args.start or not args.end:
-                raise _UsageError("--rebuild требует --space, --start и --end")
-            args.start = _aware_datetime("--start", args.start)
-            args.end = _aware_datetime("--end", args.end)
-            destructive = "rollups --rebuild заменяет корзины диапазона"
-        else:
-            destructive = "rollups --purge-minutes удаляет минутные корзины"
-        args.before = _aware_datetime("--before", args.before) if args.before else None
-    if command == "snapshots":
-        args.before = _aware_datetime("--before", args.before) if args.before else None
-        if args.purge:
-            destructive = "snapshots --purge удаляет снимки состояния"
-    if destructive and not args.yes:
-        raise _UsageError(f"{destructive}; для подтверждения добавьте --yes")
 
 
 def _load_factory(spec: str | None) -> Factory:
@@ -315,18 +261,6 @@ async def _run(hub: IdentityHub, args: argparse.Namespace) -> int:
             marker = "fixed" if args.fix else "issue"
             print(f"{marker}: {issue.space} {issue.kind} {issue.entity_id}")
         return 1 if issues and not args.fix else 0
-    if args.command == "rollups":
-        if args.rebuild:
-            print(await hub._rollups.rebuild(args.space, args.start, args.end, force=args.force))
-            return 0
-        print(await hub._rollups.purge_minutes(before=args.before))
-        return 0
-    if args.command == "snapshots":
-        if args.backfill_current:
-            print(await hub._state_snapshots.backfill_current())
-            return 0
-        print(await hub._state_snapshots.purge(before=args.before))
-        return 0
     if args.command == "fields":
         return await _init_history(hub, args)
     raise _UsageError("укажите команду")
@@ -442,13 +376,3 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error[internal]: {describe_error(exc)}", file=sys.stderr)
         return 1
     return 2
-
-
-def _aware_datetime(option: str, value: str) -> datetime:
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        raise _UsageError(f"{option}: ожидается время в формате ISO 8601") from None
-    if parsed.tzinfo is None:
-        raise _UsageError(f"{option}: время должно содержать timezone offset")
-    return parsed

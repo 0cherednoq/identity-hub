@@ -11,8 +11,15 @@ from uuid import UUID
 from identity_hub._space import SpaceBase
 from identity_hub.errors import NotFound, ValidationFailed
 from identity_hub.events import CATALOG, event_data
+from identity_hub.events.catalog import EventSpec
 from identity_hub.store.base import EventReadFilter, EventReadRow
 
+# Persisted audit events stay readable without making them valid new drafts.
+_JOURNAL = {
+    **CATALOG,
+    "identity.secret.revealed": EventSpec("identity.secret.revealed", "secrets"),
+    "proxy.secret.revealed": EventSpec("proxy.secret.revealed", "secrets"),
+}
 _SEVERITIES = frozenset({"info", "warning", "critical"})
 _SUMMARY_KEYS = ("status", "state", "code", "kind", "pool", "factor", "outcome", "operation")
 
@@ -58,21 +65,23 @@ class EventPage:
 
 
 def event_groups() -> tuple[str, ...]:
-    return tuple(sorted({spec.group for spec in CATALOG.values()}))
+    return tuple(sorted({spec.group for spec in _JOURNAL.values()}))
 
 
 def _allowed_types(filters: EventFilters) -> frozenset[str]:
-    if filters.type is not None and filters.type not in CATALOG:
+    if filters.type is not None and filters.type not in _JOURNAL:
         raise ValidationFailed("неизвестный тип события")
     groups = set(event_groups())
     if filters.group is not None and filters.group not in groups:
         raise ValidationFailed("неизвестная группа событий")
-    allowed = {event_type for event_type, spec in CATALOG.items() if filters.include_journal or spec.external}
+    allowed = {
+        event_type for event_type, spec in _JOURNAL.items() if filters.include_journal or spec.external
+    }
     if filters.type is not None:
         allowed.intersection_update({filters.type})
     if filters.group is not None:
         allowed.intersection_update(
-            event_type for event_type, spec in CATALOG.items() if spec.group == filters.group
+            event_type for event_type, spec in _JOURNAL.items() if spec.group == filters.group
         )
     return frozenset(allowed)
 
@@ -113,7 +122,7 @@ def _item(row: EventReadRow) -> EventItem:
     return EventItem(
         event_id=row.event_id,
         type=row.type,
-        group=CATALOG[row.type].group,
+        group=_JOURNAL[row.type].group,
         severity=row.severity,
         service=row.service,
         identity_id=row.identity_id,

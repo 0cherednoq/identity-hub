@@ -90,6 +90,7 @@ def error_specs(*statuses: int) -> dict[int, ResponseSpec]:
         422: "Ошибка проверки данных",
         500: "Внутренняя ошибка",
         502: "Внешний источник недоступен",
+        503: "Хранилище отчётов недоступно",
     }
     return {status: ResponseSpec(ErrorResponse, description=descriptions[status]) for status in statuses}
 
@@ -116,6 +117,8 @@ def error_response(_request: Request[Any, Any, Any], exc: Exception) -> Response
         return _error(422, exc.code, str(exc), details=exc.context["errors"])
     if isinstance(exc, (*_CONFLICTS, HttpConflict)):
         return _error(409, exc.code, str(exc))
+    if isinstance(exc, HTTPException) and exc.status_code == 503 and exc.detail == "analytics_unavailable":
+        return _error(503, "analytics_unavailable", "Хранилище отчётов недоступно")
     if isinstance(exc, HTTPException) and 400 <= exc.status_code < 500:
         code, message = _HTTP_ERRORS.get(exc.status_code, ("bad_request", "Некорректный запрос"))
         return _error(exc.status_code, code, message, headers=exc.headers)

@@ -24,9 +24,11 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     ForeignKeyConstraint,
+    Identity,
     Index,
     Integer,
     Interval,
+    LargeBinary,
     MetaData,
     Numeric,
     SmallInteger,
@@ -39,8 +41,9 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.dialects.postgresql.base import ischema_names
+from sqlalchemy.engine import Dialect
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-from sqlalchemy.types import UserDefinedType
+from sqlalchemy.types import TypeDecorator, UserDefinedType
 
 from identity_hub._ids import new_id
 from identity_hub.enums import (
@@ -55,6 +58,7 @@ from identity_hub.enums import (
     Severity,
     Standing,
 )
+from identity_hub.events.catalog import EVENT_CODES, EVENT_NAMES
 
 __all__ = [
     "BindingRecord",
@@ -63,10 +67,6 @@ __all__ = [
     "EventCursorRecord",
     "EventRecord",
     "FieldChangeRecord",
-    "FieldHourCoverageRecord",
-    "FieldHourRecord",
-    "FieldSampleCoverageRecord",
-    "FieldSampleRecord",
     "IdentityDataRecord",
     "IdentityHubBase",
     "IdentityLinkRecord",
@@ -89,10 +89,6 @@ __all__ = [
     "ServiceRecord",
     "SessionRecord",
     "SpaceRecord",
-    "StateSnapshotCoverageRecord",
-    "StateSnapshotRecord",
-    "StatsMetricBatchRecord",
-    "StatsRollupRecord",
     "ThrottleStateRecord",
     "VerificationRecord",
     "WebhookDeliveryRecord",
@@ -324,6 +320,9 @@ class IdentityRecord(IdentityHubBase):
     )  # код платформы: spam_restricted, checkpoint
     standing_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     auth_state: Mapped[str] = mapped_column(String(24), default=AuthState.NO_SESSION)
+    first_authenticated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lifecycle_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    availability_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     availability: Mapped[str] = mapped_column(String(16), default=Availability.AVAILABLE)
     availability_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -483,6 +482,8 @@ class RegionStateRecord(IdentityHubBase):
     synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     raw_status: Mapped[str | None] = mapped_column(String(128))  # как сказала платформа
     observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_authenticated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_session_invalid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     pending_observation: Mapped[str | None] = mapped_column(String(32))  # для confirm_leaving
     pinned_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # после override
     retryable: Mapped[bool | None] = mapped_column()  # последний отказ auth допускает автоповтор (D-317)
@@ -606,83 +607,6 @@ class FieldChangeRecord(IdentityHubBase):
         ),
         Index("ix_ih_field_changes_identity_field", "identity_id", "field", changed_at.desc(), id.desc()),
         Index("ix_ih_field_changes_space_service_field", "space_id", "service", "field", "changed_at"),
-    )
-
-
-class FieldHourCoverageRecord(IdentityHubBase):
-    """Час пространства, пересчитанный из журнала полей: час без строк итогов значит ноль."""
-
-    __tablename__ = "ih_field_hour_coverage"
-
-    space_id: Mapped[UUID] = mapped_column(ForeignKey("ih_spaces.id", ondelete="CASCADE"), primary_key=True)
-    hour: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
-    computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-
-
-class FieldHourRecord(IdentityHubBase):
-    """Прирост и убыль числового поля за час, пересчитанные из журнала целиком."""
-
-    __tablename__ = "ih_field_hours"
-
-    space_id: Mapped[UUID] = mapped_column(primary_key=True)
-    service: Mapped[str] = mapped_column(String(64), primary_key=True)
-    field: Mapped[str] = mapped_column(String, primary_key=True)
-    hour: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
-    increase: Mapped[Decimal] = mapped_column(Numeric)
-    decrease: Mapped[Decimal] = mapped_column(Numeric)
-    changes: Mapped[int] = mapped_column(Integer)
-
-    __table_args__ = (
-        CheckConstraint("increase >= 0 AND decrease >= 0 AND changes > 0", name="totals_valid"),
-        ForeignKeyConstraint(
-            ["space_id", "hour"],
-            ["ih_field_hour_coverage.space_id", "ih_field_hour_coverage.hour"],
-            ondelete="CASCADE",
-        ),
-        Index("ix_ih_field_hours_space_hour", "space_id", "hour"),
-    )
-
-
-class FieldSampleCoverageRecord(IdentityHubBase):
-    """Срез остатков сервиса на начало часа и поля, вошедшие в него."""
-
-    __tablename__ = "ih_field_sample_coverage"
-
-    space_id: Mapped[UUID] = mapped_column(ForeignKey("ih_spaces.id", ondelete="CASCADE"), primary_key=True)
-    service: Mapped[str] = mapped_column(String(64), primary_key=True)
-    taken_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
-    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    source: Mapped[str] = mapped_column(String(16))
-    fields: Mapped[list[str]] = mapped_column(ARRAY(String))
-
-
-class FieldSampleRecord(IdentityHubBase):
-    """Остаток числового поля на аккаунтах одного `standing` в момент среза."""
-
-    __tablename__ = "ih_field_samples"
-
-    space_id: Mapped[UUID] = mapped_column(primary_key=True)
-    service: Mapped[str] = mapped_column(String(64), primary_key=True)
-    field: Mapped[str] = mapped_column(String, primary_key=True)
-    standing: Mapped[str] = mapped_column(String(16), primary_key=True)
-    taken_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
-    accounts: Mapped[int] = mapped_column(Integer)
-    total: Mapped[Decimal] = mapped_column(Numeric)
-    minimum: Mapped[Decimal] = mapped_column(Numeric)
-    maximum: Mapped[Decimal] = mapped_column(Numeric)
-
-    __table_args__ = (
-        CheckConstraint("accounts > 0", name="accounts_positive"),
-        ForeignKeyConstraint(
-            ["space_id", "service", "taken_at"],
-            [
-                "ih_field_sample_coverage.space_id",
-                "ih_field_sample_coverage.service",
-                "ih_field_sample_coverage.taken_at",
-            ],
-            ondelete="CASCADE",
-        ),
-        Index("ix_ih_field_samples_coverage", "space_id", "service", "taken_at"),
     )
 
 
@@ -920,6 +844,26 @@ class LeaseRecord(IdentityHubBase):
     )
 
 
+class ProxyDocumentRecord(IdentityHubBase):
+    """Immutable closed requests and policies, scoped to a space and document kind."""
+
+    __tablename__ = "ih_proxy_documents"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    space_id: Mapped[UUID]
+    kind: Mapped[str] = mapped_column(String(16))
+    format_version: Mapped[int] = mapped_column(SmallInteger)
+    fingerprint: Mapped[bytes] = mapped_column(LargeBinary)
+    body: Mapped[dict[str, Any]] = mapped_column(JSONB)
+
+    __table_args__ = (
+        UniqueConstraint("space_id", "id", name="uq_ih_proxy_documents_scope"),
+        UniqueConstraint(
+            "space_id", "kind", "format_version", "fingerprint", name="uq_ih_proxy_documents_key"
+        ),
+    )
+
+
 class LeaseHistoryRecord(IdentityHubBase):
     """Одна строка на одну аренду: когда взяли, кто, сколько держал, чем закончилось.
 
@@ -941,6 +885,8 @@ class LeaseHistoryRecord(IdentityHubBase):
     proxy_id: Mapped[UUID | None]  # через какой прокси работали
     proxy_allocation_id: Mapped[UUID | None]
     proxy_request: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    exclusive: Mapped[bool | None]  # unknown for pre-0060 closed leases
+    proxy_request_id: Mapped[int | None] = mapped_column(BigInteger)
     purpose: Mapped[str | None] = mapped_column(String(64))  # метка вида работы (N1.1)
     ref: Mapped[str | None] = mapped_column(String(256))  # ссылка на задачу держателя
     # потолок удержания (N1.2): продление не ставит expires_at позже
@@ -964,6 +910,20 @@ class LeaseHistoryRecord(IdentityHubBase):
     last_error: Mapped[str | None] = mapped_column(Text)
 
     __table_args__ = (
+        CheckConstraint(
+            "CASE WHEN released_at IS NOT NULL THEN proxy_request IS NULL ELSE proxy_request_id IS NULL END",
+            name="document_state",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "proxy_request_id"],
+            ["ih_proxy_documents.space_id", "ih_proxy_documents.id"],
+            name="fk_ih_lease_history_document",
+        ),
+        Index(
+            "ix_ih_lease_history_document",
+            "proxy_request_id",
+            postgresql_where=text("proxy_request_id IS NOT NULL"),
+        ),
         UniqueConstraint("lease_id", "space_id", "identity_id", name="uq_ih_lease_history_owner_scope"),
         CheckConstraint(
             "end_reason IS NULL OR end_reason IN (" + ", ".join(f"'{r.value}'" for r in LeaseEndReason) + ")",
@@ -1189,6 +1149,8 @@ class ProxyRecord(IdentityHubBase):
     status_changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     status_source: Mapped[str] = mapped_column(String(16), default=ChangeSource.COMMAND)
     checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_check_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_check_failure_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     pinned_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     pending_observation: Mapped[str | None] = mapped_column(
         String(16)
@@ -1327,6 +1289,7 @@ class ProxyAllocationRecord(IdentityHubBase):
     state: Mapped[str] = mapped_column(String(16))
     owner_lease_id: Mapped[UUID | None]
     policy: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    policy_id: Mapped[int | None] = mapped_column(BigInteger)
     expected_binding_id: Mapped[UUID | None]
     expected_proxy_id: Mapped[UUID | None]
     policy_fingerprint: Mapped[str | None] = mapped_column(String(64))
@@ -1336,6 +1299,18 @@ class ProxyAllocationRecord(IdentityHubBase):
     reason: Mapped[str | None] = mapped_column(String(64))
 
     __table_args__ = (
+        CheckConstraint(
+            "CASE WHEN state = 'released' THEN policy IS NULL ELSE policy_id IS NULL END",
+            name="document_state",
+        ),
+        ForeignKeyConstraint(
+            ["space_id", "policy_id"],
+            ["ih_proxy_documents.space_id", "ih_proxy_documents.id"],
+            name="fk_ih_proxy_allocations_document",
+        ),
+        Index(
+            "ix_ih_proxy_allocations_document", "policy_id", postgresql_where=text("policy_id IS NOT NULL")
+        ),
         ForeignKeyConstraint(["space_id"], ["ih_spaces.id"], ondelete="CASCADE"),
         ForeignKeyConstraint(
             ["active_identity_id", "space_id"],
@@ -1433,6 +1408,19 @@ class BindingRecord(IdentityHubBase):
 # ---------------------------------------------------------------- события
 
 
+class EventTypeCode(TypeDecorator[str]):
+    """Keep event names at the SQLAlchemy boundary, including IN filters and ReadSchema."""
+
+    impl = SmallInteger
+    cache_ok = True
+
+    def process_bind_param(self, value: str | None, dialect: Dialect) -> int | None:
+        return EVENT_CODES[value] if value is not None else None
+
+    def process_result_value(self, value: int | None, dialect: Dialect) -> str | None:
+        return EVENT_NAMES[value] if value is not None else None
+
+
 class EventRecord(IdentityHubBase):
     """Журнал событий = transactional outbox.
 
@@ -1447,7 +1435,7 @@ class EventRecord(IdentityHubBase):
     event_id: Mapped[UUID] = mapped_column(unique=True, default=new_id)  # ключ идемпотентности получателей
     tx_id: Mapped[str] = mapped_column(XID8, server_default=text("pg_current_xact_id()"))
 
-    type: Mapped[str] = mapped_column(String(64))  # identity.standing.changed
+    type: Mapped[str] = mapped_column(EventTypeCode())
     severity: Mapped[str] = mapped_column(String(16), default=Severity.INFO)
     space_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("ih_spaces.id", ondelete="CASCADE"), nullable=True
@@ -1465,9 +1453,11 @@ class EventRecord(IdentityHubBase):
 
     __table_args__ = (
         _enum_check("severity", Severity),
+        CheckConstraint(f"type BETWEEN 1 AND {len(EVENT_CODES)}", name="type_code"),
         Index("ix_ih_events_cursor", "tx_id", "id", postgresql_where=text("external")),
         Index("ix_ih_events_identity", "identity_id", "occurred_at"),
-        Index("ix_ih_events_identity_type_occurred", "identity_id", "type", "occurred_at"),
+        Index("ix_ih_events_identity_type", "identity_id", "type"),
+        Index("ix_ih_events_lease", "lease_id", postgresql_where=text("lease_id IS NOT NULL")),
         Index("ix_ih_events_space_occurred", "space_id", "occurred_at"),
         Index("ix_ih_events_type", "space_id", "type", "occurred_at"),
     )
@@ -1482,118 +1472,18 @@ class EventCursorRecord(IdentityHubBase):
     consumer: Mapped[str] = mapped_column(
         String(128), primary_key=True
     )  # webhooks, notifications, callbacks:<name>
+    external_only: Mapped[bool | None]  # NULL protects both streams until the first acknowledged batch
     last_tx_id: Mapped[str] = mapped_column(XID8, server_default=text("'0'::xid8"))
     last_id: Mapped[int] = mapped_column(BigInteger, default=0)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
-    __table_args__ = (Index("ix_ih_event_cursors_position", "last_tx_id", "last_id"),)
-
-
-class StatsRollupRecord(IdentityHubBase):
-    """Absolute event aggregates; unique keys make dispatcher retries idempotent."""
-
-    __tablename__ = "ih_stats_rollup"
-
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
-    space_id: Mapped[UUID] = mapped_column(ForeignKey("ih_spaces.id", ondelete="CASCADE"))
-    service: Mapped[str] = mapped_column(String(64), default="", server_default=text("''"))
-    metric: Mapped[str] = mapped_column(String(128))
-    dims: Mapped[dict[str, str]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
-    bucket_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    bucket_size: Mapped[str] = mapped_column(String(2))
-    value: Mapped[float] = mapped_column(Float, default=0, server_default=text("0"))
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
-    )
-
     __table_args__ = (
-        CheckConstraint("bucket_size IN ('1m', '1h', '1d')", name="bucket_size_valid"),
-        UniqueConstraint(
-            "space_id",
-            "service",
-            "metric",
-            "dims",
-            "bucket_start",
-            "bucket_size",
-            name="uq_ih_stats_rollup_key",
-        ),
+        Index("ix_ih_event_cursors_position", "last_tx_id", "last_id"),
         Index(
-            "ix_ih_stats_rollup_series",
-            "space_id",
-            "metric",
-            "bucket_size",
-            "bucket_start",
-        ),
-        Index(
-            "ix_ih_stats_rollup_minute_retention",
-            "bucket_start",
-            postgresql_where=text("bucket_size = '1m'"),
-        ),
-        Index(
-            "ix_ih_stats_rollup_coarse_retention",
-            "bucket_size",
-            "bucket_start",
-            postgresql_where=text("bucket_size IN ('1h', '1d')"),
-        ),
-    )
-
-
-class StatsMetricBatchRecord(IdentityHubBase):
-    """Exactly-once receipt for one process-local buffered MetricsHook flush."""
-
-    __tablename__ = "ih_stats_metric_batches"
-
-    id: Mapped[UUID] = mapped_column(primary_key=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-
-    __table_args__ = (Index("ix_ih_stats_metric_batches_created_at", "created_at"),)
-
-
-class StateSnapshotCoverageRecord(IdentityHubBase):
-    """One explicit coverage marker per space/hour, including empty spaces."""
-
-    __tablename__ = "ih_state_snapshot_coverage"
-
-    space_id: Mapped[UUID] = mapped_column(ForeignKey("ih_spaces.id", ondelete="CASCADE"), primary_key=True)
-    taken_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
-    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    source: Mapped[str] = mapped_column(String(16))
-    complete: Mapped[bool] = mapped_column(default=True, server_default=text("true"))
-
-
-class StateSnapshotRecord(IdentityHubBase):
-    """Count for one service/region/state in an explicitly covered hour."""
-
-    __tablename__ = "ih_state_snapshots"
-
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
-    space_id: Mapped[UUID]
-    service: Mapped[str] = mapped_column(String(64))
-    region: Mapped[str] = mapped_column(String(192))
-    state: Mapped[str] = mapped_column(String(64))
-    taken_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    count: Mapped[int] = mapped_column(Integer)
-
-    __table_args__ = (
-        CheckConstraint("count >= 0", name="count_nonnegative"),
-        ForeignKeyConstraint(
-            ["space_id", "taken_at"],
-            ["ih_state_snapshot_coverage.space_id", "ih_state_snapshot_coverage.taken_at"],
-            ondelete="CASCADE",
-        ),
-        UniqueConstraint(
-            "space_id",
-            "service",
-            "region",
-            "state",
-            "taken_at",
-            name="uq_ih_state_snapshots_key",
-        ),
-        Index(
-            "ix_ih_state_snapshots_series",
-            "space_id",
-            "region",
-            "taken_at",
+            "ix_ih_event_cursors_internal",
+            "last_tx_id",
+            "last_id",
+            postgresql_where=text("external_only IS NOT TRUE"),
         ),
     )
 
@@ -1667,7 +1557,9 @@ class WebhookDeliveryRecord(IdentityHubBase):
             "next_attempt_at",
             postgresql_where=text("status IN ('pending', 'failed')"),
         ),
-        Index("ix_ih_webhook_deliveries_created_at", "created_at"),  # чистка по сроку хранения
+        Index(
+            "ix_ih_webhook_deliveries_success", "delivered_at", postgresql_where=text("status = 'succeeded'")
+        ),
         Index("ix_ih_webhook_deliveries_event_id", "event_id"),  # доставки удаляемых событий
     )
 
@@ -1746,6 +1638,12 @@ class NotificationRecord(IdentityHubBase):
     __table_args__ = (
         # `paused` бывает только у доставок вебхуков: канал уведомлений ставится на паузу целиком
         CheckConstraint("status IN ('pending', 'succeeded', 'failed', 'dead')", name="status_valid"),
+        Index(
+            "ix_ih_notifications_unfinished_events",
+            "event_ids",
+            postgresql_using="gin",
+            postgresql_where=text("status <> 'succeeded'"),
+        ),
         Index("ix_ih_notifications_rule_id", "rule_id"),
         Index("ix_ih_notifications_channel_id", "channel_id"),
         # чистка по сроку хранения: отправленные — от sent_at, остальные — от scheduled_at

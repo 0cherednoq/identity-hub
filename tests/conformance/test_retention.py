@@ -16,14 +16,13 @@ from identity_hub import ConsumerCursorExpired, IdentityHub, Retention, SpaceHan
 from identity_hub._ids import new_id
 from identity_hub.events import Event, EventDraft
 from identity_hub.postgres.models import EventCursorRecord, EventRecord
-from identity_hub.rollups import BucketSize, RollupKey, RollupRow
 
 pytestmark = pytest.mark.conformance
 
 OLD = timedelta(hours=-1)  # граница в будущем: всё уже записанное считается старше срока
 KEEP = timedelta(days=3650)
 BUCKET = datetime(2025, 3, 1, tzinfo=UTC)
-NEW = frozenset({"metric_batches", "closed_challenges", "rollup_hours", "rollup_days"})
+NEW = frozenset({"closed_challenges"})
 
 
 def _retention(default: timedelta, **overrides: timedelta) -> dict[str, timedelta]:
@@ -57,50 +56,19 @@ async def _challenge(space: SpaceHandle, ref: str, *, resolved: bool) -> UUID:
     return challenge_id
 
 
-async def _rollups(hub: IdentityHub, space: SpaceHandle) -> None:
-    ref = await space.ref()
-    await hub._store.replace_rollups(
-        [RollupRow(RollupKey(ref.id, "", "leases.acquired", (), BUCKET, size), 1.0) for size in BucketSize]
-    )
-
-
-async def _rollup_sizes(hub: IdentityHub, space: SpaceHandle) -> list[BucketSize]:
-    found = []
-    for size in BucketSize:
-        rows = await hub._store.read_rollups(
-            space.slug,
-            metric="leases.acquired",
-            bucket_size=size,
-            start=BUCKET - timedelta(days=2),
-            end=BUCKET + timedelta(days=2),
-            service=None,
-            dims=None,
-        )
-        found.extend(size for _row in rows)
-    return found
-
-
 def test_retention_has_terms_for_new_categories() -> None:
     retention = Retention()
-    assert retention.metric_batches == timedelta(days=7)
     assert retention.closed_challenges == timedelta(days=30)
-    assert retention.rollup_hours == timedelta(days=90)
-    assert retention.rollup_days == timedelta(days=730)
 
 
 async def test_new_categories_are_cleaned(hub_under_test: IdentityHub, space: SpaceHandle) -> None:
-    """Квитанции метрик, закрытые вопросы и крупные корзины больше не копятся вечно."""
     store = hub_under_test._store
     closed = await _challenge(space, "closed", resolved=True)
     still_open = await _challenge(space, "open", resolved=False)
-    batch_id = uuid4()
-    assert await store.apply_metric_rollup_batch(batch_id, [])
-    await _rollups(hub_under_test, space)
 
     kept = await store.cleanup_maintenance(_retention(KEEP), NEW)
 
     assert kept == dict.fromkeys(NEW, 0)
-    assert await store.apply_metric_rollup_batch(batch_id, []) is False  # квитанция на месте
 
     counts = await store.cleanup_maintenance(_retention(OLD), NEW)
 
@@ -108,12 +76,10 @@ async def test_new_categories_are_cleaned(hub_under_test: IdentityHub, space: Sp
     async with space._tx(own=True) as tx:
         assert await tx.get_challenge(closed) is None
         assert await tx.get_challenge(still_open) is not None  # открытый вопрос не удаляется
-    assert await store.apply_metric_rollup_batch(batch_id, []) is True
-    assert await _rollup_sizes(hub_under_test, space) == [BucketSize.MINUTE]
 
 
-async def test_deleted_events_take_their_deliveries(hub_under_test: IdentityHub, space: SpaceHandle) -> None:
-    """Событие удалено по сроку — его доставки удаляются вместе с ним, а не крутятся в очереди."""
+async def test_pending_deliveries_protect_events(hub_under_test: IdentityHub, space: SpaceHandle) -> None:
+    """Возраст сообщения не отменяет обязательную доставку."""
     endpoint = await space.webhooks.create(
         url="https://hooks.example.test/retention", secret=SecretStr("s"), event_types=["identity.updated"]
     )
@@ -126,9 +92,9 @@ async def test_deleted_events_take_their_deliveries(hub_under_test: IdentityHub,
 
     counts = await store.cleanup_maintenance(_retention(KEEP, events=OLD), frozenset({"events"}))
 
-    assert counts["events"] >= 1
-    assert counts["webhook_deliveries"] == 1
-    assert len(await space.webhooks.deliveries(endpoint.id)) == 1  # событие-якорь курсора остаётся
+    assert counts["events"] == 0
+    await store.cleanup_maintenance(_retention(OLD), frozenset({"webhook_deliveries"}))
+    assert len(await space.webhooks.deliveries(endpoint.id)) == 2
 
 
 async def test_event_cleanup_stops_at_slowest_consumer_cursor(
@@ -286,11 +252,11 @@ async def test_cleanup_in_small_batches_removes_everything(
 ) -> None:
     store = hub_under_test._store
     for _ in range(5):
-        assert await store.apply_metric_rollup_batch(uuid4(), [])
+        await _challenge(space, str(uuid4()), resolved=True)
 
-    counts = await store.cleanup_maintenance(_retention(OLD), frozenset({"metric_batches"}), batch_size=2)
+    counts = await store.cleanup_maintenance(_retention(OLD), frozenset({"closed_challenges"}), batch_size=2)
 
-    assert counts == {"metric_batches": 5}
+    assert counts == {"closed_challenges": 5}
 
 
 async def test_daily_maintenance_runs_new_categories(hub_under_test: IdentityHub, space: SpaceHandle) -> None:
@@ -298,3 +264,23 @@ async def test_daily_maintenance_runs_new_categories(hub_under_test: IdentityHub
     report = await hub_under_test.maintenance.run_all()
 
     assert report.counts.keys() >= NEW
+
+
+async def test_external_reader_does_not_pin_internal_history(
+    hub_under_test: IdentityHub, space: SpaceHandle
+) -> None:
+    store = hub_under_test._store
+    async with space._tx(own=True) as tx:
+        await space._emit(
+            tx, EventDraft("identity.updated", actor="test"), EventDraft("lease.failed", actor="test")
+        )
+
+    async def receive(events: list[Event]) -> int:
+        return len(events)
+
+    assert await store.process_events("external", receive, limit=10) == 1
+    counts = await store.cleanup_maintenance(_retention(OLD), frozenset({"events"}))
+    assert counts["events"] == 1
+    assert counts["events_retained"] == 1
+    with pytest.raises(ValueError, match="scope"):
+        await store.process_events("external", receive, limit=10, external_only=False)

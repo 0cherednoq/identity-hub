@@ -54,7 +54,6 @@ from identity_hub.dispatch.webhooks import WebhookPolicy
 from identity_hub.domain.credentials import CredentialInput
 from identity_hub.domain.field_aggregate import AggregateGroup, FieldAggregate, Measure, MeasureResult
 from identity_hub.domain.field_changes import FieldHistoryEntry
-from identity_hub.domain.field_series import FieldBalance, FieldSeriesPoint
 from identity_hub.domain.fields import DataField, DataNamespace, FieldCatalog, FieldInfo
 from identity_hub.domain.verification import VerificationMode, VerificationSpec, VerificationTier
 from identity_hub.enums import (
@@ -235,7 +234,7 @@ from identity_hub.store.base import LeaseFence
 from identity_hub.sync import ReconcileReport
 from identity_hub.verifications import Verification
 
-__version__ = "2.0.0a1"
+__version__ = "2.0.0a2"
 
 from identity_hub.sources import AccountSource, Upload, run_source_sync
 
@@ -291,11 +290,9 @@ __all__ = [
     "Event",
     "Fault",
     "FieldAggregate",
-    "FieldBalance",
     "FieldCatalog",
     "FieldHistoryEntry",
     "FieldInfo",
-    "FieldSeriesPoint",
     "FileImporter",
     "FileSecretsProvider",
     "FormatLossWarning",

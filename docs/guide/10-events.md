@@ -1,7 +1,9 @@
 # 10. События и уведомления
 
 Каждое значимое изменение пишется в журнал событий в той же транзакции, что и само изменение.
-Журнал — источник для подписчиков в коде, вебхуков, Telegram-уведомлений и аналитики.
+Журнал обслуживает подписчиков, вебхуки и Telegram-уведомления. Выдачу и штатное завершение аренды смотрите в истории аренд. Для них отдельные события больше не создаются. Сборщик сводок читает подтверждённые данные независимо от диспетчера.
+Для `identity.login.failed` берите `event.proxy_id` из события. Если попытка шла без прокси или контекст неизвестен, поле пустое. Текущая привязка могла измениться, а история аренды к моменту повтора уже удалена.
+
 Доставка — **at-least-once**: обработчик может получить событие повторно, дедуплицируйте по
 `event.event_id`.
 
@@ -12,7 +14,6 @@ flowchart LR
     D --> CB["ваши подписчики<br/>hub.events.subscribe"]
     D --> WH["вебхуки<br/>HTTP POST + HMAC"]
     D --> TG["Telegram-бот<br/>правила, дайджесты"]
-    D --> AN["аналитика, rollups"]
 ```
 
 **Без запущенного диспетчера события копятся, но никуда не доставляются**, а таймеры состояний
@@ -167,11 +168,9 @@ for worker in hub.workers:                       # dispatch, maintenance, reconc
 | `identity.unlinked` | `linked_identity_id`, `reason`, `role` |
 | `identity.updated` | `fields`, `labels`, `tags` |
 | `identity.verification.changed` | `actor`, `attempts`, `code`, `from`, `key`, `raw_status`, `reason`, `region`, `source`, `to`, `until` |
-| `lease.acquired` | `exclusive`, `fencing`, `holder`, `pool`, `purpose`, `ref` |
 | `lease.expired` | `error`, `expired_at`, `fencing`, `holder`, `pool`, `purpose`, `reason`, `ref` |
 | `lease.failed` | `error`, `pool`, `purpose`, `reason`, `ref` |
 | `lease.lost` | `error`, `pool`, `purpose`, `reason`, `ref` |
-| `lease.released` | `error`, `pool`, `purpose`, `reason`, `ref` |
 | `lease.revoked` | `holder`, `pool`, `reason` |
 | `lease.yield_requested` | `holder`, `pool`, `priority`, `requested_priority` |
 | `operation.failed` | `blame`, `code`, `error`, `kind` |
@@ -216,6 +215,10 @@ async def on_ban(event: Event) -> None:
 hub.events.subscribe("crm-bans", on_ban, types={"identity.standing.changed"})
 hub.events.subscribe("audit", write_audit, types={"identity.*", "proxy.*"})   # маски
 ```
+
+Сроки `Retention.auth_changes` и `Retention.login_failures` могут ограничить подробности входов отдельно от общего журнала. Для первой известной авторизации основного слота используйте `Identity.first_authenticated_at`. [Семантика и настройка](../plan/STORAGE-CORE.md#первая-авторизация-и-сроки-подробностей).
+
+При явном выборе [`Retention.compact()`](../plan/STORAGE-CORE.md#компактный-профиль) также сокращается история `identity.updated` и всех `identity.session.updated`. Их сроки настраиваются через `identity_updates` и `session_updates`. Содержимое получаемых событий не меняется. Новый подписчик с начальной позиции увидит только ещё хранящиеся события.
 
 - Имя подписчика — ключ курсора в БД. **Новый подписчик начинает с начала хранимого журнала**
   (по умолчанию 180 дней) — будьте готовы к пачке старых событий. Чтобы начать с текущего
@@ -482,3 +485,7 @@ page = await space.admin.event_page(filters=EventFilters(type="identity.standing
 ```
 
 Дальше: [тестирование](11-testing.md).
+
+## Очистка журнала в v2
+
+Потребитель с `external_only=True` удерживает только внешние события. Подписчик, читающий журнал целиком, защищает оба потока. Новая область чтения требует нового имени потребителя. Пока область старого курсора неизвестна, очистка сохраняет оба потока. Запись в позиции курсора и непрочитанный хвост остаются. Очереди вебхуков и уведомлений дополнительно защищают исходные события. Автоматически очищаются только успешные доставки после истечения их срока.

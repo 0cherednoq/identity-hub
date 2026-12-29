@@ -30,7 +30,6 @@ from identity_hub import (
 )
 from identity_hub.domain.regions import Outcome
 from identity_hub.read.events import EventFilters
-from identity_hub.rollups import BucketSize
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.conformance]
 
@@ -142,19 +141,6 @@ async def test_login_failure_code_is_in_card_event_and_operation(
         "credentials_rejected",
         {"outcome": "failed", "retryable": False},
     )
-
-    source_events = await hub_under_test._store.rollup_source_events(
-        space.slug, event.occurred_at - timedelta(minutes=1), event.occurred_at + timedelta(minutes=1)
-    )
-    await hub_under_test._rollups.handle_events(source_events)
-    series = await space.analytics.series(
-        "logins.failed",
-        start=event.occurred_at - timedelta(minutes=1),
-        end=event.occurred_at + timedelta(minutes=1),
-        bucket_size=BucketSize.MINUTE,
-        group_by="code",
-    )
-    assert [group.key for group in series.groups] == ["credentials_rejected"]
 
 
 async def test_retryable_login_failure_is_visible_in_card(

@@ -1,6 +1,6 @@
 [project]
 name = "identity-hub"
-version = "2.0.0a1"
+version = "2.0.0a2"
 description = "Управление парком аккаунтов: жизненный цикл, аренда, лимиты, прокси, секреты, события."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -200,3 +200,21 @@ ignore_imports = [
     "identity_hub.cli -> identity_hub.geo",
 ]
 unmatched_ignore_imports_alerting = "none"
+
+[[tool.importlinter.contracts]]
+id = "core-without-analytics"
+name = "Core is independent of optional analytics"
+type = "forbidden"
+source_modules = [
+    "identity_hub.domain",
+    "identity_hub.hub",
+    "identity_hub.store",
+    "identity_hub.postgres",
+    "identity_hub.testing.memory",
+    "identity_hub.dispatch",
+    "identity_hub.maintenance",
+    "identity_hub.workers",
+    "identity_hub.api",
+    "identity_hub.read",
+]
+forbidden_modules = ["identity_hub.analytics"]

@@ -1,7 +1,7 @@
 """HTTP раздел полей: итоги по отобранным аккаунтам, история поля, ряды и пересчёт часов."""
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any
 from uuid import UUID
 
 from litestar import Request, Router, get, post
@@ -16,9 +16,6 @@ from identity_hub.web._field_models import (
     FieldAggregateRequest,
     FieldAggregateResponse,
     FieldHistoryResponse,
-    FieldSeriesResponse,
-    RebuildHoursRequest,
-    RebuildHoursResponse,
 )
 
 
@@ -66,42 +63,9 @@ def fields_routes(hub: IdentityHub, auth: Auth) -> Router:
         page = await handle.fields.history(id, key, start=start, end=end, limit=limit, after=cursor)
         return FieldHistoryResponse.model_validate(page)
 
-    @get(
-        "/{space:str}/services/{service:str}/fields/{key:str}/series",
-        response_headers=no_store,
-        responses=read_errors,
-    )
-    async def series(
-        request: Request[Any, Any, Any],
-        space: FromPath[str],
-        service: FromPath[str],
-        key: FromPath[str],
-        start: FromQuery[datetime],
-        end: FromQuery[datetime],
-        mode: FromQuery[Literal["increase", "balance"]] = "increase",
-        bucket: FromQuery[Literal["hour", "day"]] = "hour",
-    ) -> FieldSeriesResponse:
-        await require_principal(auth, request, "read", space=space)
-        handle = await hub.spaces.get(space)
-        points = await handle.fields.series(service, key, mode=mode, start=start, end=end, bucket=bucket)
-        return FieldSeriesResponse.model_validate({"points": points}, from_attributes=True)
-
-    @post(
-        "/{space:str}/fields/rebuild-hours",
-        status_code=200,
-        responses=error_specs(400, 401, 403, 404, 422, 500),
-    )
-    async def rebuild_hours(
-        request: Request[Any, Any, Any], space: FromPath[str], data: JSONBody[RebuildHoursRequest]
-    ) -> RebuildHoursResponse:
-        await require_principal(auth, request, "write", space=space)
-        handle = await hub.spaces.get(space)
-        rows = await handle.fields.rebuild_hours(start=data.start, end=data.end, force=data.force)
-        return RebuildHoursResponse(rows=rows)
-
     return Router(
         "/v1/spaces",
-        route_handlers=[aggregate, history, series, rebuild_hours],
+        route_handlers=[aggregate, history],
         tags=["fields"],
         exception_handlers={ValidationException: validation_response},
     )

@@ -3,7 +3,7 @@
 import os
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from litestar import Litestar, Request, Router, get
 from litestar.openapi.config import OpenAPIConfig
@@ -14,7 +14,6 @@ from identity_hub import IdentityHub, ValidationFailed, ViewConfig
 from identity_hub.geo import GeoDatabase
 from identity_hub.proxies import ProxyChecker
 from identity_hub.web._accounts import accounts_routes
-from identity_hub.web._analytics import analytics_routes
 from identity_hub.web._auth import Auth, require_principal
 from identity_hub.web._catalog import catalog_routes
 from identity_hub.web._errors import error_response, error_specs, schema_response
@@ -32,6 +31,7 @@ from identity_hub.web._webhooks import webhooks_routes
 
 _SECTIONS = frozenset(
     {
+        "analytics",
         "overview",
         "webhooks",
         "notifications",
@@ -39,7 +39,6 @@ _SECTIONS = frozenset(
         "leases",
         "catalog",
         "accounts",
-        "analytics",
         "imports",
         "geo",
         "proxies",
@@ -54,6 +53,7 @@ class MeResponse:
     name: str
     permissions: list[str]
     spaces: list[str] | None
+    analytics: str
 
 
 def create_identity_api(
@@ -63,6 +63,9 @@ def create_identity_api(
     include: Collection[str] | None = None,
     exclude: Collection[str] | None = None,
     openapi: bool = True,
+    analytics: Literal["off", "hourly"] = "off",
+    analytics_window: Literal["24h", "7d"] = "24h",
+    analytics_url: str | None = None,
     max_upload_bytes: int = 100 * 1024 * 1024,
     geo: GeoDatabase | str | os.PathLike[str] | bool | None = None,
     geo_auto_fetch: bool = True,
@@ -91,6 +94,11 @@ def create_identity_api(
     if unknown := specified - _SECTIONS:
         raise ValueError(f"Неизвестные разделы HTTP API: {', '.join(sorted(unknown))}")
     sections = specified if include is not None else _SECTIONS - specified
+    if analytics not in ("off", "hourly") or analytics_window not in ("24h", "7d"):
+        raise ValueError("Expected analytics=off|hourly and analytics_window=24h|7d")
+    show_reports = analytics == "hourly" and "analytics" in sections
+    if show_reports and not analytics_url:
+        raise ValueError("Set analytics_url for hourly reports")
     if max_upload_bytes <= 0:
         raise ValueError("max_upload_bytes должен быть положительным")
     database: GeoDatabase | None
@@ -117,6 +125,7 @@ def create_identity_api(
             principal.name,
             sorted(principal.permissions),
             sorted(principal.spaces) if principal.spaces is not None else None,
+            "hourly" if show_reports else "off",
         )
 
     routes: list[ControllerRouterHandler] = [me]
@@ -136,8 +145,6 @@ def create_identity_api(
         routes.append(webhooks_routes(hub, auth))
     if "overview" in sections:
         routes.append(overview_routes(hub, auth))
-    if "analytics" in sections:
-        routes.append(analytics_routes(hub, auth))
     if "geo" in sections:
         routes.append(geo_routes(hub, auth, database, max_upload_bytes))
     if "proxies" in sections:
@@ -147,12 +154,20 @@ def create_identity_api(
         routes.append(fields_routes(hub, auth))
     if "views" in sections:
         routes.append(views_routes(hub, auth, code_views))
+    shutdown = [checks.stop, *([fetcher.stop] if fetcher is not None else [])]
+    if show_reports:
+        from identity_hub.web._hourly import hourly_routes
+
+        assert analytics_url is not None
+        reports, close_reports = hourly_routes(hub, auth, analytics_url, analytics_window)
+        routes.append(reports)
+        shutdown.append(close_reports)
     return Litestar(
         route_handlers=routes,
         exception_handlers={Exception: error_response},
         logging_config=None,
         on_startup=[fetcher.start] if fetcher is not None else None,
-        on_shutdown=[checks.stop, *([fetcher.stop] if fetcher is not None else [])],
+        on_shutdown=shutdown,
         before_request=fetcher.before_request if fetcher is not None else None,
         openapi_config=OpenAPIConfig(
             title="Identity Hub",
