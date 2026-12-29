@@ -128,6 +128,18 @@ async def test_cleanup_removes_expired_windows_and_old_retained_rows(
             )
         )
         await session.execute(update(LeaseHistoryRecord).values(released_at=old))
+        # Обычная аренда больше не создаёт событий. Добавляем старую запись
+        # журнала явно, отдельно от события на позиции курсора вебхуков.
+        await session.execute(
+            insert(EventRecord).values(
+                type="lease.released",
+                actor="test",
+                space_id=ref.id,
+                identity_id=identity_id,
+                lease_id=lease.lease_id,
+                external=False,
+            )
+        )
         await session.execute(update(EventRecord).values(occurred_at=old))
         await session.execute(update(WebhookDeliveryRecord).values(created_at=old, delivered_at=old))
         await session.execute(
