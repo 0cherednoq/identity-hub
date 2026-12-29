@@ -245,7 +245,6 @@ HUB_PUBLIC = {
     "metrics",
     "lease_log_sink",
     "flush_lease_losses",
-    "flush_metrics",
     # настройки, заданные конструктором
     "clock",
     "retention",
@@ -317,27 +316,6 @@ def test_field_history_is_public_and_documented() -> None:
             "`space.fields.init_history(",
             "`Retention.field_changes`",
             "`identity-hub fields init-history`",
-        )
-    )
-
-
-def test_field_series_is_public_and_documented() -> None:
-    from identity_hub.api.fields import Fields
-
-    assert {"FieldBalance", "FieldSeriesPoint"} <= set(identity_hub.__all__)
-    assert callable(Fields.series) and callable(Fields.rebuild_hours)
-    assert identity_hub.Retention().field_hours == timedelta(days=730)
-    assert identity_hub.Retention().field_samples == timedelta(days=730)
-    guide = (ROOT / "docs" / "guide" / "api.md").read_text(encoding="utf-8")
-    assert all(
-        name in guide
-        for name in (
-            "`FieldSeriesPoint`",
-            "`FieldBalance`",
-            "`space.fields.series(",
-            "`space.fields.rebuild_hours(",
-            "| `Retention.field_hours` | 730 дн |",
-            "| `Retention.field_samples` | 730 дн |",
         )
     )
 

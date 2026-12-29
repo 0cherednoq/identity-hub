@@ -431,7 +431,6 @@ class SearchMixin(SpaceBase):
             regions_by_id = await tx.regions_for(page_ids)
             leases_by_id = await tx.live_leases_for(page_ids)
             proxies_by_id = await tx.bindings_for(page_ids)
-            history_by_id = await tx.last_lease_for(page_ids)
             usage_by_id = await tx.quota_usage_for(page_ids) if options.quota_kind is not None else {}
             now = await tx.now()
         services: dict[str, Service[Any, Any] | None] = {}
@@ -446,7 +445,6 @@ class SearchMixin(SpaceBase):
             live = leases_by_id.get(row.id, [])
             lease = live[0] if live else None
             proxy = proxies_by_id.get(row.id)
-            last_lease = history_by_id.get(row.id)
             blockers = _account_blockers(row, now)
             service = services[row.service]
             tier = _highest_tier(service, frozenset(row.verified_factors)) if service else None
@@ -521,7 +519,7 @@ class SearchMixin(SpaceBase):
                     has_override=any(
                         state.pinned_until is not None and state.pinned_until > now for _, _, state in regions
                     ),
-                    last_leased_at=last_lease.acquired_at if last_lease is not None else None,
+                    last_leased_at=row.last_leased_at,
                     last_synced_at=max(synced_values, default=None),
                     error_score=row.error_score,
                     outgoing_links=outgoing,

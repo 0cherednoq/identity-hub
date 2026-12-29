@@ -12,7 +12,6 @@ from identity_hub.pool import Pool
 
 NAMESPACES = {
     "admin",
-    "analytics",
     "auth",
     "data",
     "fields",

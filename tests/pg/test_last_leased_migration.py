@@ -66,7 +66,7 @@ async def test_backfill_takes_latest_acquisition(db: AsyncEngine, schema: str) -
 
 
 async def test_downgrade_restores_previous_pick_index(db: AsyncEngine, schema: str) -> None:
-    await migrate(db, db_schema=schema)
+    await migrate(db, db_schema=schema, revision="0056")
 
     async with db.begin() as conn:
         await conn.run_sync(lambda sync_conn: command.downgrade(alembic_config(schema, sync_conn), "0019"))

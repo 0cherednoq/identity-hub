@@ -77,7 +77,7 @@ async def test_operation_exception_text_is_not_stored(
 
     (history,) = await space.admin.lease_history(identity_id)
     assert history.last_error == "ValueError"
-    _assert_clean(await _events(space, "lease.released"))
+    assert not await _events(space, "lease.released")
     _assert_clean(await _events(space, "operation.failed"))
 
 

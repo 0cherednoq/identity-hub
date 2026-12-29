@@ -157,6 +157,8 @@ class ProxyCardResponse(SectionResponse):
     status_changed_at: datetime
     status_source: str
     checked_at: datetime | None
+    last_check_success_at: datetime | None
+    last_check_failure_at: datetime | None
     pinned_until: datetime | None
     pending_observation: str | None
     down_since: datetime | None

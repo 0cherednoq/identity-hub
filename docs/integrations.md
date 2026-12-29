@@ -89,10 +89,13 @@ async with farmers.lease(among=stmt) as lease:                # тот же sele
 
 - Каждая таблица содержит `space_id` — фильтруйте по `(await space.ref()).id`.
 - Имена колонок совпадают со словарём API: `identities.c.auth`, `identities.c.revision`,
-  `proxies.c.group`. `READ_SCHEMA_VERSION = 7`: с версии 2 `identities.c.revision` — ревизия
+  `proxies.c.group`. `READ_SCHEMA_VERSION = 9`: с версии 2 `identities.c.revision` — ревизия
   агрегата, а не номер события (`D-205`), у `events` появилась колонка `revision`. С версии 3 у `leases` и `lease_history` есть колонки `purpose` и `ref` — назначение аренды, с версии 4 — `hold_deadline`, потолок удержания. Секретов (`credentials`, сессии, логины прокси), `token` аренды, fencing и
   fingerprint в схеме нет. С версии 5 `identities.c.verification_tier_rank` содержит индекс
   наивысшего достигнутого tier в порядке `Service.tiers` (`NULL`, если tier не достигнут).
+  `identities.c.first_authenticated_at` с миграции 0064 хранит первую известную авторизацию основного слота. Поле может быть пустым. Для [суточных отчётов](admin/ANALYTICS.md#суточные-переходы-авторизации) переходы и уникальные аккаунты считаются отдельно.
+  В версии 9 у `identities` доступны `last_leased_at`, `lifecycle_changed_at` и `availability_changed_at`. В `region_states` для `region='auth'` читайте `last_authenticated_at` и `last_session_invalid_at` нужного слота. В `proxies` доступны `last_check_success_at` и `last_check_failure_at`. [Источники и границы заполнения](plan/STORAGE-ENTITY-FACTS.md).
+  В версии 8 у `lease_history` появилось поле `exclusive`. Для старых закрытых аренд оно может быть `NULL`. Тип события в SQL хранится как `smallint`. При работе через `hub.read.events.c.type` передавайте имя из каталога.
   С версии 7 у `leases` есть колонка `exclusive`, а строк на аккаунт может быть несколько —
   по одной на держателя (`D-354`): запросы, рассчитанные на одну строку аренды на аккаунт,
   переводятся на агрегат.
@@ -437,22 +440,7 @@ async with hub:
 await engine.dispose()
 ```
 
-Телеметрию операций (`telemetry.*` в rollups) записывает dispatcher. В процессе без
-dispatcher она копится в памяти: вызывайте `await hub.flush_metrics()` периодически и
-`await hub.aclose()` при остановке. Буфер ограничен 10 000 ключей — при переполнении
-отбрасываются самые старые минуты, а счётчик
-`identity_hub_failures_total{scope="metrics_buffer"}` растёт.
-
-Rollups по событиям пересчитываются только для затронутых минут; часовые и суточные корзины
-собираются из минутных. `identity-hub rollups --rebuild` перестраивает диапазон по журналу
-событий и не трогает телеметрию. Диапазон старше срока хранения событий (`Retention.events`)
-по журналу уже не восстановить — команда откажет; `--force` перестроит его, стерев историю.
-
-Суточные корзины считаются от полуночи часового пояса пространства. После
-`hub.spaces.update(slug, timezone=...)` новые сутки считаются в новом поясе, а прежние корзины
-остаются в старом: чтобы перестроить их, запустите `identity-hub rollups --rebuild` для нужного
-диапазона. Другие процессы с уже открытым пространством узнают новое название и пояс после
-перезапуска; диспетчер rollups читает пространства заново на каждой пачке.
+Для технических метрик передайте `metrics=` в конструктор. Для разового чтения оперативных показателей вызовите `await identity_hub.metrics.collect_gauges(hub)`. Хаб не пишет телеметрию в БД. [Почасовые отчёты](admin/ANALYTICS.md) работают в отдельном процессе.
 
 Пользовательская транзакция подключается явно:
 

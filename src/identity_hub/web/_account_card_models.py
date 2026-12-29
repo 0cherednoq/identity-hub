@@ -67,6 +67,9 @@ class AccountCardResponse:
     error_score: float
     created_at: datetime
     updated_at: datetime
+    first_authenticated_at: datetime | None
+    lifecycle_changed_at: datetime | None
+    availability_changed_at: datetime | None
     last_leased_at: datetime | None
     regions: list[dict[str, Any]]
     verifications: list[dict[str, Any]]
@@ -99,6 +102,9 @@ class AccountCardResponse:
             standing_code=item.standing_code,
             standing_until=item.standing_until,
             auth=item.auth_state,
+            first_authenticated_at=item.first_authenticated_at,
+            lifecycle_changed_at=item.lifecycle_changed_at,
+            availability_changed_at=item.availability_changed_at,
             availability=item.availability,
             availability_until=item.availability_until,
             account_status=card.account_status.value,

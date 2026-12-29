@@ -127,7 +127,12 @@ async def apply_region_change(
             current = RegionState(
                 state=getattr(identity, column),
                 until=getattr(identity, until_column) if until_column else None,
-                changed_at=identity.updated_at,
+                changed_at=(
+                    identity.lifecycle_changed_at
+                    if region == "lifecycle"
+                    else identity.availability_changed_at
+                )
+                or identity.created_at,
             )
             decision = machine.apply(spec, current, change, now, key)
             if not decision.changed:

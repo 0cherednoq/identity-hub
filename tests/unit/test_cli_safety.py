@@ -50,48 +50,10 @@ def _new_hub(**options: Any) -> IdentityHub:
 
 def plain_factory() -> IdentityHub:
     hub = _new_hub()
-
-    async def record(name: str, *_args: Any, **_kwargs: Any) -> int:
-        _CALLS.append(name)
-        return 0
-
-    hub._rollups.purge_minutes = lambda **kw: record("purge_minutes", **kw)  # type: ignore[method-assign]
-    hub._rollups.rebuild = lambda *a, **kw: record("rebuild", *a, **kw)  # type: ignore[method-assign]
-    hub._state_snapshots.purge = lambda **kw: record("snapshots_purge", **kw)  # type: ignore[method-assign]
     return hub
 
 
-# ---------------------------------------------------------------- подтверждение
-
-REBUILD = ["--rebuild", "--space", "main", "--start", "2026-01-01T00:00:00Z", "--end", "2026-01-02T00:00:00Z"]
-
-
-@pytest.mark.parametrize(
-    "argv,call",
-    [
-        (["rollups", "--purge-minutes"], "purge_minutes"),
-        (["rollups", *REBUILD], "rebuild"),
-        (["snapshots", "--purge"], "snapshots_purge"),
-    ],
-)
-def test_destructive_commands_require_yes(
-    argv: list[str], call: str, capsys: pytest.CaptureFixture[str]
-) -> None:
-    command = [argv[0], "--factory", f"{ME}:plain_factory", *argv[1:]]
-
-    with pytest.raises(SystemExit) as exc:
-        main(command)
-
-    assert exc.value.code == 2
-    assert "--yes" in capsys.readouterr().err
-    assert not _CREATED  # отказ до создания хаба: к базе команда не подключалась
-
-    assert main([*command, "--yes"]) == 0
-    assert [call] == _CALLS
-
-
 def test_non_destructive_commands_do_not_ask(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["snapshots", "--factory", f"{ME}:plain_factory", "--backfill-current"]) == 0
     assert main(["maintenance", "--factory", f"{ME}:plain_factory", "--once"]) == 0
 
 
@@ -155,9 +117,6 @@ def test_internal_error_is_not_reported_as_bad_arguments(capsys: pytest.CaptureF
             "--batch",
             "0",
         ],
-        ["rollups", "--factory", f"{ME}:plain_factory", "--rebuild", "--yes"],
-        ["rollups", "--factory", f"{ME}:plain_factory", *REBUILD[:-1], "2026-01-02T00:00:00", "--yes"],
-        ["snapshots", "--factory", f"{ME}:plain_factory", "--purge", "--before", "вчера", "--yes"],
     ],
 )
 def test_argument_mistakes_are_exit_2(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:

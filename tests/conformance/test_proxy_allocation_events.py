@@ -1,7 +1,6 @@
 """PA4.2: один набор событий на переход, атомарный outbox и безопасные данные."""
 
 from collections import Counter
-from datetime import timedelta
 
 import pytest
 from tests.conformance.test_proxy_allocation_confirm import _setup as _configure
@@ -10,10 +9,9 @@ from tests.event_data_contract import documented
 from tests.fixtures.api import register
 
 from identity_hub import LeaseUnavailable, ProxyAssignmentConflict, ProxyBindingPolicy, ProxyPolicy, RegionIn
-from identity_hub.metrics import RecordingMetrics
+from identity_hub.metrics import RecordingMetrics, collect_gauges
 from identity_hub.proxy_allocator import confirm
 from identity_hub.read.events import EventFilters
-from identity_hub.rollups import BucketSize
 
 pytestmark = pytest.mark.conformance
 
@@ -101,12 +99,11 @@ async def test_outer_rollback_discards_queue_and_ledger(space):
 
 
 async def test_expiry_metrics_use_committed_events_and_gauges(space, hub_under_test, backend_sessionmaker):
-    start = (await hub_under_test._store.current_time()).replace(second=0, microsecond=0)
     _, _, leases = await _setup(space)
     hook = RecordingMetrics()
     hub_under_test.metrics = hook
     await _expire(hub_under_test, leases, backend_sessionmaker)
-    await hub_under_test._metrics_reporter.collect()
+    await collect_gauges(hub_under_test)
     gauges = {(event.name, event.labels.get("state")): event.value for event in hook.events}
     assert gauges[("identity_hub_proxy_slots", "reserved")] == 1
     assert gauges[("identity_hub_proxy_slots", "occupied")] == 1
@@ -118,22 +115,9 @@ async def test_expiry_metrics_use_committed_events_and_gauges(space, hub_under_t
     assert released.data["cleanup_delay_seconds"] >= 0
     assert sum(event.data["expired"] for event in events) == 2  # reservation + physical slot
     await hub_under_test.dispatcher.drain()
-    await hub_under_test._metrics_reporter.collect()
+    await collect_gauges(hub_under_test)
     last = [event for event in hook.events if event.name == "identity_hub_proxy_slots"]
     assert last[-1].labels["state"] == "occupied" and last[-1].value == 0
-    for metric in (
-        "proxy.expirations",
-        "proxy.reservation_seconds.count",
-        "proxy.cleanup_delay_seconds.count",
-    ):
-        series = await space.analytics.series(
-            metric,
-            start=start,
-            end=start + timedelta(minutes=5),
-            bucket_size=BucketSize.MINUTE,
-            dimensions={"group": "g"},
-        )
-        assert sum(group.total for group in series.groups) == 1
     assert all(
         not ({"identity_id", "lease_id", "proxy_id", "allocation_id", "binding_id"} & event.labels.keys())
         for event in hook.events

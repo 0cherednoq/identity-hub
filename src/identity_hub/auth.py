@@ -1280,6 +1280,7 @@ class LoginMixin(SpaceBase):
                         service=lease.service,
                         identity_id=lease.identity_id,
                         lease_id=lease.lease_id,
+                        proxy_id=lease.proxy_id,
                         data={"error": error, "code": error},
                     ),
                 )
@@ -1430,6 +1431,7 @@ class LoginMixin(SpaceBase):
                         service=lease.service,
                         identity_id=lease.identity_id,
                         lease_id=lease.lease_id,
+                        proxy_id=lease.proxy_id,
                         data=dict(data or {}),
                     ),
                 )

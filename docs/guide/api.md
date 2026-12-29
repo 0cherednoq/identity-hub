@@ -36,17 +36,6 @@
 `identity-hub fields init-history`. Журнал хранится `Retention.field_changes`.
 [Подробности](03-accounts.md#журнал-изменений).
 
-`space.fields.series(service, field, mode="increase", start=..., end=..., bucket="hour")` возвращает
-ряд числового поля с историей: список `FieldSeriesPoint` от старых точек к новым, не больше 1000.
-`mode="increase"` суммирует почасовые приросты (`value` — прирост минус убыль, есть `increase`,
-`decrease`, `changes`), `mode="balance"` читает остатки на начало часа, у суток значение на их
-конец (`value`, `accounts`, `taken_at` и разрез `standings` из `FieldBalance` с полями `standing`,
-`accounts`, `total`, `minimum`, `maximum`). `bucket` — `hour` или `day` в часовом поясе
-пространства. Интервал без данных даёт `value=None`, не ноль.
-`space.fields.rebuild_hours(start=..., end=..., force=False)` пересчитывает приросты за период из
-журнала, обычно это делает фон диспетчера. Хранение: `Retention.field_hours`,
-`Retention.field_samples`. [Подробности](03-accounts.md#приросты-и-остатки).
-
 ## Точка входа
 
 ```mermaid
@@ -58,7 +47,7 @@ flowchart LR
     SP --> PO["space.pools → Pool → Lease"]
     SP --> PR["space.proxies"]
     SP --> O["space.auth / sync / verifications<br/>links / data / secrets / imports"]
-    SP --> AD["space.admin / analytics / maintenance"]
+    SP --> AD["space.admin / maintenance"]
     SP --> EV["space.webhooks / notifications"]
 ```
 
@@ -91,7 +80,6 @@ Credentials, сессии и другие значения доступов хр
 | `space.fields` | каталог и журнал полей | `catalog`, `aggregate`, `history`, `init_history` | [Сервисы](02-services.md#итоги-по-полям), [Аккаунты](03-accounts.md#журнал-изменений) |
 | `space.webhooks`, `space.notifications` | доставки | `create`, `create_rule`, `send_test`… | [События](10-events.md) |
 | `space.admin` | read-модели UI | `overview`, `account_page` (`identity_page`), `account_facets`, `lease_dashboard`, `lease_logs`, `pool_activity`, `event_page`, `human_queue`… | для админок |
-| `space.analytics` | отчёты | `series`, `funnel`, `cohorts`, `ban_rate`, `utilization`… | для админок |
 | `hub.read` | read-схема Core | `identities`, `identity_links`, `leases`, `lease_history`, `region_states`, `events`, `proxies`, `proxy_bindings`, `credentials`, `sessions`, `field_changes` — для join и `among=` | [Интеграция](../integrations.md#read-схема-join-с-таблицами-приложения) |
 | `space.maintenance` | обслуживание | `expire_challenges`, `expire_verifications`, `reindex_search`, `cleanup_proxy_allocations` | обычно вызывает диспетчер |
 
@@ -103,7 +91,7 @@ Credentials, сессии и другие значения доступов хр
 | Член | Назначение |
 |---|---|
 | `hub.start()` | проверить ревизию схемы и синхронизировать реестр сервисов |
-| `hub.aclose()`, `async with hub:` | штатное завершение: записать накопленные метрики и потери аренд, закрыть HTTP-клиент, созданный хабом |
+| `hub.aclose()`, `async with hub:` | штатное завершение: записать потери аренд, закрыть HTTP-клиент, созданный хабом |
 | `hub.register_service(service)`, `hub.service(name)`, `hub.services` | static и уже materialized runtime-сервисы; `service()` не выполняет I/O |
 | `hub.register_service_template(template)` | pre-start регистрация Python-шаблона; registry фиксируется после `start()` |
 | `hub.service_definitions` | runtime CRUD: `create`, `ensure`, `get`, `list`, `update`, `enable`, `disable` |
@@ -122,7 +110,6 @@ Credentials, сессии и другие значения доступов хр
 | `hub.metrics` | хук метрик, заданный параметром `metrics` |
 | `hub.lease_log_sink` | обработчик `logging` для записи логов аренды в `ih_lease_logs` |
 | `hub.flush_lease_losses()` | выпустить накопленные события `worker.leases_lost` |
-| `hub.flush_metrics()` | записать накопленную телеметрию операций в rollups; нужен процессу без dispatcher |
 
 ## Стандартные модели форматов
 
@@ -365,9 +352,6 @@ JSON. Неизвестный ввод завершается `ValidationFailed`;
 | `Retention.lease_history` | 90 дн | хранение истории аренд |
 | `Retention.operation_keys` | 7 дн | хранение ключей идемпотентности операций |
 | `Retention.field_changes` | 365 дн | хранение журнала полей; последняя строка поля остаётся |
-| `Retention.field_hours` | 730 дн | хранение приростов полей по часам |
-| `Retention.field_samples` | 730 дн | хранение срезов остатков полей |
-| `space.fields.series` | 1000 | точек в одном ряду |
 | `identities.create_many` | 1000 | записей в одном атомарном вызове |
 | `imports.stage` | 10000 | записей в одном фоновом импорте |
 | `limit` | 500 | наибольшая страница `identities.list`/`search` (прокси — 200) |
@@ -812,14 +796,6 @@ occupied и `identity_hub_proxy_cleanup_pending{space,group}`. Сбор выпо
 proxy_finalization; reason различает no_proxy/policy_changed/assignment_changed и прочие причины.
 Этот счётчик описывает попытки и не откатывается с командой приложения.
 
-Зафиксированные переходы дают идемпотентные аналитические ряды `proxy.reservations.created`,
-`proxy.reservations.confirmed`, `proxy.reservations.released`, `proxy.allocations.draining`,
-`proxy.allocations.released`, `proxy.expirations`. Пары `.sum`/`.count` для
-`proxy.reservation_seconds` и `proxy.cleanup_delay_seconds` позволяют получить среднюю длительность
-резерва и задержку очистки после canonical expiry. Доступ: `space.analytics.series`, измерения
-service/group. Они строятся из committed outbox; повтор обработки не увеличивает значения.
-Expiry-счётчик относится к освобождённым временным слотам; постоянный binding после expiry не снимается.
-
 ### Пакетные команды
 
 Команды над множеством (`identities.activate_many`, `retire_many`, `restore_standing_many`,
@@ -900,3 +876,7 @@ report = await space.imports.run(service=TELEGRAM, records=records, actor="opera
 отличает технический сбой от доказанной невалидности. Оба метода выполняют сетевой
 `Service.probes.auth`; одноимённые методы `space.secrets` сети не вызывают и вручную меняют
 только validity metadata.
+
+## Почасовые отчёты
+
+Отдельный клиент [читает сводки](../admin/ANALYTICS.md) из БД аналитики. По умолчанию приложение работает в режиме `off`. Для технических метрик доступны внешний `MetricsHook` и разовый вызов `identity_hub.metrics.collect_gauges(hub)`.

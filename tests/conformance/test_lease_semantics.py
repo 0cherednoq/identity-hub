@@ -74,7 +74,7 @@ async def test_release_own_then_repeat_is_noop(space: SpaceHandle) -> None:
     await lease.release()
 
     assert (await _history(space, lease.lease_id)).end_reason == "released"
-    assert await _types(space, lease.lease_id) == ["lease.acquired", "lease.released"]
+    assert await _types(space, lease.lease_id) == []
 
 
 async def test_release_after_natural_expiry_is_success(

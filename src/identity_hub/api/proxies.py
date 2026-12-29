@@ -180,6 +180,8 @@ class Proxy:
     down_since: datetime | None = None
     resting_until: datetime | None = None
     checked_at: datetime | None = None
+    last_check_success_at: datetime | None = None
+    last_check_failure_at: datetime | None = None
 
     @classmethod
     def from_row(cls, row: ProxyRow | ProxyReadRow) -> Proxy:
@@ -215,6 +217,8 @@ class Proxy:
             down_since=row.down_since,
             resting_until=row.resting_until,
             checked_at=row.checked_at,
+            last_check_success_at=row.last_check_success_at,
+            last_check_failure_at=row.last_check_failure_at,
         )
 
 

@@ -71,15 +71,6 @@ ADDED_PATHS = {
         "/v1/spaces/{space}/overview/pools",
         "/v1/spaces/{space}",
     },
-    "analytics": {
-        "/v1/spaces/{space}/analytics/series",
-        "/v1/spaces/{space}/analytics/funnel",
-        "/v1/spaces/{space}/analytics/time-to",
-        "/v1/spaces/{space}/analytics/cohorts",
-        "/v1/spaces/{space}/analytics/ban-rate",
-        "/v1/spaces/{space}/analytics/utilization",
-        "/v1/spaces/{space}/analytics/proxy-quality",
-    },
     "geo": {
         "/v1/geo",
         "/v1/geo/download",
@@ -109,8 +100,6 @@ ADDED_PATHS = {
     "fields": {
         "/v1/spaces/{space}/services/{service}/accounts/aggregate",
         "/v1/spaces/{space}/accounts/{id}/fields/{key}/history",
-        "/v1/spaces/{space}/services/{service}/fields/{key}/series",
-        "/v1/spaces/{space}/fields/rebuild-hours",
     },
     "views": {"/v1/services/{service}/view"},
 }

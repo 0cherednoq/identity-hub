@@ -27,7 +27,7 @@ from identity_hub.postgres.models import IdentityHubBase
 __all__ = ["READ_SCHEMA_VERSION", "READ_TABLES", "ReadSchema"]
 
 # Меняется только при несовместимом изменении набора, имён или типов публичных колонок.
-READ_SCHEMA_VERSION = 7
+READ_SCHEMA_VERSION = 9
 
 # Публичное имя таблицы → (физическая таблица, {публичная колонка: физическая колонка}).
 READ_TABLES: Mapping[str, tuple[str, Mapping[str, str]]] = {
@@ -48,6 +48,10 @@ READ_TABLES: Mapping[str, tuple[str, Mapping[str, str]]] = {
             "standing_code": "standing_code",
             "standing_until": "standing_until",
             "auth": "auth_state",
+            "first_authenticated_at": "first_authenticated_at",
+            "lifecycle_changed_at": "lifecycle_changed_at",
+            "availability_changed_at": "availability_changed_at",
+            "last_leased_at": "last_leased_at",
             "availability": "availability",
             "availability_until": "availability_until",
             "requirements": "requirements",
@@ -89,6 +93,7 @@ READ_TABLES: Mapping[str, tuple[str, Mapping[str, str]]] = {
             "lease_id": "lease_id",
             "space_id": "space_id",
             "identity_id": "identity_id",
+            "exclusive": "exclusive",
             "pool": "pool",
             "holder": "holder",
             "purpose": "purpose",
@@ -118,6 +123,8 @@ READ_TABLES: Mapping[str, tuple[str, Mapping[str, str]]] = {
             "code": "code",
             "until": "until",
             "changed_at": "changed_at",
+            "last_authenticated_at": "last_authenticated_at",
+            "last_session_invalid_at": "last_session_invalid_at",
             "change_source": "change_source",
             "changed_by": "changed_by",
             "change_reason": "change_reason",
@@ -162,6 +169,8 @@ READ_TABLES: Mapping[str, tuple[str, Mapping[str, str]]] = {
             "status_changed_at": "status_changed_at",
             "status_source": "status_source",
             "checked_at": "checked_at",
+            "last_check_success_at": "last_check_success_at",
+            "last_check_failure_at": "last_check_failure_at",
             "pinned_until": "pinned_until",
             "max_identities": "max_identities",
             "kind": "kind",

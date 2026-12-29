@@ -14,7 +14,7 @@ import logging
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, cast
@@ -40,7 +40,6 @@ from sqlalchemy import (
     false,
     func,
     literal,
-    literal_column,
     or_,
     select,
     text,
@@ -72,9 +71,9 @@ from identity_hub.domain.field_aggregate import (
     enum_group_choices,
     measure_result,
 )
-from identity_hub.domain.field_series import FieldBalance, FieldHourTotals
 from identity_hub.domain.fields import FieldInfo, FieldKind
-from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEGACY_FINGERPRINT_VERSION
+from identity_hub.domain.idempotency import FINGERPRINT_VERSION, LEASE_FAMILY, LEGACY_FINGERPRINT_VERSION
+from identity_hub.domain.idempotency import namespace as key_namespace
 from identity_hub.domain.profile_query import (
     DATE_PATTERN,
     DATETIME_PATTERN,
@@ -92,6 +91,14 @@ from identity_hub.domain.provider_operations import TERMINAL as TERMINAL_OPERATI
 from identity_hub.domain.provider_operations import resolve_outcome, resolve_recovery
 from identity_hub.domain.region_specs import AVAILABILITY, STANDING
 from identity_hub.domain.regions import RegionState
+from identity_hub.domain.retention import (
+    LEASE_EVENTS,
+    PROXY_EVENTS,
+    allocation_cutoffs,
+    completed_before,
+    event_cutoffs,
+    validate_cleanup,
+)
 from identity_hub.enums import (
     AccountStatus,
     AuthState,
@@ -134,10 +141,6 @@ from identity_hub.postgres.models import (
     EventCursorRecord,
     EventRecord,
     FieldChangeRecord,
-    FieldHourCoverageRecord,
-    FieldHourRecord,
-    FieldSampleCoverageRecord,
-    FieldSampleRecord,
     IdentityDataRecord,
     IdentityLinkRecord,
     IdentityRecord,
@@ -153,6 +156,7 @@ from identity_hub.postgres.models import (
     OperationKeyRecord,
     ProviderOperationRecord,
     ProxyAllocationRecord,
+    ProxyDocumentRecord,
     ProxyGroupRecord,
     ProxyRecord,
     QuotaUsageRecord,
@@ -162,10 +166,6 @@ from identity_hub.postgres.models import (
     ServiceViewRecord,
     SessionRecord,
     SpaceRecord,
-    StateSnapshotCoverageRecord,
-    StateSnapshotRecord,
-    StatsMetricBatchRecord,
-    StatsRollupRecord,
     ThrottleRecoveryRecord,
     ThrottleStateRecord,
     VerificationRecord,
@@ -180,8 +180,6 @@ from identity_hub.proxy_allocator import (
     require_legacy,
     validate_proxy_change,
 )
-from identity_hub.rollups import BucketSize, RollupDelta, RollupKey, RollupRow
-from identity_hub.snapshots import StateSnapshotFrame, StateSnapshotRow
 from identity_hub.state import DEFAULT_SLOT
 from identity_hub.store.base import (
     NO_LEASE_OPTIONS,
@@ -296,10 +294,6 @@ SESSIONS = cast(Table, SessionRecord.__table__)
 LINKS = cast(Table, IdentityLinkRecord.__table__)
 DATA = cast(Table, IdentityDataRecord.__table__)
 FIELD_CHANGES = cast(Table, FieldChangeRecord.__table__)
-FIELD_HOURS = cast(Table, FieldHourRecord.__table__)
-FIELD_HOUR_COVERAGE = cast(Table, FieldHourCoverageRecord.__table__)
-FIELD_SAMPLES = cast(Table, FieldSampleRecord.__table__)
-FIELD_SAMPLE_COVERAGE = cast(Table, FieldSampleCoverageRecord.__table__)
 LEASES = cast(Table, LeaseRecord.__table__)
 HISTORY = cast(Table, LeaseHistoryRecord.__table__)
 LEASE_LOGS = cast(Table, LeaseLogRecord.__table__)
@@ -313,15 +307,13 @@ BINDINGS = cast(Table, BindingRecord.__table__)
 PROXY_GROUPS = cast(Table, ProxyGroupRecord.__table__)
 SERVICE_PROXY_POLICIES = cast(Table, ServiceProxyPolicyRecord.__table__)
 SERVICE_VIEWS = cast(Table, ServiceViewRecord.__table__)
+PROXY_DOCUMENTS = cast(Table, ProxyDocumentRecord.__table__)
 PROXY_ALLOCATIONS = cast(Table, ProxyAllocationRecord.__table__)
 CHALLENGES = cast(Table, ChallengeRecord.__table__)
 VERIFICATIONS = cast(Table, VerificationRecord.__table__)
 EVENTS = cast(Table, EventRecord.__table__)
 CURSORS = cast(Table, EventCursorRecord.__table__)
-ROLLUPS = cast(Table, StatsRollupRecord.__table__)
-METRIC_BATCHES = cast(Table, StatsMetricBatchRecord.__table__)
-STATE_SNAPSHOTS = cast(Table, StateSnapshotRecord.__table__)
-SNAPSHOT_COVERAGE = cast(Table, StateSnapshotCoverageRecord.__table__)
+_CURSOR_GUARD = 0x49484352  # database-local registration / retention lock
 SPACES = cast(Table, SpaceRecord.__table__)
 WEBHOOK_ENDPOINTS = cast(Table, WebhookEndpointRecord.__table__)
 WEBHOOK_DELIVERIES = cast(Table, WebhookDeliveryRecord.__table__)
@@ -697,6 +689,28 @@ class PgTx(StoreTx):
     async def update_identity(
         self, identity_id: UUID, values: dict[str, Any], expected: dict[str, Any] | None = None
     ) -> bool:
+        for column in ("lifecycle", "availability"):
+            if column in values:
+                stamp = f"{column}_changed_at"
+                i = IDENTITIES.c
+                values = {
+                    **values,
+                    stamp: case((i[column] != values[column], func.now()), else_=i[stamp]),
+                }
+        if values.get("auth_state") == AuthState.AUTHENTICATED:
+            # Only entry into default auth counts. A repeated observation must
+            # not invent a date for old accounts whose history is unavailable.
+            i = IDENTITIES.c
+            values = {
+                **values,
+                "first_authenticated_at": case(
+                    (
+                        i.auth_state != AuthState.AUTHENTICATED,
+                        func.coalesce(i.first_authenticated_at, func.now()),
+                    ),
+                    else_=i.first_authenticated_at,
+                ),
+            }
         stmt = (
             update(IDENTITIES)
             .where(IDENTITIES.c.id == identity_id, IDENTITIES.c.space_id == self.space.id)
@@ -873,8 +887,11 @@ class PgTx(StoreTx):
             "normalized_ref": row.unique_ref,
             "normalize_version": row.normalize_version,
             "lifecycle": row.lifecycle,
+            "lifecycle_changed_at": func.now(),
+            "availability_changed_at": func.now(),
             "standing": row.standing,
             "auth_state": row.auth_state,
+            "first_authenticated_at": func.now() if row.auth_state == AuthState.AUTHENTICATED else None,
             "tags": row.tags,
             "attributes": row.attributes,
             "profile": row.profile,
@@ -910,24 +927,7 @@ class PgTx(StoreTx):
         }
 
     async def insert_identity(self, row: NewIdentity) -> bool:
-        values: dict[str, Any] = {
-            "id": row.id,
-            "space_id": self.space.id,
-            "service": row.service,
-            "external_ref": row.external_ref,
-            "normalized_ref": row.unique_ref,
-            "normalize_version": row.normalize_version,
-            "lifecycle": row.lifecycle,
-            "standing": row.standing,
-            "auth_state": row.auth_state,
-            "tags": row.tags,
-            "attributes": row.attributes,
-            "profile": row.profile,
-            "labels": row.labels,
-            "note": row.note,
-            "search_text": row.search_text,
-        }
-        stmt = insert(IDENTITIES).values(**values).on_conflict_do_nothing()
+        stmt = insert(IDENTITIES).values(**self._identity_values(row)).on_conflict_do_nothing()
         return bool((await self.execute(stmt)).rowcount)  # type: ignore[attr-defined]
 
     async def find_by_refs(self, refs: Sequence[tuple[str, str]]) -> dict[tuple[str, str], tuple[UUID, UUID]]:
@@ -1646,219 +1646,6 @@ class PgTx(StoreTx):
 
     # --------------------------------------------------------- часы и срезы полей
 
-    async def field_hours_bounds(self) -> tuple[datetime | None, datetime | None]:
-        space_id = self.space.id
-        coverage, change = FIELD_HOUR_COVERAGE.c, FIELD_CHANGES.c
-        pairs = _field_change_pairs(space_id)
-        # первая строка каждого поля берётся по индексу (space_id, service, field, changed_at)
-        first_of_pair = (
-            select(func.min(change.changed_at))
-            .where(
-                change.space_id == space_id, change.service == pairs.c.service, change.field == pairs.c.field
-            )
-            .scalar_subquery()
-        )
-        row = (
-            (
-                await self.execute(
-                    select(
-                        select(func.max(coverage.hour))
-                        .where(coverage.space_id == space_id)
-                        .scalar_subquery()
-                        .label("last_hour"),
-                        select(func.min(first_of_pair))
-                        .select_from(pairs)
-                        .scalar_subquery()
-                        .label("first_change"),
-                    )
-                )
-            )
-            .mappings()
-            .one()
-        )
-        return row["last_hour"], row["first_change"]
-
-    async def rebuild_field_hours(self, start: datetime, end: datetime) -> int:
-        space_id = self.space.id
-        # пересчёты одного пространства идут по очереди: иначе вставки покрытия столкнутся
-        lock = literal(f"identity_hub:field_hours:{space_id}")
-        await self.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(lock, 0))))
-        coverage = FIELD_HOUR_COVERAGE.c
-        # строки итогов уходят каскадом вместе с покрытием часов
-        await self.execute(
-            delete(FIELD_HOUR_COVERAGE).where(
-                coverage.space_id == space_id, coverage.hour >= start, coverage.hour < end
-            )
-        )
-        hours: list[dict[str, Any]] = []
-        cursor = start
-        while cursor < end:
-            hours.append({"space_id": space_id, "hour": cursor})
-            cursor += timedelta(hours=1)
-        for chunk in _in_chunks(hours):
-            await self.execute(insert(FIELD_HOUR_COVERAGE).values(chunk))
-        change = FIELD_CHANGES.c
-        pairs = _field_change_pairs(space_id)
-        moves = (
-            select(
-                pairs.c.service,
-                pairs.c.field,
-                func.date_trunc(literal_column("'hour'"), change.changed_at, literal_column("'UTC'")).label(
-                    "hour"
-                ),
-                change.delta,
-            )
-            .select_from(
-                pairs.join(
-                    FIELD_CHANGES,
-                    and_(
-                        change.space_id == space_id,
-                        change.service == pairs.c.service,
-                        change.field == pairs.c.field,
-                    ),
-                )
-            )
-            .where(
-                change.changed_at >= start,
-                change.changed_at < end,
-                change.kind == "change",
-                change.delta.is_not(None),
-            )
-            .subquery()
-        )
-        totals = select(
-            literal(space_id, PGUUID()).label("space_id"),
-            moves.c.service,
-            moves.c.field,
-            moves.c.hour,
-            func.coalesce(func.sum(moves.c.delta).filter(moves.c.delta > 0), 0).label("increase"),
-            func.coalesce(func.sum(-moves.c.delta).filter(moves.c.delta < 0), 0).label("decrease"),
-            func.count().label("changes"),
-        ).group_by(moves.c.service, moves.c.field, moves.c.hour)
-        result: Any = await self.execute(
-            insert(FIELD_HOURS).from_select(
-                ["space_id", "service", "field", "hour", "increase", "decrease", "changes"], totals
-            )
-        )
-        return int(result.rowcount or 0)
-
-    async def read_field_hours(
-        self, service: str, field: str, start: datetime, end: datetime
-    ) -> dict[datetime, FieldHourTotals]:
-        coverage, hours = FIELD_HOUR_COVERAGE.c, FIELD_HOURS.c
-        rows = await self.execute(
-            select(coverage.hour, hours.increase, hours.decrease, hours.changes)
-            .select_from(
-                FIELD_HOUR_COVERAGE.outerjoin(
-                    FIELD_HOURS,
-                    and_(
-                        hours.space_id == coverage.space_id,
-                        hours.service == service,
-                        hours.field == field,
-                        hours.hour == coverage.hour,
-                    ),
-                )
-            )
-            .where(coverage.space_id == self.space.id, coverage.hour >= start, coverage.hour < end)
-            .order_by(coverage.hour)
-        )
-        return {
-            row.hour: (
-                FieldHourTotals(row.increase, row.decrease, row.changes)
-                if row.changes is not None
-                else FieldHourTotals(Decimal(0), Decimal(0), 0)
-            )
-            for row in rows
-        }
-
-    async def save_field_samples(
-        self,
-        service: str,
-        taken_at: datetime,
-        samples: Mapping[str, Sequence[FieldBalance]],
-        *,
-        source: str,
-    ) -> int:
-        space_id = self.space.id
-        # строка покрытия блокируется первой: одновременные срезы одного часа идут по очереди
-        upsert = insert(FIELD_SAMPLE_COVERAGE).values(
-            space_id=space_id, service=service, taken_at=taken_at, source=source, fields=sorted(samples)
-        )
-        await self.execute(
-            upsert.on_conflict_do_update(
-                index_elements=["space_id", "service", "taken_at"],
-                set_={
-                    "captured_at": func.now(),
-                    "source": upsert.excluded.source,
-                    "fields": upsert.excluded.fields,
-                },
-            )
-        )
-        sample = FIELD_SAMPLES.c
-        await self.execute(
-            delete(FIELD_SAMPLES).where(
-                sample.space_id == space_id, sample.service == service, sample.taken_at == taken_at
-            )
-        )
-        rows = [
-            {
-                "space_id": space_id,
-                "service": service,
-                "field": field,
-                "standing": balance.standing,
-                "taken_at": taken_at,
-                "accounts": balance.accounts,
-                "total": balance.total,
-                "minimum": balance.minimum,
-                "maximum": balance.maximum,
-            }
-            for field, balances in samples.items()
-            for balance in balances
-        ]
-        for chunk in _in_chunks(rows):
-            await self.execute(insert(FIELD_SAMPLES).values(chunk))
-        return len(rows)
-
-    async def read_field_samples(
-        self, service: str, field: str, start: datetime, end: datetime
-    ) -> dict[datetime, tuple[FieldBalance, ...]]:
-        coverage, sample = FIELD_SAMPLE_COVERAGE.c, FIELD_SAMPLES.c
-        rows = await self.execute(
-            select(
-                coverage.taken_at,
-                sample.standing,
-                sample.accounts,
-                sample.total,
-                sample.minimum,
-                sample.maximum,
-            )
-            .select_from(
-                FIELD_SAMPLE_COVERAGE.outerjoin(
-                    FIELD_SAMPLES,
-                    and_(
-                        sample.space_id == coverage.space_id,
-                        sample.service == coverage.service,
-                        sample.taken_at == coverage.taken_at,
-                        sample.field == field,
-                    ),
-                )
-            )
-            .where(
-                coverage.space_id == self.space.id,
-                coverage.service == service,
-                coverage.taken_at >= start,
-                coverage.taken_at < end,
-                literal(field) == any_(coverage.fields),
-            )
-            .order_by(coverage.taken_at, sample.standing.collate("C"))
-        )
-        result: dict[datetime, list[FieldBalance]] = {}
-        for row in rows:
-            balances = result.setdefault(row.taken_at, [])
-            if row.standing is not None:
-                balances.append(FieldBalance(row.standing, row.accounts, row.total, row.minimum, row.maximum))
-        return {taken_at: tuple(balances) for taken_at, balances in result.items()}
-
     # --------------------------------------------------------- связи
 
     async def delete_link(self, identity_id: UUID, role: str) -> UUID | None:
@@ -2462,6 +2249,7 @@ class PgTx(StoreTx):
                 priority=options.priority,
                 acquired_at=now,
                 last_heartbeat_at=now,
+                exclusive=exclusive,
             )
         )
         lease = LeaseRow(
@@ -3368,7 +3156,7 @@ class PgTx(StoreTx):
         row = (
             (
                 await self.execute(
-                    select(PROXY_ALLOCATIONS).where(
+                    select(*_with_document(PROXY_ALLOCATIONS, "policy")).where(
                         PROXY_ALLOCATIONS.c.id == allocation_id, PROXY_ALLOCATIONS.c.space_id == self.space.id
                     )
                 )
@@ -3386,7 +3174,9 @@ class PgTx(StoreTx):
         include_released: bool = False,
         limit: int | None = None,
     ) -> list[ProxyAllocationRow]:
-        stmt = select(PROXY_ALLOCATIONS).where(PROXY_ALLOCATIONS.c.space_id == self.space.id)
+        stmt = select(*_with_document(PROXY_ALLOCATIONS, "policy")).where(
+            PROXY_ALLOCATIONS.c.space_id == self.space.id
+        )
         if not include_released:
             stmt = stmt.where(PROXY_ALLOCATIONS.c.state != "released")
         if identity_id is not None:
@@ -3421,7 +3211,12 @@ class PgTx(StoreTx):
         if after is not None:
             conditions.append(a.id > after)
         rows = (
-            await self.execute(select(PROXY_ALLOCATIONS).where(*conditions).order_by(a.id).limit(limit))
+            await self.execute(
+                select(*_with_document(PROXY_ALLOCATIONS, "policy"))
+                .where(*conditions)
+                .order_by(a.id)
+                .limit(limit)
+            )
         ).mappings()
         return [_proxy_allocation_row(row) for row in rows], until
 
@@ -3529,21 +3324,35 @@ class PgTx(StoreTx):
         if not candidates:
             return []
         closed = (
-            await self.execute(
-                update(HISTORY)
-                .where(
-                    h.space_id == self.space.id,
-                    _any_of(h.lease_id, candidates),
-                    h.released_at.is_(None),
-                    ~canonical,
+            (
+                await self.execute(
+                    update(HISTORY)
+                    .where(
+                        h.space_id == self.space.id,
+                        _any_of(h.lease_id, candidates),
+                        h.released_at.is_(None),
+                        ~canonical,
+                    )
+                    .values(released_at=func.now(), end_reason=LeaseEndReason.LOST)
+                    .returning(h.lease_id)
                 )
-                .values(released_at=func.now(), end_reason=LeaseEndReason.LOST)
-                .returning(*(h[f] for f in LEASE_HISTORY_FIELDS))
+            )
+            .scalars()
+            .all()
+        )
+        if not closed:
+            return []
+        # A separate statement can see documents inserted by the closure trigger.
+        restored = (
+            await self.execute(
+                select(*_with_document(HISTORY, "proxy_request")).where(
+                    h.space_id == self.space.id, _any_of(h.lease_id, list(closed))
+                )
             )
         ).mappings()
         return [
             (LeaseHistoryRow(**{f: row[f] for f in LEASE_HISTORY_FIELDS}), row["identity_id"] in locked)
-            for row in closed
+            for row in restored
         ]
 
     async def proxy_counter_page(
@@ -3587,6 +3396,9 @@ class PgTx(StoreTx):
             if key not in {"id", "space_id", "identity_id", "proxy_id", "created_at"}
         }
         stmt = insert(PROXY_ALLOCATIONS).values(**values)
+        # BEFORE INSERT has already packed the released policy in the excluded row.
+        mutable["policy"] = stmt.excluded.policy
+        mutable["policy_id"] = stmt.excluded.policy_id
         result = await self.execute(
             stmt.on_conflict_do_update(
                 index_elements=[PROXY_ALLOCATIONS.c.id],
@@ -4258,6 +4070,8 @@ class PgTx(StoreTx):
                 PROXIES.c.status_changed_at,
                 PROXIES.c.status_source,
                 PROXIES.c.checked_at,
+                PROXIES.c.last_check_success_at,
+                PROXIES.c.last_check_failure_at,
                 PROXIES.c.pinned_until,
                 PROXIES.c.pending_observation,
                 PROXIES.c.kind,
@@ -4374,6 +4188,8 @@ class PgTx(StoreTx):
                         PROXIES.c.status_changed_at,
                         PROXIES.c.status_source,
                         PROXIES.c.checked_at,
+                        PROXIES.c.last_check_success_at,
+                        PROXIES.c.last_check_failure_at,
                         PROXIES.c.pinned_until,
                         PROXIES.c.pending_observation,
                         PROXIES.c.kind,
@@ -5114,13 +4930,10 @@ class PgTx(StoreTx):
             conditions.append(i.created_at >= flt.created_from)
         if flt.created_to is not None:
             conditions.append(i.created_at < flt.created_to)
-        if flt.last_leased_from is not None or flt.last_leased_to is not None:
-            last_lease = select(literal(1)).where(HISTORY.c.identity_id == i.id)
-            if flt.last_leased_from is not None:
-                last_lease = last_lease.where(HISTORY.c.acquired_at >= flt.last_leased_from)
-            if flt.last_leased_to is not None:
-                last_lease = last_lease.where(HISTORY.c.acquired_at < flt.last_leased_to)
-            conditions.append(last_lease.exists())
+        if flt.last_leased_from is not None:
+            conditions.append(i.last_leased_at >= flt.last_leased_from)
+        if flt.last_leased_to is not None:
+            conditions.append(i.last_leased_at < flt.last_leased_to)
         if flt.synced_from is not None or flt.synced_to is not None:
             synced = select(literal(1)).where(
                 REGION_STATES.c.identity_id == i.id,
@@ -5363,9 +5176,7 @@ class PgTx(StoreTx):
         elif flt.sort_by == "leased":
             sort_expr = case((self._search_live_lease(now), 1), else_=0)
         elif flt.sort_by == "last_leased_at":
-            sort_expr = (
-                select(func.max(HISTORY.c.acquired_at)).where(HISTORY.c.identity_id == i.id).scalar_subquery()
-            )
+            sort_expr = i.last_leased_at
         elif flt.sort_by == "synced_at":
             sort_expr = (
                 select(func.max(REGION_STATES.c.synced_at))
@@ -5513,31 +5324,6 @@ class PgTx(StoreTx):
             )
         )
         return {row["bound_identity_id"]: _proxy_row(row) for row in rows.mappings()}
-
-    async def last_lease_for(self, ids: Sequence[UUID]) -> dict[UUID, LeaseHistoryRow]:
-        if not ids:
-            return {}
-        ranked = (
-            select(
-                HISTORY,
-                func.row_number()
-                .over(
-                    partition_by=HISTORY.c.identity_id,
-                    order_by=HISTORY.c.acquired_at.desc(),
-                )
-                .label("rank"),
-            )
-            .where(
-                _any_of(HISTORY.c.identity_id, list(ids)),
-                HISTORY.c.space_id == self.space.id,
-            )
-            .subquery()
-        )
-        rows = await self.execute(select(ranked).where(ranked.c.rank == 1))
-        return {
-            r["identity_id"]: LeaseHistoryRow(**{f: r[f] for f in LEASE_HISTORY_FIELDS})
-            for r in rows.mappings()
-        }
 
     async def quota_usage_for(self, ids: Sequence[UUID]) -> dict[UUID, list[QuotaWindow]]:
         if not ids:
@@ -5808,7 +5594,7 @@ class PgTx(StoreTx):
                         identity.c.availability,
                         identity.c.error_score,
                         identity.c.requirements,
-                        identity.c.updated_at,
+                        identity.c.availability_changed_at,
                     ).where(
                         identity.c.space_id == self.space.id,
                         or_(
@@ -5865,7 +5651,7 @@ class PgTx(StoreTx):
                 requirements=tuple(item for item in row["requirements"] if isinstance(item, dict)),
                 regions=tuple(regions.get(row["id"], [])),
                 challenge=challenges.get(row["id"]),
-                updated_at=row["updated_at"],
+                availability_changed_at=row["availability_changed_at"],
             )
             for row in identities
         ]
@@ -5873,7 +5659,7 @@ class PgTx(StoreTx):
     async def lease_history(
         self, identity_id: UUID, *, limit: int, before: datetime | None
     ) -> list[LeaseHistoryRow]:
-        stmt = select(HISTORY).where(
+        stmt = select(*_with_document(HISTORY, "proxy_request")).where(
             HISTORY.c.identity_id == identity_id, HISTORY.c.space_id == self.space.id
         )
         if before is not None:
@@ -7398,6 +7184,23 @@ def _new_cursor(consumer: str, start_now: bool) -> dict[str, Any]:
     return {"consumer": consumer, "last_tx_id": horizon, "last_id": _CURSOR_TX_END}
 
 
+def _with_document(table: Table, column: str) -> list[Any]:
+    """Fetch closed documents only when a full history or allocation is requested."""
+    d = PROXY_DOCUMENTS.c
+    document = (
+        select(d.body)
+        .where(
+            d.id == table.c[column + "_id"],
+            d.space_id == table.c.space_id,
+            d.kind == column,
+            d.format_version == 1,
+        )
+        .correlate(table)
+        .scalar_subquery()
+    )
+    return [func.coalesce(c, document).label(column) if c.name == column else c for c in table.c]
+
+
 def _proxy_allocation_row(row: Any) -> ProxyAllocationRow:
     return ProxyAllocationRow(**{field.name: row[field.name] for field in fields(ProxyAllocationRow)})
 
@@ -7569,6 +7372,17 @@ async def _execute(session: AsyncSession, stmt: Any, *args: Any, **kwargs: Any) 
     except DBAPIError as exc:
         failure = _translate(exc)
     raise failure  # вне except: у ошибки нет ни __cause__, ни __context__ с параметрами запроса
+
+
+@dataclass(frozen=True, slots=True)
+class _CleanupBatch:
+    size: int
+    pause_seconds: float
+
+    async def pause(self) -> None:
+        # Called only after a full page and after checking the connection in.
+        if self.pause_seconds:
+            await asyncio.sleep(self.pause_seconds)
 
 
 class PgStore(Store):
@@ -8063,11 +7877,14 @@ class PgStore(Store):
     ) -> int | None:
         opts = self.options
         async with self._own() as session:
+            await _execute(
+                session, select(func.pg_advisory_xact_lock_shared(_CURSOR_GUARD)), execution_options=opts
+            )
             created = (
                 await _execute(
                     session,
                     insert(CURSORS)
-                    .values(**_new_cursor(consumer, start_now))
+                    .values(**_new_cursor(consumer, start_now), external_only=external_only)
                     .on_conflict_do_nothing()
                     .returning(CURSORS.c.consumer),
                     execution_options=opts,
@@ -8077,7 +7894,9 @@ class PgStore(Store):
             locked = (
                 await _execute(
                     session,
-                    select(CURSORS.c.consumer, CURSORS.c.last_tx_id, CURSORS.c.last_id)
+                    select(
+                        CURSORS.c.consumer, CURSORS.c.last_tx_id, CURSORS.c.last_id, CURSORS.c.external_only
+                    )
                     .where(CURSORS.c.consumer == consumer)
                     .with_for_update(skip_locked=True),
                     execution_options=opts,
@@ -8085,6 +7904,8 @@ class PgStore(Store):
             ).first()
             if locked is None:
                 return None  # пачку этого потребителя обрабатывает другой экземпляр (G-5.5)
+            if locked.external_only is not None and locked.external_only != external_only:
+                raise ValueError("Create a new consumer when changing its event scope")
             e = EVENTS.c
             # ровно предикат ix_ih_events_cursor: `external IS TRUE` индекс не использует
             oldest_conditions = [e.external] if external_only else []
@@ -8139,6 +7960,7 @@ class PgStore(Store):
                 update(CURSORS)
                 .where(CURSORS.c.consumer == consumer)
                 .values(
+                    external_only=external_only,
                     last_tx_id=select(e.tx_id).where(e.id == last_id).scalar_subquery(),
                     last_id=last_id,
                     updated_at=func.now(),
@@ -8146,334 +7968,6 @@ class PgStore(Store):
                 execution_options=opts,
             )
             return handled
-
-    async def rollup_source_events(self, space_slug: str, start: datetime, end: datetime) -> list[Event]:
-        async with self.sessionmaker() as session:
-            rows = (
-                await _execute(
-                    session,
-                    select(EVENTS, SPACES.c.slug)
-                    .join(SPACES, SPACES.c.id == EVENTS.c.space_id)
-                    .where(
-                        SPACES.c.slug == space_slug,
-                        EVENTS.c.occurred_at >= start,
-                        EVENTS.c.occurred_at < end,
-                    )
-                    .order_by(EVENTS.c.occurred_at, EVENTS.c.id),
-                    execution_options=self.options,
-                )
-            ).mappings()
-            return [_event(row) for row in rows]
-
-    async def replace_rollups(self, rows: Sequence[RollupRow]) -> None:
-        if not rows:
-            return
-        values = [
-            {
-                "space_id": row.key.space_id,
-                "service": row.key.service,
-                "metric": row.key.metric,
-                "dims": row.key.dimensions,
-                "bucket_start": row.key.bucket_start,
-                "bucket_size": str(row.key.bucket_size),
-                "value": row.value,
-            }
-            for row in rows
-        ]
-        stmt = insert(ROLLUPS).values(values)
-        stmt = stmt.on_conflict_do_update(
-            constraint="uq_ih_stats_rollup_key",
-            set_={"value": stmt.excluded.value, "updated_at": func.now()},
-        )
-        async with self._own() as session:
-            await _execute(session, stmt, execution_options=self.options)
-
-    async def apply_metric_rollup_batch(self, batch_id: UUID, rows: Sequence[RollupDelta]) -> bool:
-        async with self._own() as session:
-            inserted = (
-                await _execute(
-                    session,
-                    insert(METRIC_BATCHES)
-                    .values(id=batch_id)
-                    .on_conflict_do_nothing()
-                    .returning(METRIC_BATCHES.c.id),
-                    execution_options=self.options,
-                )
-            ).scalar_one_or_none()
-            if inserted is None:
-                return False
-            for delta in rows:
-                row = delta.row
-                stmt = insert(ROLLUPS).values(
-                    space_id=row.key.space_id,
-                    service=row.key.service,
-                    metric=row.key.metric,
-                    dims=row.key.dimensions,
-                    bucket_start=row.key.bucket_start,
-                    bucket_size=str(row.key.bucket_size),
-                    value=row.value,
-                )
-                value = ROLLUPS.c.value + stmt.excluded.value if delta.additive else stmt.excluded.value
-                await _execute(
-                    session,
-                    stmt.on_conflict_do_update(
-                        constraint="uq_ih_stats_rollup_key",
-                        set_={"value": value, "updated_at": func.now()},
-                    ),
-                    execution_options=self.options,
-                )
-            return True
-
-    async def event_rollup_rows(
-        self, space_id: UUID, bucket_size: BucketSize, start: datetime, end: datetime
-    ) -> list[RollupRow]:
-        async with self.sessionmaker() as session:
-            rows = (
-                await _execute(
-                    session,
-                    select(ROLLUPS).where(
-                        ROLLUPS.c.space_id == space_id,
-                        ROLLUPS.c.bucket_size == str(bucket_size),
-                        ROLLUPS.c.bucket_start >= start,
-                        ROLLUPS.c.bucket_start < end,
-                        ROLLUPS.c.metric.not_like("telemetry.%"),
-                    ),
-                    execution_options=self.options,
-                )
-            ).mappings()
-            return [_rollup_row(row) for row in rows]
-
-    async def clear_rollups(self, space_id: UUID, start: datetime, end: datetime) -> int:
-        async with self._own() as session:
-            result: Any = await _execute(
-                session,
-                delete(ROLLUPS).where(
-                    ROLLUPS.c.space_id == space_id,
-                    ROLLUPS.c.bucket_start >= start,
-                    ROLLUPS.c.bucket_start < end,
-                    # телеметрия приходит из буфера метрик, по журналу событий её не восстановить
-                    ROLLUPS.c.metric.not_like("telemetry.%"),
-                ),
-                execution_options=self.options,
-            )
-            return int(result.rowcount or 0)
-
-    async def purge_minute_rollups(self, before: datetime) -> int:
-        async with self._own() as session:
-            result: Any = await _execute(
-                session,
-                delete(ROLLUPS).where(
-                    ROLLUPS.c.bucket_size == str(BucketSize.MINUTE),
-                    ROLLUPS.c.bucket_start < before,
-                ),
-                execution_options=self.options,
-            )
-            return int(result.rowcount or 0)
-
-    async def read_rollups(
-        self,
-        space_slug: str,
-        *,
-        metric: str,
-        bucket_size: BucketSize,
-        start: datetime,
-        end: datetime,
-        service: str | None,
-        dims: tuple[tuple[str, str], ...] | None,
-    ) -> list[RollupRow]:
-        stmt = (
-            select(ROLLUPS)
-            .join(SPACES, SPACES.c.id == ROLLUPS.c.space_id)
-            .where(
-                SPACES.c.slug == space_slug,
-                ROLLUPS.c.metric == metric,
-                ROLLUPS.c.bucket_size == str(bucket_size),
-                ROLLUPS.c.bucket_start >= start,
-                ROLLUPS.c.bucket_start < end,
-            )
-            .order_by(ROLLUPS.c.bucket_start, ROLLUPS.c.service, ROLLUPS.c.dims)
-        )
-        if service is not None:
-            stmt = stmt.where(ROLLUPS.c.service == service)
-        if dims is not None:
-            stmt = stmt.where(ROLLUPS.c.dims == dict(dims))
-        async with self.sessionmaker() as session:
-            records = (await _execute(session, stmt, execution_options=self.options)).mappings()
-            return [_rollup_row(row) for row in records]
-
-    async def capture_state_snapshot(self, taken_at: datetime, *, source: str) -> int:
-        async with self._own() as session:
-            space_ids: list[UUID] = list(
-                (
-                    await _execute(
-                        session,
-                        select(SPACES.c.id).order_by(SPACES.c.id),
-                        execution_options=self.options,
-                    )
-                ).scalars()
-            )
-            if not space_ids:
-                return 0
-            await _execute(
-                session,
-                insert(SNAPSHOT_COVERAGE)
-                .values(
-                    [
-                        {
-                            "space_id": space_id,
-                            "taken_at": taken_at,
-                            "source": source,
-                            "complete": True,
-                        }
-                        for space_id in space_ids
-                    ]
-                )
-                .on_conflict_do_nothing(),
-                execution_options=self.options,
-            )
-            await _execute(
-                session,
-                select(SNAPSHOT_COVERAGE.c.space_id)
-                .where(SNAPSHOT_COVERAGE.c.taken_at == taken_at)
-                .order_by(SNAPSHOT_COVERAGE.c.space_id)
-                .with_for_update(),
-                execution_options=self.options,
-            )
-            await _execute(
-                session,
-                update(SNAPSHOT_COVERAGE)
-                .where(SNAPSHOT_COVERAGE.c.taken_at == taken_at)
-                .values(captured_at=func.now(), source=source, complete=True),
-                execution_options=self.options,
-            )
-            await _execute(
-                session,
-                delete(STATE_SNAPSHOTS).where(STATE_SNAPSHOTS.c.taken_at == taken_at),
-                execution_options=self.options,
-            )
-            region_name = case(
-                (
-                    REGION_STATES.c.key != "",
-                    func.concat(REGION_STATES.c.region, literal(":"), REGION_STATES.c.key),
-                ),
-                else_=REGION_STATES.c.region,
-            )
-            grouped = list(
-                (
-                    await _execute(
-                        session,
-                        select(
-                            IDENTITIES.c.space_id,
-                            IDENTITIES.c.service,
-                            region_name.label("region"),
-                            REGION_STATES.c.state,
-                            func.count().label("count"),
-                        )
-                        .join(REGION_STATES, REGION_STATES.c.identity_id == IDENTITIES.c.id)
-                        .group_by(
-                            IDENTITIES.c.space_id,
-                            IDENTITIES.c.service,
-                            region_name,
-                            REGION_STATES.c.state,
-                        ),
-                        execution_options=self.options,
-                    )
-                ).mappings()
-            )
-            if grouped:
-                await _execute(
-                    session,
-                    insert(STATE_SNAPSHOTS).values(
-                        [
-                            {
-                                "space_id": row["space_id"],
-                                "service": row["service"],
-                                "region": row["region"],
-                                "state": row["state"],
-                                "taken_at": taken_at,
-                                "count": row["count"],
-                            }
-                            for row in grouped
-                        ]
-                    ),
-                    execution_options=self.options,
-                )
-            return len(grouped)
-
-    async def read_state_snapshots(
-        self, space_slug: str, start: datetime, end: datetime
-    ) -> list[StateSnapshotFrame]:
-        async with self.sessionmaker() as session:
-            coverage = list(
-                (
-                    await _execute(
-                        session,
-                        select(SNAPSHOT_COVERAGE)
-                        .join(SPACES, SPACES.c.id == SNAPSHOT_COVERAGE.c.space_id)
-                        .where(
-                            SPACES.c.slug == space_slug,
-                            SNAPSHOT_COVERAGE.c.taken_at >= start,
-                            SNAPSHOT_COVERAGE.c.taken_at < end,
-                        )
-                        .order_by(SNAPSHOT_COVERAGE.c.taken_at),
-                        execution_options=self.options,
-                    )
-                ).mappings()
-            )
-            if not coverage:
-                return []
-            space_id = coverage[0]["space_id"]
-            rows = list(
-                (
-                    await _execute(
-                        session,
-                        select(STATE_SNAPSHOTS)
-                        .where(
-                            STATE_SNAPSHOTS.c.space_id == space_id,
-                            STATE_SNAPSHOTS.c.taken_at >= start,
-                            STATE_SNAPSHOTS.c.taken_at < end,
-                        )
-                        .order_by(
-                            STATE_SNAPSHOTS.c.taken_at,
-                            STATE_SNAPSHOTS.c.service,
-                            STATE_SNAPSHOTS.c.region,
-                            STATE_SNAPSHOTS.c.state,
-                        ),
-                        execution_options=self.options,
-                    )
-                ).mappings()
-            )
-        by_hour: defaultdict[datetime, list[StateSnapshotRow]] = defaultdict(list)
-        for row in rows:
-            by_hour[row["taken_at"]].append(
-                StateSnapshotRow(
-                    row["space_id"],
-                    row["service"],
-                    row["region"],
-                    row["state"],
-                    row["taken_at"],
-                    row["count"],
-                )
-            )
-        return [
-            StateSnapshotFrame(
-                row["taken_at"],
-                row["captured_at"],
-                row["source"],
-                row["complete"],
-                tuple(by_hour[row["taken_at"]]),
-            )
-            for row in coverage
-        ]
-
-    async def purge_state_snapshots(self, before: datetime) -> int:
-        async with self._own() as session:
-            result: Any = await _execute(
-                session,
-                delete(SNAPSHOT_COVERAGE).where(SNAPSHOT_COVERAGE.c.taken_at < before),
-                execution_options=self.options,
-            )
-            return int(result.rowcount or 0)
 
     # --------------------------------------------------------- исходящие вебхуки
 
@@ -8947,10 +8441,23 @@ class PgStore(Store):
         return [SpaceRef(row.id, row.slug, row.title, row.timezone) for row in rows]
 
     async def cleanup_maintenance(
-        self, retention: Mapping[str, timedelta], names: frozenset[str], *, batch_size: int = 1000
+        self,
+        retention: Mapping[str, timedelta],
+        names: frozenset[str],
+        *,
+        batch_size: int = 1000,
+        pause_seconds: float = 0.0,
     ) -> dict[str, int]:
+        validate_cleanup(batch_size, pause_seconds)
+        batch = _CleanupBatch(batch_size, pause_seconds)
         now = func.now()
         counts: dict[str, int] = {}
+        window = retention.get("completed_work")
+        need_clock = window is not None or bool(names & {"events", "proxy_allocations"})
+        as_of = await self.current_time() if need_clock else None
+        cutoff = completed_before(as_of, window) if window is not None and as_of is not None else None
+        shorter = event_cutoffs(as_of, retention) if "events" in names and as_of is not None else {}
+        cycles = cutoff is not None and {"events", "lease_history"} <= names
 
         def older(column: Any, name: str) -> Any:
             return column < now - retention[name]
@@ -8965,60 +8472,44 @@ class PgStore(Store):
                         QUOTAS.c.window_seconds == seconds,
                         QUOTAS.c.window_start <= now - timedelta(seconds=seconds),
                     ],
-                    batch_size,
+                    batch,
                 )
+
+        def finished_operations() -> tuple[Table, list[Any]]:
+            p = PROVIDER_OPERATIONS.c
+            stale = older(p.finished_at, "provider_operations")
+            if cutoff is not None:
+                stale = or_(stale, and_(p.request_key.is_(None), p.finished_at < cutoff))
+            return PROVIDER_OPERATIONS, [p.state.in_(sorted(TERMINAL_OPERATIONS)), stale]
+
         simple: dict[str, Callable[[], tuple[Table, list[Any]]]] = {
             "operation_keys": lambda: (OPERATION_KEYS, [OPERATION_KEYS.c.expires_at <= now]),
             "lease_logs": lambda: (LEASE_LOGS, [older(LEASE_LOGS.c.ts, "lease_logs")]),
             "webhook_deliveries": lambda: (
                 WEBHOOK_DELIVERIES,
-                [older(WEBHOOK_DELIVERIES.c.created_at, "deliveries")],
+                [
+                    WEBHOOK_DELIVERIES.c.status == literal("succeeded", literal_execute=True),
+                    older(WEBHOOK_DELIVERIES.c.delivered_at, "deliveries"),
+                ],
             ),
             "notifications": lambda: (
                 NOTIFICATIONS,
-                [older(func.coalesce(NOTIFICATIONS.c.sent_at, NOTIFICATIONS.c.scheduled_at), "deliveries")],
-            ),
-            "import_runs": lambda: (IMPORT_RUNS, [older(IMPORT_RUNS.c.finished_at, "import_runs")]),
-            "provider_operations": lambda: (
-                PROVIDER_OPERATIONS,
-                [older(PROVIDER_OPERATIONS.c.finished_at, "provider_operations")],
-            ),
-            "metric_batches": lambda: (
-                METRIC_BATCHES,
-                [older(METRIC_BATCHES.c.created_at, "metric_batches")],
-            ),
-            "closed_challenges": lambda: (CHALLENGES, [older(CHALLENGES.c.resolved_at, "closed_challenges")]),
-            "rollup_hours": lambda: (
-                ROLLUPS,
                 [
-                    ROLLUPS.c.bucket_size == str(BucketSize.HOUR),
-                    older(ROLLUPS.c.bucket_start, "rollup_hours"),
+                    NOTIFICATIONS.c.status == literal("succeeded", literal_execute=True),
+                    older(func.coalesce(NOTIFICATIONS.c.sent_at, NOTIFICATIONS.c.scheduled_at), "deliveries"),
                 ],
             ),
-            "rollup_days": lambda: (
-                ROLLUPS,
-                [ROLLUPS.c.bucket_size == str(BucketSize.DAY), older(ROLLUPS.c.bucket_start, "rollup_days")],
-            ),
+            "import_runs": lambda: (IMPORT_RUNS, [older(IMPORT_RUNS.c.finished_at, "import_runs")]),
+            "provider_operations": finished_operations,
+            "closed_challenges": lambda: (CHALLENGES, [older(CHALLENGES.c.resolved_at, "closed_challenges")]),
         }
         for name, build in simple.items():
             if name in names:
                 table, conditions = build()
-                counts[name] = await self._delete_batches(table, conditions, batch_size)
-        if names & {"lease_history", "events", "field_changes", "field_hours", "field_samples"}:
+                counts[name] = await self._delete_batches(table, conditions, batch)
+        if names & {"lease_history", "events", "field_changes"}:
             # по пространствам: условие ложится на индексы (space_id, released_at) и (space_id, occurred_at)
             spaces = [space.id for space in await self.maintenance_spaces()]
-            # итоги часов и строки срезов уходят каскадом вместе с покрытием; ключи покрытия
-            # начинаются с space_id
-            for name, table, moment in (
-                ("field_hours", FIELD_HOUR_COVERAGE, FIELD_HOUR_COVERAGE.c.hour),
-                ("field_samples", FIELD_SAMPLE_COVERAGE, FIELD_SAMPLE_COVERAGE.c.taken_at),
-            ):
-                if name in names:
-                    counts[name] = 0
-                    for space_id in spaces:
-                        counts[name] += await self._delete_batches(
-                            table, [table.c.space_id == space_id, older(moment, name)], batch_size
-                        )
             if "field_changes" in names:
                 counts["field_changes"] = 0
                 change, newer = FIELD_CHANGES.c, FIELD_CHANGES.alias("newer").c
@@ -9039,90 +8530,132 @@ class PgStore(Store):
                                     tuple_(newer.changed_at, newer.id) > tuple_(change.changed_at, change.id),
                                 ),
                             ],
-                            batch_size,
+                            batch,
                         )
+            if "events" in names:
+                assert as_of is not None
+                ordinary = as_of - retention["events"]
+                e = EVENTS.c
+                counts["events"] = 0
+                for external in (True, False):
+                    async with self.sessionmaker() as session:
+                        first = (
+                            await _execute(
+                                session, self._oldest_cursor(external), execution_options=self.options
+                            )
+                        ).first()
+                        holders: tuple[str, ...] = ()
+                        floor = None
+                        if first is not None:
+                            floor = tuple_(sa_cast(literal(str(first.last_tx_id)), XID8()), first.last_id)
+                            holder_query = select(CURSORS.c.consumer).where(
+                                tuple_(CURSORS.c.last_tx_id, CURSORS.c.last_id) == floor
+                            )
+                            if not external:
+                                holder_query = holder_query.where(CURSORS.c.external_only.is_not(True))
+                            holders = tuple(
+                                (
+                                    await _execute(session, holder_query, execution_options=self.options)
+                                ).scalars()
+                            )
+                    retained = 0
+                    # Disjoint intervals avoid counting a pinned row twice. One scan
+                    # per type lets PostgreSQL use (space_id, type, occurred_at).
+                    windows = [[e.occurred_at < ordinary]]
+                    if external:
+                        windows.extend(
+                            [e.type == kind, e.occurred_at >= ordinary, e.occurred_at < end]
+                            for kind, end in shorter.items()
+                        )
+                    for scope in [*spaces, None]:
+                        for interval in windows:
+                            conditions = [e.space_id == scope, e.external == external, *interval]
+                            if floor is not None:
+                                held = (
+                                    select(func.count())
+                                    .select_from(EVENTS)
+                                    .where(*conditions, tuple_(e.tx_id, e.id) >= floor)
+                                )
+                                async with self.sessionmaker() as session:
+                                    pinned = await _execute(session, held, execution_options=self.options)
+                                    retained += int(pinned.scalar_one())
+                            counts["events"] += await self._delete_event_batches(conditions, batch, external)
+                    if retained:
+                        counts["events_retained"] = counts.get("events_retained", 0) + retained
+                        for consumer in holders:
+                            key = f"events_held_by:{consumer}"
+                            counts[key] = counts.get(key, 0) + retained
             if "lease_history" in names:
+                h, a = HISTORY.c, PROXY_ALLOCATIONS.c
+                # Exclude owners before locking history (allocator lock order).
+                unowned = (
+                    select(a.owner_lease_id)
+                    .where(a.owner_lease_id == h.lease_id, a.space_id == h.space_id)
+                    .limit(1)
+                    .scalar_subquery()
+                    .is_(None)
+                )
                 counts["lease_history"] = 0
                 for space_id in spaces:
-                    counts["lease_history"] += await self._delete_batches(
-                        HISTORY,
-                        [
-                            HISTORY.c.space_id == space_id,
-                            older(HISTORY.c.released_at, "lease_history"),
-                            # Отсечь владельцев до FOR UPDATE истории: FK-проверка после
-                            # блокировки создаёт цикл с allocator (proxy -> history).
-                            select(PROXY_ALLOCATIONS.c.owner_lease_id)
-                            .where(
-                                PROXY_ALLOCATIONS.c.owner_lease_id == HISTORY.c.lease_id,
-                                PROXY_ALLOCATIONS.c.space_id == HISTORY.c.space_id,
-                            )
-                            .limit(1)
-                            .scalar_subquery()
-                            .is_(None),
-                        ],
-                        batch_size,
-                    )
-            if "events" in names:
-                events = deliveries = 0
-                cursor_floor: tuple[str, int] | None = None
-                cursor_holders: tuple[str, ...] = ()
-                async with self.sessionmaker() as session:
-                    first_cursor = (
-                        await _execute(
-                            session,
-                            select(CURSORS.c.last_tx_id, CURSORS.c.last_id)
-                            .order_by(CURSORS.c.last_tx_id, CURSORS.c.last_id)
-                            .limit(1),
-                            execution_options=self.options,
+                    if cycles and cutoff is not None:
+                        removed, expired = await self._expire_cycles(
+                            space_id, cutoff, retention["lease_history"], unowned, batch
                         )
-                    ).first()
-                    if first_cursor is not None:
-                        cursor_floor = (str(first_cursor.last_tx_id), int(first_cursor.last_id))
-                        cursor_holders = tuple(
-                            (
-                                await _execute(
-                                    session,
-                                    select(CURSORS.c.consumer)
-                                    .where(
-                                        CURSORS.c.last_tx_id == sa_cast(literal(cursor_floor[0]), XID8()),
-                                        CURSORS.c.last_id == cursor_floor[1],
-                                    )
-                                    .order_by(CURSORS.c.consumer),
-                                    execution_options=self.options,
-                                )
-                            ).scalars()
+                        counts["events"] += removed
+                        counts["lease_history"] += expired
+                    else:
+                        counts["lease_history"] += await self._delete_batches(
+                            HISTORY,
+                            [h.space_id == space_id, older(h.released_at, "lease_history"), unowned],
+                            batch,
                         )
-                retained = 0
-                for space_id in spaces:
-                    conditions = [EVENTS.c.space_id == space_id, older(EVENTS.c.occurred_at, "events")]
-                    if cursor_floor is not None:
-                        floor = tuple_(sa_cast(literal(cursor_floor[0]), XID8()), cursor_floor[1])
-                        async with self.sessionmaker() as session:
-                            retained += int(
-                                (
-                                    await _execute(
-                                        session,
-                                        select(func.count())
-                                        .select_from(EVENTS)
-                                        .where(*conditions, tuple_(EVENTS.c.tx_id, EVENTS.c.id) >= floor),
-                                        execution_options=self.options,
-                                    )
-                                ).scalar_one()
-                            )
-                        conditions.append(tuple_(EVENTS.c.tx_id, EVENTS.c.id) < floor)
-                    removed = await self._delete_event_batches(conditions, batch_size)
-                    events += removed[0]
-                    deliveries += removed[1]
-                counts["events"] = events
-                counts["webhook_deliveries"] = counts.get("webhook_deliveries", 0) + deliveries
-                if retained:
-                    counts["events_retained"] = retained
-                    for consumer in cursor_holders:
-                        counts[f"events_held_by:{consumer}"] = retained
         if "proxy_allocations" in names:
-            # Closed ih_leases может хранить старый pointer бесконечно; лишь живой use
-            # удерживает tombstone. Сохранённая history удерживает его независимо от TTL.
-            a, h, lease, binding = PROXY_ALLOCATIONS.c, HISTORY.c, LEASES.c, BINDINGS.c
+            assert as_of is not None
+            ordinary, unkeyed = allocation_cutoffs(as_of, retention, cutoff if cycles else None)
+            counts["proxy_allocations"] = 0
+            for space in await self.maintenance_spaces():
+                # Check the lease namespace once per statement using the key PK.
+                # No parsing of versioned or incomplete replay documents.
+                deadline: Any = ordinary
+                if unkeyed > ordinary:
+                    keys = OPERATION_KEYS.c
+                    protected = exists().where(
+                        keys.namespace == key_namespace(space.id, LEASE_FAMILY), keys.expires_at > now
+                    )
+                    deadline = case((protected, ordinary), else_=unkeyed)
+                counts["proxy_allocations"] += await self._delete_released_allocations(
+                    space.id, deadline, batch
+                )
+        if names & {"proxy_allocations", "lease_history"}:
+            await self._purge_proxy_documents(batch)
+        return counts
+
+    async def _delete_released_allocations(self, space_id: UUID, deadline: Any, batch: _CleanupBatch) -> int:
+        """Limit the index walk before checking references, even with generic plans."""
+        allocation, h, lease, binding = PROXY_ALLOCATIONS.c, HISTORY.c, LEASES.c, BINDINGS.c
+        total = 0
+        after: tuple[datetime, UUID] | None = None
+        now = func.now()
+        while True:
+            candidates = select(
+                allocation.id, allocation.space_id, allocation.identity_id, allocation.ended_at
+            ).where(
+                allocation.space_id == space_id,
+                allocation.state == literal("released", literal_execute=True),
+                allocation.ended_at < deadline,
+            )
+            if after is not None:
+                candidates = candidates.where(tuple_(allocation.ended_at, allocation.id) > after)
+            # Both the DELETE and the continuation consume exactly this page.
+            # Advance over *examined* rows, including a page with zero deletions.
+            a = (
+                candidates.order_by(allocation.ended_at, allocation.id)
+                .limit(batch.size)
+                .cte("released_page")
+                .c
+            )
+            # A closed lease can hold an old pointer. Only a live lease, retained
+            # history or a binding still needs the allocation.
             held_history = (
                 select(h.lease_id)
                 .where(
@@ -9153,21 +8686,56 @@ class PgStore(Store):
                 .limit(1)
                 .scalar_subquery()
             )
-            counts["proxy_allocations"] = 0
-            for space in await self.maintenance_spaces():
-                counts["proxy_allocations"] += await self._delete_batches(
-                    PROXY_ALLOCATIONS,
-                    [
-                        a.space_id == space.id,
-                        a.state == literal("released", literal_execute=True),
-                        a.ended_at < now - max(retention["lease_history"], retention["operation_keys"]),
-                        held_history.is_(None),
-                        live.is_(None),
-                        bound.is_(None),
-                    ],
-                    batch_size,
+            allowed = select(a.id).where(held_history.is_(None), live.is_(None), bound.is_(None))
+            stmt = self._delete_page(PROXY_ALLOCATIONS, allocation.id, allowed)
+            gone = stmt.returning(allocation.id).cte("gone")
+            deleted = select(func.count()).select_from(gone).scalar_subquery()
+            last = (
+                select(a.ended_at, a.id, func.count().over().label("examined"), deleted.label("deleted"))
+                .order_by(a.ended_at.desc(), a.id.desc())
+                .limit(1)
+            )
+            async with self._own() as session:
+                row = (await _execute(session, last, execution_options=self.options)).first()
+            if row is None:
+                return total
+            total += int(row.deleted)
+            if row.examined < batch.size:
+                return total
+            after = (row.ended_at, row.id)
+            await batch.pause()
+
+    async def _purge_proxy_documents(self, batch: _CleanupBatch) -> None:
+        # A concurrent packer takes KEY SHARE. Recheck with a fresh snapshot after
+        # locking candidates, so a newly referenced version survives this sweep.
+        d = PROXY_DOCUMENTS.c
+        unreferenced = [
+            ~exists().where(HISTORY.c.proxy_request_id == d.id),
+            ~exists().where(PROXY_ALLOCATIONS.c.policy_id == d.id),
+        ]
+        after = 0
+        while True:
+            async with self._own() as session:
+                candidates = await _execute(
+                    session,
+                    select(d.id)
+                    .where(d.id > after, *unreferenced)
+                    .order_by(d.id)
+                    .limit(batch.size)
+                    .with_for_update(skip_locked=True),
+                    execution_options=self.options,
                 )
-        return counts
+                ids = list(candidates.scalars())
+                if ids:
+                    await _execute(
+                        session,
+                        delete(PROXY_DOCUMENTS).where(d.id.in_(ids), *unreferenced),
+                        execution_options=self.options,
+                    )
+            if len(ids) < batch.size:
+                return
+            after = ids[-1]
+            await batch.pause()
 
     async def _quota_window_sizes(self) -> list[int]:
         """Разные `window_seconds` в таблице квот: обход по индексу без чтения всех строк."""
@@ -9184,17 +8752,24 @@ class PgStore(Store):
             return [int(seconds) for seconds in rows.scalars()]
 
     @staticmethod
-    def _batch(table: Table, conditions: Sequence[Any], batch_size: int) -> Any:
+    def _batch(table: Table, conditions: Sequence[Any], batch_size: int, *, order_time: Any = None) -> Any:
         """`DELETE` не больше `batch_size` строк, подходящих под `conditions`."""
         keys = list(table.primary_key.columns)
         key: Any = keys[0] if len(keys) == 1 else tuple_(*keys)
-        if table is PROXY_ALLOCATIONS:
+        if table in (EVENTS, HISTORY, PROVIDER_OPERATIONS):
             # IN(subquery) может превратиться в semi-join с полным scan DELETE-цели.
             # Ограниченный массив остаётся initplan и даёт PK lookup даже generic plan.
-            batch = select(*keys).where(*conditions).limit(batch_size).subquery()
-            ids = sa_cast(select(func.array_agg(batch.c.id)).scalar_subquery(), ARRAY(PGUUID()))
-            return delete(table).where(key == any_(ids))
+            page = select(*keys).where(*conditions)
+            if order_time is not None:
+                page = page.order_by(order_time, key)
+            return PgStore._delete_page(table, key, page.limit(batch_size))
         return delete(table).where(key.in_(select(*keys).where(*conditions).limit(batch_size)))
+
+    @staticmethod
+    def _delete_page(table: Table, key: Any, page: Select[Any]) -> Any:
+        batch = page.subquery()
+        ids = sa_cast(select(func.array_agg(batch.c[key.name])).scalar_subquery(), ARRAY(key.type))
+        return delete(table).where(key == any_(ids))
 
     async def _field_change_series(self, space_id: UUID) -> list[tuple[str, str]]:
         """Пары (сервис, поле) журнала пространства: обход индекса скачками, без чтения всех строк."""
@@ -9205,43 +8780,232 @@ class PgStore(Store):
             )
             return [(row.service, row.field) for row in rows]
 
-    async def _delete_batches(self, table: Table, conditions: Sequence[Any], batch_size: int) -> int:
+    async def _delete_time_page(
+        self,
+        session: AsyncSession,
+        table: Table,
+        conditions: Sequence[Any],
+        batch_size: int,
+        stamp: Any,
+        after: tuple[datetime, Any] | None,
+    ) -> tuple[int, tuple[datetime, Any] | None]:
+        """Advance over dead rows and held references, including tied timestamps."""
+        (key,) = table.primary_key.columns
+        current = list(conditions)
+        if after is not None:
+            current.append(tuple_(stamp, key) > after)
+        stmt = self._batch(table, current, batch_size, order_time=stamp)
+        gone = stmt.returning(stamp.label("stamp"), key.label("pk")).cte("gone")
+        last = (
+            select(gone.c.stamp, gone.c.pk, func.count().over().label("n"))
+            .order_by(gone.c.stamp.desc(), gone.c.pk.desc())
+            .limit(1)
+        )
+        row = (await _execute(session, last, execution_options=self.options)).first()
+        if row is None:
+            return 0, None
+        return int(row.n), (row.stamp, row.pk)
+
+    async def _delete_batches(self, table: Table, conditions: Sequence[Any], batch: _CleanupBatch) -> int:
         """Удалять пачками, каждая в своей транзакции, пока подходящие строки не кончатся."""
         total = 0
         while True:
             async with self._own() as session:
                 result: Any = await _execute(
-                    session, self._batch(table, conditions, batch_size), execution_options=self.options
+                    session, self._batch(table, conditions, batch.size), execution_options=self.options
                 )
                 deleted = int(result.rowcount or 0)
             total += deleted
-            if deleted < batch_size:
+            if deleted < batch.size:
                 return total
+            await batch.pause()
 
-    async def _delete_event_batches(self, conditions: Sequence[Any], batch_size: int) -> tuple[int, int]:
-        """События вместе с их доставками вебхуков: (удалено событий, удалено доставок)."""
-        events = deliveries = 0
+    @staticmethod
+    def _oldest_cursor(external: bool) -> Select[Any]:
+        c = CURSORS.c
+        query = select(c.last_tx_id, c.last_id).order_by(c.last_tx_id, c.last_id).limit(1)
+        return query if external else query.where(c.external_only.is_not(True))
+
+    async def _expire_cycles(
+        self, space_id: UUID, cutoff: datetime, history_ttl: timedelta, unowned: Any, batch: _CleanupBatch
+    ) -> tuple[int, int]:
+        """Walk closed leases once, including rows held back by consumers."""
+        h, a, events = HISTORY.c, PROXY_ALLOCATIONS.c, EVENTS.c
+        after: tuple[datetime, UUID] | None = None
+        removed = expired = 0
+        stale = h.released_at < func.greatest(cutoff, func.now() - history_ttl)
         while True:
-            async with self._own() as session:
-                event_ids = list(
-                    (
-                        await _execute(
-                            session,
-                            self._batch(EVENTS, conditions, batch_size).returning(EVENTS.c.event_id),
-                            execution_options=self.options,
-                        )
-                    ).scalars()
-                )
-                if event_ids:
-                    result: Any = await _execute(
+            page = select(h.released_at, h.lease_id).where(h.space_id == space_id, stale)
+            if after is not None:
+                page = page.where(tuple_(h.released_at, h.lease_id) > after)
+            async with self.sessionmaker() as session:
+                rows = (
+                    await _execute(
                         session,
-                        delete(WEBHOOK_DELIVERIES).where(WEBHOOK_DELIVERIES.c.event_id.in_(event_ids)),
+                        page.order_by(h.released_at, h.lease_id).limit(batch.size),
                         execution_options=self.options,
                     )
-                    deliveries += int(result.rowcount or 0)
-            events += len(event_ids)
-            if len(event_ids) < batch_size:
-                return events, deliveries
+                ).all()
+            if not rows:
+                return removed, expired
+            after = (rows[-1].released_at, rows[-1].lease_id)
+            lease_ids = [row.lease_id for row in rows]
+            # Never trust a JSON allocation identifier. Recheck the relational owner
+            # and terminal state in the DELETE statement, after taking the cursor lock.
+            # OFFSET 0 keeps other predicates outside this lookup. Flattening
+            # caused a BitmapAnd that reread millions of entries of the type or
+            # cursor index per page. Fetch only the columns needed for checks.
+            # A scalar subquery keeps parameter cardinality estimates bounded
+            # even before ANALYZE has caught up with a table rewrite.
+            lease_array = ARRAY(events.lease_id.type)
+            page_ids = sa_cast(select(sa_cast(lease_ids, lease_array)).scalar_subquery(), lease_array)
+            e = (
+                select(
+                    events.id,
+                    events.event_id,
+                    events.lease_id,
+                    events.space_id,
+                    events.identity_id,
+                    events.proxy_id,
+                    events.external,
+                    events.type,
+                    events.tx_id,
+                    events.occurred_at,
+                )
+                .where(events.lease_id.is_not(None), events.lease_id == any_(page_ids))
+                .offset(0)
+                .subquery("lease_events")
+                .c
+            )
+            common = [e.space_id == space_id, e.occurred_at < cutoff]
+            owner = [
+                h.lease_id == e.lease_id,
+                h.space_id == e.space_id,
+                h.identity_id == e.identity_id,
+                h.released_at < cutoff,
+            ]
+            # Use a correlated, bounded lookup. An EXISTS over the allocation
+            # and history join can be pulled up to a many-million-row semi-join.
+            closed_proxy = (
+                select(h.lease_id)
+                .where(
+                    *owner,
+                    h.proxy_id == e.proxy_id,
+                    a.id == h.proxy_allocation_id,
+                    a.space_id == h.space_id,
+                    a.identity_id == h.identity_id,
+                    a.proxy_id == h.proxy_id,
+                    a.state == "released",
+                    a.ended_at < cutoff,
+                )
+                .limit(1)
+                .scalar_subquery()
+                .is_not(None)
+            )
+            removed += await self._delete_event_batches(
+                [*common, e.external, e.type.in_(PROXY_EVENTS), closed_proxy], batch, True, source=e
+            )
+            removed += await self._delete_event_batches(
+                [
+                    *common,
+                    ~e.external,
+                    e.type.in_(LEASE_EVENTS),
+                    select(h.lease_id).where(*owner).limit(1).scalar_subquery().is_not(None),
+                ],
+                batch,
+                False,
+                source=e,
+            )
+            async with self._own() as session:
+                result: Any = await _execute(
+                    session,
+                    delete(HISTORY).where(
+                        _any_of(h.lease_id, lease_ids),
+                        h.space_id == space_id,
+                        stale,
+                        unowned,
+                        ~self._history_still_needed(),
+                    ),
+                    execution_options=self.options,
+                )
+                expired += int(result.rowcount or 0)
+            if len(rows) < batch.size:
+                return removed, expired
+            await batch.pause()
+
+    @staticmethod
+    def _history_still_needed() -> Any:
+        """Keep the link only for cycle events that still need an ownership check."""
+        h, e = HISTORY.c, EVENTS.c
+        needs_lease = or_(e.type.in_(PROXY_EVENTS), and_(~e.external, e.type.in_(LEASE_EVENTS)))
+        return (
+            select(e.id)
+            .where(
+                # lease_id is the global PK of history. Any unresolved event
+                # referring to it pins the row, even with incomplete ownership.
+                # This also avoids a scan of all events for a busy identity.
+                e.lease_id.is_not(None),
+                e.lease_id == h.lease_id,
+                needs_lease,
+            )
+            .limit(1)
+            .scalar_subquery()
+            .is_not(None)
+        )
+
+    @staticmethod
+    def _delivery_referenced(e: Any = EVENTS.c) -> Any:
+        w, n = WEBHOOK_DELIVERIES.c, NOTIFICATIONS.c
+        return or_(
+            exists().where(w.event_id == e.event_id),
+            exists().where(
+                n.status != literal("succeeded", literal_execute=True),
+                n.event_ids.contains(pg_array([e.event_id])),
+            ),
+        )
+
+    async def _delete_event_batches(
+        self, conditions: Sequence[Any], batch: _CleanupBatch, external: bool, *, source: Any = None
+    ) -> int:
+        # Registering a subscriber and deleting a batch must agree on which history
+        # was still present. A cursor that advances between batches is harmless.
+        e = EVENTS.c if source is None else source
+        ready = [*conditions, ~self._delivery_referenced(e)]
+        after: tuple[datetime, int] | None = None
+        removed = 0
+        while True:
+            async with self._own() as session:
+                await _execute(
+                    session, select(func.pg_advisory_xact_lock(_CURSOR_GUARD)), execution_options=self.options
+                )
+                # Recheck the floor under the lock, including subscribers added
+                # since the diagnostic snapshot. Never remove the anchor itself.
+                first = (
+                    await _execute(
+                        session,
+                        self._oldest_cursor(external),
+                        execution_options=self.options,
+                    )
+                ).first()
+                current = list(ready)
+                if first is not None:
+                    current.append(
+                        tuple_(e.tx_id, e.id)
+                        < tuple_(sa_cast(literal(str(first.last_tx_id)), XID8()), first.last_id)
+                    )
+                if source is None:
+                    count, after = await self._delete_time_page(
+                        session, EVENTS, current, batch.size, e.occurred_at, after
+                    )
+                else:
+                    page = select(e.id).where(*current).limit(batch.size)
+                    stmt = self._delete_page(EVENTS, EVENTS.c.id, page)
+                    result: Any = await _execute(session, stmt, execution_options=self.options)
+                    count = int(result.rowcount or 0)
+            removed += count
+            if count < batch.size:
+                return removed
+            await batch.pause()
 
     # --------------------------------------------------------- doctor / rotate-key
 
@@ -9680,17 +9444,3 @@ def _normalization_collisions(
     for identity_id, ref in [*others, *updates]:
         groups.setdefault(ref, []).append(identity_id)
     return [sorted(ids) for _ref, ids in sorted(groups.items()) if len(ids) > 1]
-
-
-def _rollup_row(row: Any) -> RollupRow:
-    return RollupRow(
-        RollupKey(
-            row["space_id"],
-            row["service"],
-            row["metric"],
-            tuple(sorted(row["dims"].items())),
-            row["bucket_start"],
-            BucketSize(row["bucket_size"]),
-        ),
-        float(row["value"]),
-    )

@@ -7,6 +7,7 @@ import pytest
 from alembic import command
 from sqlalchemy import event, text
 
+from identity_hub.domain.idempotency import LEASE_FAMILY, namespace
 from identity_hub.postgres.migrate import alembic_config, migrate
 
 pytestmark = pytest.mark.pg
@@ -127,11 +128,10 @@ async def test_recovery_and_retention_have_indexed_generic_plans(space, hub, db)
             assert (await tx.proxy_cleanup_page(16, after=UUID(int=0), until=UUID(int=(1 << 128) - 1)))[
                 0
             ] == []
-        counts = await hub._store.cleanup_maintenance(
-            {"lease_history": timedelta(days=365), "operation_keys": timedelta(days=365)},
-            frozenset({"proxy_allocations"}),
-        )
-        assert counts == {"proxy_allocations": 0}
+        settings = {"lease_history": timedelta(days=365), "operation_keys": timedelta(days=365)}
+        for terms in (settings, {**settings, "released_allocations": timedelta(days=1)}):
+            counts = await hub._store.cleanup_maintenance(terms, frozenset({"proxy_allocations"}))
+            assert counts == {"proxy_allocations": 0}
     finally:
         event.remove(db.sync_engine, "before_cursor_execute", capture)
 
@@ -141,7 +141,11 @@ async def test_recovery_and_retention_have_indexed_generic_plans(space, hub, db)
         for n, (statement, parameters) in enumerate(captured):
             name = f"proxy_recovery_plan_{n}"
             await conn.exec_driver_sql(f"PREPARE {name} AS {statement}")
-            args = ", ".join(_literal(value) for value in parameters)
+            # A generic plan does not depend on the value of the namespace.
+            args = ", ".join(
+                "'test'" if value == namespace(ref.id, LEASE_FAMILY) else _literal(value)
+                for value in parameters
+            )
             plan = "\n".join(
                 str(row[0]) for row in await conn.exec_driver_sql(f"EXPLAIN EXECUTE {name}({args})")
             )
@@ -162,6 +166,8 @@ async def test_recovery_and_retention_have_indexed_generic_plans(space, hub, db)
 
 
 def _literal(value):
+    if value == "policy":
+        return "'policy'"
     if isinstance(value, UUID):
         return f"'{value}'::uuid"
     if isinstance(value, timedelta):

@@ -138,6 +138,16 @@ class RegionState:
     pending_observation: str | None = None
     pinned_until: datetime | None = None
     retryable: bool | None = None
+    last_authenticated_at: datetime | None = None
+    last_session_invalid_at: datetime | None = None
+
+    def record_auth_entry(self, at: datetime) -> RegionState:
+        """Record the time Hub accepted a new auth state for this slot."""
+        if self.state == "authenticated":
+            return replace(self, last_authenticated_at=at)
+        if self.state == "session_invalid":
+            return replace(self, last_session_invalid_at=at)
+        return self
 
     def is_pinned(self, now: datetime) -> bool:
         return self.pinned_until is not None and self.pinned_until > now
@@ -262,15 +272,18 @@ def apply(
     change = _sanitized(change)
     match change:
         case Command():
-            return _apply_command(spec, current, change, now, key)
+            decision = _apply_command(spec, current, change, now, key)
         case Observation():
-            return _apply_observation(spec, current, change, now, key)
+            decision = _apply_observation(spec, current, change, now, key)
         case Override():
-            return _apply_override(spec, current, change, now, key)
+            decision = _apply_override(spec, current, change, now, key)
         case Unpin():
-            return _apply_unpin(spec, current, change, now, key)
+            decision = _apply_unpin(spec, current, change, now, key)
         case Timer():
-            return _apply_timer(spec, current, change, now, key)
+            decision = _apply_timer(spec, current, change, now, key)
+    if spec.name == "auth" and current.state != decision.state.state:
+        return replace(decision, state=decision.state.record_auth_entry(now))
+    return decision
 
 
 def _apply_command(

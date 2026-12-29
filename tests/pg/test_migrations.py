@@ -74,7 +74,7 @@ async def test_admin_foundations_upgrade_from_0004_and_downgrade(engine: AsyncEn
                 "VALUES (gen_random_uuid(), 'legacy', 'Legacy')"
             )
         )
-    await migrate(engine, db_schema=schema)
+    await migrate(engine, db_schema=schema, revision="0056")
     async with engine.connect() as conn:
         timezone = (
             await conn.execute(text(f"SELECT timezone FROM \"{schema}\".ih_spaces WHERE slug = 'legacy'"))
@@ -91,7 +91,7 @@ async def test_admin_foundations_upgrade_from_0004_and_downgrade(engine: AsyncEn
             ).scalars()
         )
     assert timezone == "UTC"
-    assert version == SCHEMA_HEAD
+    assert version == "0056"
     assert {
         "ih_import_runs",
         "ih_import_items",

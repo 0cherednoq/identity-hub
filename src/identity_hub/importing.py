@@ -1813,7 +1813,9 @@ def _identity_rows(prepared: Any, now: datetime) -> NewIdentityRows:
             (
                 "auth",
                 DEFAULT_SLOT,
-                RegionState(state=prepared.row.auth_state, changed_at=now, change_source=ChangeSource.IMPORT),
+                RegionState(
+                    state=prepared.row.auth_state, changed_at=now, change_source=ChangeSource.IMPORT
+                ).record_auth_entry(now),
             ),
         ),
         links=tuple(prepared.links.items()),

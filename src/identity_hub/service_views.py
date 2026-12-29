@@ -94,7 +94,7 @@ class TotalWidget(_Part):
 
 
 class SeriesWidget(_Part):
-    """График поля с историей за последние `days` суток, как `space.fields.series`."""
+    """Настройка графика клиента за `days` суток. Core хранит конфигурацию без расчёта ряда."""
 
     type: Literal["series"]
     field: _Key

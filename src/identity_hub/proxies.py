@@ -620,7 +620,13 @@ class ProxiesMixin(SpaceBase):
                 if ok:
                     await tx.update_proxy(
                         row.id,
-                        {"checked_at": now, "error_score": 0.0, "fail_streak": 0, "next_check_at": None},
+                        {
+                            "checked_at": now,
+                            "last_check_success_at": now,
+                            "error_score": 0.0,
+                            "fail_streak": 0,
+                            "next_check_at": None,
+                        },
                     )
                     return current.status
                 decision = await self._apply(
@@ -629,7 +635,12 @@ class ProxiesMixin(SpaceBase):
                     Observation(
                         ProxyStatus.QUARANTINED, observed_at=now, source=ChangeSource.PROBE, actor=actor
                     ),
-                    {"checked_at": now, "fail_streak": 1, "next_check_at": now + policy.delay(1)},
+                    {
+                        "checked_at": now,
+                        "last_check_failure_at": now,
+                        "fail_streak": 1,
+                        "next_check_at": now + policy.delay(1),
+                    },
                 )
                 return decision.state.state
         except ConcurrentModification:
@@ -648,7 +659,11 @@ class ProxiesMixin(SpaceBase):
                 if not manual and not current.enabled:
                     return current.status  # выключен во время проверки (D-224)
                 if ok:
-                    extra: dict[str, Any] = {"checked_at": now, "next_check_at": now + policy.base_backoff}
+                    extra: dict[str, Any] = {
+                        "checked_at": now,
+                        "last_check_success_at": now,
+                        "next_check_at": now + policy.base_backoff,
+                    }
                     decision = await self._apply(
                         tx, current, Observation(ProxyStatus.ALIVE, observed_at=now, actor=actor), extra
                     )
@@ -658,7 +673,7 @@ class ProxiesMixin(SpaceBase):
                         )
                     return decision.state.state
                 streak = current.fail_streak + 1
-                extra = {"checked_at": now, "fail_streak": streak}
+                extra = {"checked_at": now, "last_check_failure_at": now, "fail_streak": streak}
                 if current.status == ProxyStatus.QUARANTINED and streak >= policy.dead_after:
                     # dead не навсегда: редкая автоматическая перепроверка вернёт ожившую группу (R2-F04)
                     extra["next_check_at"] = now + policy.dead_delay()

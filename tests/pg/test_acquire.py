@@ -31,7 +31,7 @@ async def _all(sm: async_sessionmaker[AsyncSession], model: Any) -> list[Any]:
         return list((await s.execute(select(model))).scalars())
 
 
-async def test_acquire_writes_lease_history_and_event(
+async def test_acquire_writes_lease_history_only(
     space: SpaceHandle, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
     identity_id = await make_identity(space)
@@ -45,9 +45,8 @@ async def test_acquire_writes_lease_history_and_event(
     assert row.expires_at == lease.expires_at
     (history,) = await _all(sessionmaker, LeaseHistoryRecord)
     assert (history.lease_id, history.token, history.released_at) == (lease.lease_id, lease._token, None)
-    (event,) = await _all(sessionmaker, EventRecord)
-    assert (event.type, event.external, event.lease_id) == ("lease.acquired", False, lease.lease_id)
-    assert str(lease._token) not in str(event.data)
+    assert history.exclusive is True
+    assert not await _all(sessionmaker, EventRecord)
     async with sessionmaker() as s:
         seq = (await s.execute(select(IdentityRecord.fencing_seq))).scalar_one()
     assert seq == 1

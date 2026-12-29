@@ -46,6 +46,8 @@ class ProxyCard:
     status_changed_at: datetime
     status_source: str
     checked_at: datetime | None
+    last_check_success_at: datetime | None
+    last_check_failure_at: datetime | None
     pinned_until: datetime | None
     pending_observation: str | None
     max_identities: int | None
@@ -129,6 +131,8 @@ def _card(row: ProxyReadRow) -> ProxyCard:
         status_changed_at=row.status_changed_at,
         status_source=row.status_source,
         checked_at=row.checked_at,
+        last_check_success_at=row.last_check_success_at,
+        last_check_failure_at=row.last_check_failure_at,
         pinned_until=row.pinned_until,
         pending_observation=row.pending_observation,
         max_identities=row.max_identities,

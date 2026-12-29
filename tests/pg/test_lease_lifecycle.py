@@ -63,7 +63,7 @@ async def test_heartbeat_extends_and_release_closes(
         rows = list((await s.execute(select(LeaseRecord))).scalars())
         types = list((await s.execute(select(EventRecord.type).order_by(EventRecord.id))).scalars())
     assert rows == []  # завершение удаляет строку аренды (D-355)
-    assert types == ["lease.acquired", "lease.released"]
+    assert types == []
     again = await pool.acquire()  # аккаунт снова свободен сразу после release
     assert again.fencing == lease.fencing + 1
 

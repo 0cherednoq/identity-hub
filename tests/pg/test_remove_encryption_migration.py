@@ -244,11 +244,11 @@ async def test_encrypted_row_leaves_0049_unchanged(engine: AsyncEngine, schema: 
 
 
 async def test_downgrade_requires_empty_access_tables(engine: AsyncEngine, schema: str) -> None:
-    await migrate(engine, db_schema=schema)
+    await migrate(engine, db_schema=schema, revision="0050")
     async with engine.connect() as conn:
         await conn.run_sync(lambda sync: command.downgrade(alembic_config(schema, sync), "0049"))
     await _seed(engine, schema)
-    await migrate(engine, db_schema=schema)
+    await migrate(engine, db_schema=schema, revision="0050")
     async with engine.connect() as conn:
         with pytest.raises(RuntimeError, match="пустой таблицы"):
             await conn.run_sync(lambda sync: command.downgrade(alembic_config(schema, sync), "0049"))

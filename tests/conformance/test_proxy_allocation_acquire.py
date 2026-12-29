@@ -271,16 +271,15 @@ async def test_failure_after_promotion_and_outbox_write_rolls_back_everything(
     pool = _pool(space)
     async with space._tx() as tx:
         backend = type(tx)
-    original = backend.emit
+    original = backend.proxy_store_allocation
 
-    async def reject_after_emit(self, drafts):
-        result = await original(self, drafts)
-        if any(draft.type == "lease.acquired" for draft in drafts):
-            raise RuntimeError("rollback after promotion and outbox")
-        return result
+    async def reject_after_promotion(self, row):
+        await original(self, row)
+        if row.state == "bound":
+            raise RuntimeError("rollback after promotion")
 
     with monkeypatch.context() as patch:
-        patch.setattr(backend, "emit", reject_after_emit)
+        patch.setattr(backend, "proxy_store_allocation", reject_after_promotion)
         with pytest.raises(RuntimeError, match="rollback after promotion"):
             await pool.acquire(among=[identity], idempotency_key="job")
     async with space._tx() as tx:

@@ -135,9 +135,7 @@ async def test_revoke_lease_requires_a_reason(hub_under_test: IdentityHub, space
     await lease.release()
 
 
-async def test_acquired_event_carries_the_lease_class(
-    hub_under_test: IdentityHub, space: SpaceHandle
-) -> None:
+async def test_history_carries_the_lease_class(hub_under_test: IdentityHub, space: SpaceHandle) -> None:
     await _account(hub_under_test, space)
     await space.identities.create(
         IdentityCreate(service="fake_tg", external_ref="solo", lifecycle="ready", session={"auth_key": "k"}),
@@ -146,9 +144,8 @@ async def test_acquired_event_carries_the_lease_class(
     many = await space.pools.define("mail", service=UNLIMITED.name).acquire()
     solo = await space.pools.define("solo", service="fake_tg").acquire()
 
-    by_lease = {event.lease_id: event.data for event in await _events(space, "lease.acquired")}
-
-    assert by_lease[many.lease_id]["exclusive"] is False and "shared" not in by_lease[many.lease_id]
-    assert by_lease[solo.lease_id]["exclusive"] is True and "shared" not in by_lease[solo.lease_id]
+    async with space._tx(own=True) as tx:
+        assert (await tx.lease_history(many.identity_id, limit=1, before=None))[0].exclusive is False
+        assert (await tx.lease_history(solo.identity_id, limit=1, before=None))[0].exclusive is True
     await many.release()
     await solo.release()

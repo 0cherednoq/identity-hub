@@ -44,7 +44,8 @@ EXPECTED_COLUMNS = {
     "identities": {
         "id", "space_id", "service", "external_ref", "normalized_ref", "lifecycle", "standing",
         "standing_code",
-        "standing_until", "auth", "availability", "availability_until", "requirements",
+        "standing_until", "auth", "first_authenticated_at", "lifecycle_changed_at", "last_leased_at",
+        "availability", "availability_until", "availability_changed_at", "requirements",
         "verified_factors", "verification_tier_rank", "tags", "labels", "profile", "attributes",
         "note", "error_score",
         "revision", "created_at", "updated_at",
@@ -55,12 +56,14 @@ EXPECTED_COLUMNS = {
         "exclusive",
     },
     "lease_history": {
+        "exclusive",
         "lease_id", "space_id", "identity_id", "pool", "holder", "proxy_id", "acquired_at",
         "last_heartbeat_at", "released_at", "duration", "end_reason", "operations", "succeeded",
         "failed", "last_error", "purpose", "ref", "hold_deadline", "proxy_allocation_id",
     },
     "region_states": {
         "identity_id", "space_id", "region", "key", "state", "code", "until", "changed_at",
+        "last_authenticated_at", "last_session_invalid_at",
         "change_source", "changed_by", "change_reason", "synced_at", "observed_at", "raw_status",
         "pinned_until",
     },
@@ -70,7 +73,8 @@ EXPECTED_COLUMNS = {
     },
     "proxies": {
         "id", "space_id", "group", "scheme", "host", "port", "status", "error_score", "fail_streak",
-        "next_check_at", "status_changed_at", "status_source", "checked_at", "pinned_until",
+        "next_check_at", "status_changed_at", "status_source", "checked_at",
+        "last_check_success_at", "last_check_failure_at", "pinned_until",
         "max_identities", "bound_count", "created_at", "enabled", "disabled_reason", "disabled_by",
         "disabled_at", "reserved_count", "draining_count",
         "kind", "country", "country_source", "down_since", "resting_until",
@@ -313,7 +317,7 @@ async def test_identity_links_support_public_anti_join(hub: IdentityHub, db: Asy
 
 def test_column_allowlist_and_version() -> None:
     read = ReadSchema()
-    assert READ_SCHEMA_VERSION == 7 and read.version == READ_SCHEMA_VERSION
+    assert READ_SCHEMA_VERSION == 9 and read.version == READ_SCHEMA_VERSION
     assert set(READ_TABLES) == set(EXPECTED_COLUMNS)
     for name, expected in EXPECTED_COLUMNS.items():
         table = getattr(read, name)

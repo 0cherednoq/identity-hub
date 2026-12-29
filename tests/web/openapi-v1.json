@@ -26,6 +26,17 @@
           "availability": {
             "type": "string"
           },
+          "availability_changed_at": {
+            "oneOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "availability_until": {
             "oneOf": [
               {
@@ -82,6 +93,17 @@
           "external_ref": {
             "type": "string"
           },
+          "first_authenticated_at": {
+            "oneOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -121,6 +143,17 @@
           },
           "lifecycle": {
             "type": "string"
+          },
+          "lifecycle_changed_at": {
+            "oneOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "links": {
             "additionalProperties": {},
@@ -246,6 +279,7 @@
           "attributes",
           "auth",
           "availability",
+          "availability_changed_at",
           "availability_until",
           "blockers",
           "created_at",
@@ -255,12 +289,14 @@
           "eligible",
           "error_score",
           "external_ref",
+          "first_authenticated_at",
           "id",
           "labels",
           "last_leased_at",
           "lease",
           "leases",
           "lifecycle",
+          "lifecycle_changed_at",
           "links",
           "note",
           "open_challenge",
@@ -617,145 +653,6 @@
         "title": "AggregateGroupResponse",
         "type": "object"
       },
-      "AnalyticsPointResponse": {
-        "properties": {
-          "at": {
-            "format": "date-time",
-            "type": "string"
-          },
-          "value": {
-            "type": "number"
-          }
-        },
-        "required": [
-          "at",
-          "value"
-        ],
-        "title": "AnalyticsPointResponse",
-        "type": "object"
-      },
-      "AnalyticsSeriesGroupResponse": {
-        "properties": {
-          "key": {
-            "type": "string"
-          },
-          "points": {
-            "items": {
-              "$ref": "#/components/schemas/AnalyticsPointResponse"
-            },
-            "type": "array"
-          },
-          "previous_total": {
-            "type": "number"
-          },
-          "total": {
-            "type": "number"
-          }
-        },
-        "required": [
-          "key",
-          "points",
-          "previous_total",
-          "total"
-        ],
-        "title": "AnalyticsSeriesGroupResponse",
-        "type": "object"
-      },
-      "AnalyticsSeriesRequest": {
-        "properties": {
-          "bucket_size": {
-            "$ref": "#/components/schemas/BucketSize"
-          },
-          "dimensions": {
-            "oneOf": [
-              {
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "end": {
-            "format": "date-time",
-            "type": "string"
-          },
-          "group_by": {
-            "oneOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "metric": {
-            "type": "string"
-          },
-          "start": {
-            "format": "date-time",
-            "type": "string"
-          }
-        },
-        "required": [
-          "bucket_size",
-          "end",
-          "metric",
-          "start"
-        ],
-        "title": "AnalyticsSeriesRequest",
-        "type": "object"
-      },
-      "AnalyticsSeriesResponse": {
-        "properties": {
-          "bucket_size": {
-            "$ref": "#/components/schemas/BucketSize"
-          },
-          "cache_tag": {
-            "type": "string"
-          },
-          "coverage": {
-            "enum": [
-              "complete",
-              "partial"
-            ],
-            "type": "string"
-          },
-          "group_by": {
-            "oneOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "groups": {
-            "items": {
-              "$ref": "#/components/schemas/AnalyticsSeriesGroupResponse"
-            },
-            "type": "array"
-          },
-          "metric": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "bucket_size",
-          "cache_tag",
-          "coverage",
-          "group_by",
-          "groups",
-          "metric"
-        ],
-        "title": "AnalyticsSeriesResponse",
-        "type": "object"
-      },
       "BackgroundProcessResponse": {
         "properties": {
           "backlog": {
@@ -908,38 +805,6 @@
         ],
         "title": "BackgroundSnapshotResponse",
         "type": "object"
-      },
-      "BanRateResponse": {
-        "properties": {
-          "cache_tag": {
-            "type": "string"
-          },
-          "group_by": {
-            "type": "string"
-          },
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/RateItemResponse"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "cache_tag",
-          "group_by",
-          "items"
-        ],
-        "title": "BanRateResponse",
-        "type": "object"
-      },
-      "BucketSize": {
-        "enum": [
-          "1m",
-          "1h",
-          "1d"
-        ],
-        "title": "BucketSize",
-        "type": "string"
       },
       "BulkAccountRequest": {
         "properties": {
@@ -1202,88 +1067,6 @@
           "unit"
         ],
         "title": "CatalogFieldResponse",
-        "type": "object"
-      },
-      "CohortCellResponse": {
-        "properties": {
-          "eligible": {
-            "type": "integer"
-          },
-          "good": {
-            "type": "integer"
-          },
-          "offset_days": {
-            "type": "integer"
-          },
-          "share": {
-            "oneOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "eligible",
-          "good",
-          "offset_days",
-          "share"
-        ],
-        "title": "CohortCellResponse",
-        "type": "object"
-      },
-      "CohortResponse": {
-        "properties": {
-          "cache_tag": {
-            "type": "string"
-          },
-          "coverage": {
-            "enum": [
-              "complete",
-              "partial"
-            ],
-            "type": "string"
-          },
-          "rows": {
-            "items": {
-              "$ref": "#/components/schemas/CohortRowResponse"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "cache_tag",
-          "coverage",
-          "rows"
-        ],
-        "title": "CohortResponse",
-        "type": "object"
-      },
-      "CohortRowResponse": {
-        "properties": {
-          "cells": {
-            "items": {
-              "$ref": "#/components/schemas/CohortCellResponse"
-            },
-            "type": "array"
-          },
-          "cohort_start": {
-            "format": "date-time",
-            "type": "string"
-          },
-          "size": {
-            "type": "integer"
-          }
-        },
-        "required": [
-          "cells",
-          "cohort_start",
-          "size"
-        ],
-        "title": "CohortRowResponse",
         "type": "object"
       },
       "CountryAssignment": {
@@ -1646,34 +1429,6 @@
         "title": "FieldAggregateResponse",
         "type": "object"
       },
-      "FieldBalanceResponse": {
-        "properties": {
-          "accounts": {
-            "type": "integer"
-          },
-          "maximum": {
-            "type": "string"
-          },
-          "minimum": {
-            "type": "string"
-          },
-          "standing": {
-            "type": "string"
-          },
-          "total": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "accounts",
-          "maximum",
-          "minimum",
-          "standing",
-          "total"
-        ],
-        "title": "FieldBalanceResponse",
-        "type": "object"
-      },
       "FieldHistoryEntryResponse": {
         "properties": {
           "actor": {
@@ -1789,108 +1544,6 @@
         "title": "FieldHistoryResponse",
         "type": "object"
       },
-      "FieldSeriesPointResponse": {
-        "properties": {
-          "accounts": {
-            "oneOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "changes": {
-            "oneOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "decrease": {
-            "oneOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "increase": {
-            "oneOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "standings": {
-            "items": {
-              "$ref": "#/components/schemas/FieldBalanceResponse"
-            },
-            "type": "array"
-          },
-          "start": {
-            "format": "date-time",
-            "type": "string"
-          },
-          "taken_at": {
-            "oneOf": [
-              {
-                "format": "date-time",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "value": {
-            "oneOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "accounts",
-          "changes",
-          "decrease",
-          "increase",
-          "standings",
-          "start",
-          "taken_at",
-          "value"
-        ],
-        "title": "FieldSeriesPointResponse",
-        "type": "object"
-      },
-      "FieldSeriesResponse": {
-        "properties": {
-          "points": {
-            "items": {
-              "$ref": "#/components/schemas/FieldSeriesPointResponse"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "points"
-        ],
-        "title": "FieldSeriesResponse",
-        "type": "object"
-      },
       "FilterBlockResponse": {
         "properties": {
           "has_counts": {
@@ -1905,45 +1558,6 @@
           "key"
         ],
         "title": "FilterBlockResponse",
-        "type": "object"
-      },
-      "FunnelResponse": {
-        "properties": {
-          "cache_tag": {
-            "type": "string"
-          },
-          "stages": {
-            "items": {
-              "$ref": "#/components/schemas/FunnelStageResponse"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "cache_tag",
-          "stages"
-        ],
-        "title": "FunnelResponse",
-        "type": "object"
-      },
-      "FunnelStageResponse": {
-        "properties": {
-          "count": {
-            "type": "integer"
-          },
-          "key": {
-            "type": "string"
-          },
-          "share": {
-            "type": "number"
-          }
-        },
-        "required": [
-          "count",
-          "key",
-          "share"
-        ],
-        "title": "FunnelStageResponse",
         "type": "object"
       },
       "GeoInfoResponse": {
@@ -2077,34 +1691,6 @@
           "file"
         ],
         "title": "GeoUpload",
-        "type": "object"
-      },
-      "HeatmapCellResponse": {
-        "properties": {
-          "failed": {
-            "type": "integer"
-          },
-          "hour": {
-            "type": "integer"
-          },
-          "leases": {
-            "type": "integer"
-          },
-          "operations": {
-            "type": "integer"
-          },
-          "weekday": {
-            "type": "integer"
-          }
-        },
-        "required": [
-          "failed",
-          "hour",
-          "leases",
-          "operations",
-          "weekday"
-        ],
-        "title": "HeatmapCellResponse",
         "type": "object"
       },
       "ImportCancelResponse": {
@@ -3674,6 +3260,9 @@
       },
       "MeResponse": {
         "properties": {
+          "analytics": {
+            "type": "string"
+          },
           "name": {
             "type": "string"
           },
@@ -3698,6 +3287,7 @@
           }
         },
         "required": [
+          "analytics",
           "name",
           "permissions",
           "spaces"
@@ -4772,6 +4362,28 @@
               }
             ]
           },
+          "last_check_failure_at": {
+            "oneOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_check_success_at": {
+            "oneOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "masked_url": {
             "type": "string"
           },
@@ -4874,6 +4486,8 @@
           "id",
           "in_lease_count",
           "kind",
+          "last_check_failure_at",
+          "last_check_success_at",
           "masked_url",
           "max_identities",
           "next_check_at",
@@ -5785,34 +5399,6 @@
         "title": "ProxyPlacesRequest",
         "type": "object"
       },
-      "ProxyQualityResponse": {
-        "properties": {
-          "cache_tag": {
-            "type": "string"
-          },
-          "dead": {
-            "type": "integer"
-          },
-          "failures": {
-            "type": "integer"
-          },
-          "quarantined": {
-            "type": "integer"
-          },
-          "recovered": {
-            "type": "integer"
-          }
-        },
-        "required": [
-          "cache_tag",
-          "dead",
-          "failures",
-          "quarantined",
-          "recovered"
-        ],
-        "title": "ProxyQualityResponse",
-        "type": "object"
-      },
       "ProxyRejectionResponse": {
         "properties": {
           "code": {
@@ -6246,64 +5832,6 @@
         },
         "required": [],
         "title": "ProxyUpdateRequest",
-        "type": "object"
-      },
-      "RateItemResponse": {
-        "properties": {
-          "added": {
-            "type": "integer"
-          },
-          "banned": {
-            "type": "integer"
-          },
-          "key": {
-            "type": "string"
-          },
-          "rate": {
-            "type": "number"
-          }
-        },
-        "required": [
-          "added",
-          "banned",
-          "key",
-          "rate"
-        ],
-        "title": "RateItemResponse",
-        "type": "object"
-      },
-      "RebuildHoursRequest": {
-        "properties": {
-          "end": {
-            "format": "date-time",
-            "type": "string"
-          },
-          "force": {
-            "default": false,
-            "type": "boolean"
-          },
-          "start": {
-            "format": "date-time",
-            "type": "string"
-          }
-        },
-        "required": [
-          "end",
-          "start"
-        ],
-        "title": "RebuildHoursRequest",
-        "type": "object"
-      },
-      "RebuildHoursResponse": {
-        "properties": {
-          "rows": {
-            "type": "integer"
-          }
-        },
-        "required": [
-          "rows"
-        ],
-        "title": "RebuildHoursResponse",
         "type": "object"
       },
       "RequirementCountResponse": {
@@ -7296,59 +6824,6 @@
         "title": "TierCountResponse",
         "type": "object"
       },
-      "TimeToResponse": {
-        "properties": {
-          "average_attempts": {
-            "oneOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "cache_tag": {
-            "type": "string"
-          },
-          "median_seconds": {
-            "oneOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "metric": {
-            "type": "string"
-          },
-          "p90_seconds": {
-            "oneOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "samples": {
-            "type": "integer"
-          }
-        },
-        "required": [
-          "average_attempts",
-          "cache_tag",
-          "median_seconds",
-          "metric",
-          "p90_seconds",
-          "samples"
-        ],
-        "title": "TimeToResponse",
-        "type": "object"
-      },
       "TotalWidget": {
         "properties": {
           "aggregate": {
@@ -7414,44 +6889,6 @@
         },
         "required": [],
         "title": "UpdateSpaceRequest",
-        "type": "object"
-      },
-      "UtilizationResponse": {
-        "properties": {
-          "cache_tag": {
-            "type": "string"
-          },
-          "eligible_current": {
-            "type": "integer"
-          },
-          "heatmap": {
-            "items": {
-              "$ref": "#/components/schemas/HeatmapCellResponse"
-            },
-            "type": "array"
-          },
-          "leased_seconds": {
-            "type": "number"
-          },
-          "utilization": {
-            "oneOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "cache_tag",
-          "eligible_current",
-          "heatmap",
-          "leased_seconds",
-          "utilization"
-        ],
-        "title": "UtilizationResponse",
         "type": "object"
       },
       "ViewCardBlock": {
@@ -10031,1097 +9468,6 @@
         ]
       }
     },
-    "/v1/spaces/{space}/analytics/ban-rate": {
-      "get": {
-        "deprecated": false,
-        "operationId": "V1SpacesAnalyticsBanRateAnalyticsBanRate",
-        "parameters": [
-          {
-            "deprecated": false,
-            "in": "path",
-            "name": "space",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "start",
-            "required": true,
-            "schema": {
-              "format": "date-time",
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "end",
-            "required": true,
-            "schema": {
-              "format": "date-time",
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "group_by",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "service",
-            "required": false,
-            "schema": {
-              "oneOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/BanRateResponse"
-                }
-              }
-            },
-            "description": "Request fulfilled, document follows",
-            "headers": {}
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "description": "Validation Exception",
-                  "properties": {
-                    "detail": {
-                      "type": "string"
-                    },
-                    "extra": {
-                      "additionalProperties": {},
-                      "type": [
-                        "null",
-                        "object",
-                        "array"
-                      ]
-                    },
-                    "status_code": {
-                      "type": "integer"
-                    }
-                  },
-                  "required": [
-                    "detail",
-                    "status_code"
-                  ],
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Bad request syntax or unsupported method"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Требуется вход"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Доступ запрещён"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Объект не найден"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Ошибка проверки данных"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Внутренняя ошибка"
-          }
-        },
-        "summary": "AnalyticsBanRate",
-        "tags": [
-          "analytics"
-        ]
-      }
-    },
-    "/v1/spaces/{space}/analytics/cohorts": {
-      "get": {
-        "deprecated": false,
-        "operationId": "V1SpacesAnalyticsCohortsAnalyticsCohorts",
-        "parameters": [
-          {
-            "deprecated": false,
-            "in": "path",
-            "name": "space",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "start",
-            "required": true,
-            "schema": {
-              "format": "date-time",
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "end",
-            "required": true,
-            "schema": {
-              "format": "date-time",
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "offsets",
-            "required": false,
-            "schema": {
-              "default": [
-                1,
-                7,
-                14,
-                30
-              ],
-              "items": {
-                "type": "integer"
-              },
-              "type": "array"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "service",
-            "required": false,
-            "schema": {
-              "oneOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CohortResponse"
-                }
-              }
-            },
-            "description": "Request fulfilled, document follows",
-            "headers": {}
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "description": "Validation Exception",
-                  "properties": {
-                    "detail": {
-                      "type": "string"
-                    },
-                    "extra": {
-                      "additionalProperties": {},
-                      "type": [
-                        "null",
-                        "object",
-                        "array"
-                      ]
-                    },
-                    "status_code": {
-                      "type": "integer"
-                    }
-                  },
-                  "required": [
-                    "detail",
-                    "status_code"
-                  ],
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Bad request syntax or unsupported method"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Требуется вход"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Доступ запрещён"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Объект не найден"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Ошибка проверки данных"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Внутренняя ошибка"
-          }
-        },
-        "summary": "AnalyticsCohorts",
-        "tags": [
-          "analytics"
-        ]
-      }
-    },
-    "/v1/spaces/{space}/analytics/funnel": {
-      "get": {
-        "deprecated": false,
-        "operationId": "V1SpacesAnalyticsFunnelAnalyticsFunnel",
-        "parameters": [
-          {
-            "deprecated": false,
-            "in": "path",
-            "name": "space",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "start",
-            "required": true,
-            "schema": {
-              "format": "date-time",
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "end",
-            "required": true,
-            "schema": {
-              "format": "date-time",
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "service",
-            "required": false,
-            "schema": {
-              "oneOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/FunnelResponse"
-                }
-              }
-            },
-            "description": "Request fulfilled, document follows",
-            "headers": {}
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "description": "Validation Exception",
-                  "properties": {
-                    "detail": {
-                      "type": "string"
-                    },
-                    "extra": {
-                      "additionalProperties": {},
-                      "type": [
-                        "null",
-                        "object",
-                        "array"
-                      ]
-                    },
-                    "status_code": {
-                      "type": "integer"
-                    }
-                  },
-                  "required": [
-                    "detail",
-                    "status_code"
-                  ],
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Bad request syntax or unsupported method"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Требуется вход"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Доступ запрещён"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Объект не найден"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Ошибка проверки данных"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Внутренняя ошибка"
-          }
-        },
-        "summary": "AnalyticsFunnel",
-        "tags": [
-          "analytics"
-        ]
-      }
-    },
-    "/v1/spaces/{space}/analytics/proxy-quality": {
-      "get": {
-        "deprecated": false,
-        "operationId": "V1SpacesAnalyticsProxyQualityAnalyticsProxyQuality",
-        "parameters": [
-          {
-            "deprecated": false,
-            "in": "path",
-            "name": "space",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "start",
-            "required": true,
-            "schema": {
-              "format": "date-time",
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "end",
-            "required": true,
-            "schema": {
-              "format": "date-time",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProxyQualityResponse"
-                }
-              }
-            },
-            "description": "Request fulfilled, document follows",
-            "headers": {}
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "description": "Validation Exception",
-                  "properties": {
-                    "detail": {
-                      "type": "string"
-                    },
-                    "extra": {
-                      "additionalProperties": {},
-                      "type": [
-                        "null",
-                        "object",
-                        "array"
-                      ]
-                    },
-                    "status_code": {
-                      "type": "integer"
-                    }
-                  },
-                  "required": [
-                    "detail",
-                    "status_code"
-                  ],
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Bad request syntax or unsupported method"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Требуется вход"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Доступ запрещён"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Объект не найден"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Ошибка проверки данных"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Внутренняя ошибка"
-          }
-        },
-        "summary": "AnalyticsProxyQuality",
-        "tags": [
-          "analytics"
-        ]
-      }
-    },
-    "/v1/spaces/{space}/analytics/series": {
-      "post": {
-        "deprecated": false,
-        "operationId": "V1SpacesAnalyticsSeriesAnalyticsSeries",
-        "parameters": [
-          {
-            "deprecated": false,
-            "in": "path",
-            "name": "space",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AnalyticsSeriesRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AnalyticsSeriesResponse"
-                }
-              }
-            },
-            "description": "Request fulfilled, document follows",
-            "headers": {}
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "description": "Validation Exception",
-                  "properties": {
-                    "detail": {
-                      "type": "string"
-                    },
-                    "extra": {
-                      "additionalProperties": {},
-                      "type": [
-                        "null",
-                        "object",
-                        "array"
-                      ]
-                    },
-                    "status_code": {
-                      "type": "integer"
-                    }
-                  },
-                  "required": [
-                    "detail",
-                    "status_code"
-                  ],
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Bad request syntax or unsupported method"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Требуется вход"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Доступ запрещён"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Объект не найден"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Ошибка проверки данных"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Внутренняя ошибка"
-          }
-        },
-        "summary": "AnalyticsSeries",
-        "tags": [
-          "analytics"
-        ]
-      }
-    },
-    "/v1/spaces/{space}/analytics/time-to": {
-      "get": {
-        "deprecated": false,
-        "operationId": "V1SpacesAnalyticsTimeToAnalyticsTimeTo",
-        "parameters": [
-          {
-            "deprecated": false,
-            "in": "path",
-            "name": "space",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "start",
-            "required": true,
-            "schema": {
-              "format": "date-time",
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "end",
-            "required": true,
-            "schema": {
-              "format": "date-time",
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "metric",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "service",
-            "required": false,
-            "schema": {
-              "oneOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TimeToResponse"
-                }
-              }
-            },
-            "description": "Request fulfilled, document follows",
-            "headers": {}
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "description": "Validation Exception",
-                  "properties": {
-                    "detail": {
-                      "type": "string"
-                    },
-                    "extra": {
-                      "additionalProperties": {},
-                      "type": [
-                        "null",
-                        "object",
-                        "array"
-                      ]
-                    },
-                    "status_code": {
-                      "type": "integer"
-                    }
-                  },
-                  "required": [
-                    "detail",
-                    "status_code"
-                  ],
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Bad request syntax or unsupported method"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Требуется вход"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Доступ запрещён"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Объект не найден"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Ошибка проверки данных"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Внутренняя ошибка"
-          }
-        },
-        "summary": "AnalyticsTimeTo",
-        "tags": [
-          "analytics"
-        ]
-      }
-    },
-    "/v1/spaces/{space}/analytics/utilization": {
-      "get": {
-        "deprecated": false,
-        "operationId": "V1SpacesAnalyticsUtilizationAnalyticsUtilization",
-        "parameters": [
-          {
-            "deprecated": false,
-            "in": "path",
-            "name": "space",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "start",
-            "required": true,
-            "schema": {
-              "format": "date-time",
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "end",
-            "required": true,
-            "schema": {
-              "format": "date-time",
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "service",
-            "required": false,
-            "schema": {
-              "oneOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UtilizationResponse"
-                }
-              }
-            },
-            "description": "Request fulfilled, document follows",
-            "headers": {}
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "description": "Validation Exception",
-                  "properties": {
-                    "detail": {
-                      "type": "string"
-                    },
-                    "extra": {
-                      "additionalProperties": {},
-                      "type": [
-                        "null",
-                        "object",
-                        "array"
-                      ]
-                    },
-                    "status_code": {
-                      "type": "integer"
-                    }
-                  },
-                  "required": [
-                    "detail",
-                    "status_code"
-                  ],
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Bad request syntax or unsupported method"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Требуется вход"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Доступ запрещён"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Объект не найден"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Ошибка проверки данных"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Внутренняя ошибка"
-          }
-        },
-        "summary": "AnalyticsUtilization",
-        "tags": [
-          "analytics"
-        ]
-      }
-    },
     "/v1/spaces/{space}/events": {
       "get": {
         "deprecated": false,
@@ -11596,110 +9942,6 @@
         "summary": "EventDetail",
         "tags": [
           "events"
-        ]
-      }
-    },
-    "/v1/spaces/{space}/fields/rebuild-hours": {
-      "post": {
-        "deprecated": false,
-        "operationId": "V1SpacesFieldsRebuildHoursRebuildHours",
-        "parameters": [
-          {
-            "deprecated": false,
-            "in": "path",
-            "name": "space",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RebuildHoursRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RebuildHoursResponse"
-                }
-              }
-            },
-            "description": "Request fulfilled, document follows",
-            "headers": {}
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Некорректный запрос"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Требуется вход"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Доступ запрещён"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Объект не найден"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Ошибка проверки данных"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Внутренняя ошибка"
-          }
-        },
-        "summary": "RebuildHours",
-        "tags": [
-          "fields"
         ]
       }
     },
@@ -18650,182 +16892,6 @@
         "summary": "Fields",
         "tags": [
           "catalog"
-        ]
-      }
-    },
-    "/v1/spaces/{space}/services/{service}/fields/{key}/series": {
-      "get": {
-        "deprecated": false,
-        "operationId": "V1SpacesServicesFieldsKeySeriesSeries",
-        "parameters": [
-          {
-            "deprecated": false,
-            "in": "path",
-            "name": "space",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "deprecated": false,
-            "in": "path",
-            "name": "service",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "deprecated": false,
-            "in": "path",
-            "name": "key",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "start",
-            "required": true,
-            "schema": {
-              "format": "date-time",
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "end",
-            "required": true,
-            "schema": {
-              "format": "date-time",
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "mode",
-            "required": false,
-            "schema": {
-              "default": "increase",
-              "enum": [
-                "increase",
-                "balance"
-              ],
-              "type": "string"
-            }
-          },
-          {
-            "allowEmptyValue": false,
-            "allowReserved": false,
-            "deprecated": false,
-            "in": "query",
-            "name": "bucket",
-            "required": false,
-            "schema": {
-              "default": "hour",
-              "enum": [
-                "hour",
-                "day"
-              ],
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/FieldSeriesResponse"
-                }
-              }
-            },
-            "description": "Request fulfilled, document follows",
-            "headers": {
-              "Cache-Control": {
-                "deprecated": false,
-                "required": false,
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Некорректный запрос"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Требуется вход"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Доступ запрещён"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Объект не найден"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Ошибка проверки данных"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Внутренняя ошибка"
-          }
-        },
-        "summary": "Series",
-        "tags": [
-          "fields"
         ]
       }
     },

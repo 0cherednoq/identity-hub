@@ -36,12 +36,6 @@ class FieldAggregateRequest(_Request):
         return tuple(Measure(item.field, item.action) for item in self.measures)
 
 
-class RebuildHoursRequest(_Request):
-    start: datetime
-    end: datetime
-    force: bool = False
-
-
 class MeasureResultResponse(SectionResponse):
     value: Decimal | int | datetime | date | None
     with_value: int
@@ -74,30 +68,3 @@ class FieldHistoryEntryResponse(SectionResponse):
 class FieldHistoryResponse(SectionResponse):
     items: tuple[FieldHistoryEntryResponse, ...]
     next_cursor: str | None
-
-
-class FieldBalanceResponse(SectionResponse):
-    standing: str
-    accounts: int
-    total: Decimal
-    minimum: Decimal
-    maximum: Decimal
-
-
-class FieldSeriesPointResponse(SectionResponse):
-    start: datetime
-    value: Decimal | None
-    increase: Decimal | None
-    decrease: Decimal | None
-    changes: int | None
-    accounts: int | None
-    standings: tuple[FieldBalanceResponse, ...]
-    taken_at: datetime | None
-
-
-class FieldSeriesResponse(SectionResponse):
-    points: tuple[FieldSeriesPointResponse, ...]
-
-
-class RebuildHoursResponse(SectionResponse):
-    rows: int

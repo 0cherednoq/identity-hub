@@ -14,16 +14,13 @@ EXPECTED_TABLES = {
     "ih_spaces", "ih_services",
     "ih_identities", "ih_region_states", "ih_identity_links", "ih_identity_data", "ih_field_changes",
     "ih_credentials", "ih_login_retry", "ih_sessions", "ih_challenges", "ih_verifications",
-    "ih_leases", "ih_lease_history", "ih_lease_logs",
+    "ih_leases", "ih_lease_history", "ih_proxy_documents", "ih_lease_logs",
     "ih_quota_usage", "ih_throttle_state", "ih_throttle_recovery", "ih_operation_keys",
     "ih_proxies", "ih_bindings", "ih_proxy_groups", "ih_proxy_allocations", "ih_service_proxy_policies",
     "ih_events", "ih_event_cursors",
     "ih_webhook_endpoints", "ih_webhook_deliveries",
     "ih_notification_channels", "ih_notification_rules", "ih_notifications",
     "ih_import_runs", "ih_import_items", "ih_acceptance", "ih_provider_operations",
-    "ih_stats_rollup", "ih_stats_metric_batches",
-    "ih_state_snapshots", "ih_state_snapshot_coverage",
-    "ih_field_hours", "ih_field_hour_coverage", "ih_field_samples", "ih_field_sample_coverage",
     "ih_service_views",
 }  # fmt: skip
 
@@ -51,12 +48,8 @@ EXPECTED_INDEXES = {
     "ix_ih_provider_operations_claim",
     "ix_ih_lease_history_space_released",
     "ix_ih_lease_history_space_holder_acquired",
-    "ix_ih_events_identity_type_occurred",
-    "ix_ih_stats_rollup_series",
-    "ix_ih_stats_rollup_minute_retention",
-    "ix_ih_state_snapshots_series",
-    "ix_ih_field_hours_space_hour",
-    "ix_ih_field_samples_coverage",
+    "ix_ih_events_identity_type",
+    "ix_ih_events_lease",
 }
 
 

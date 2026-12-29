@@ -172,13 +172,6 @@ def create_app(hub: IdentityHub) -> FastAPI:
 | `POST /v1/spaces/create` | Создание пространства | `overview` |
 | `PATCH /v1/spaces/{space}` | Название и часовой пояс пространства | `overview` |
 | `GET /v1/background` | Снимок фоновых процессов | `overview` |
-| `POST /v1/spaces/{space}/analytics/series` | Временной ряд с группировкой и фильтрами | `analytics` |
-| `GET /v1/spaces/{space}/analytics/funnel` | Воронка | `analytics` |
-| `GET /v1/spaces/{space}/analytics/time-to` | Время до события | `analytics` |
-| `GET /v1/spaces/{space}/analytics/cohorts` | Когорты | `analytics` |
-| `GET /v1/spaces/{space}/analytics/ban-rate` | Доля банов | `analytics` |
-| `GET /v1/spaces/{space}/analytics/utilization` | Загрузка парка и тепловая карта | `analytics` |
-| `GET /v1/spaces/{space}/analytics/proxy-quality` | Качество прокси | `analytics` |
 | `GET /v1/geo` | Сведения о базе стран и ссылка на DB-IP | `geo` |
 | `POST /v1/geo/download` | Скачивание DB-IP Lite и замена базы | `geo` |
 | `POST /v1/geo/upload` | Загрузка своего файла базы | `geo` |
@@ -204,8 +197,6 @@ def create_app(hub: IdentityHub) -> FastAPI:
 | `POST /v1/spaces/{space}/services/{service}/proxies/replace-down` | «Заменить сейчас»: расчёт и выполнение | `proxies` |
 | `POST /v1/spaces/{space}/services/{service}/accounts/aggregate` | Итоги полей по отобранным аккаунтам | `fields` |
 | `GET /v1/spaces/{space}/accounts/{id}/fields/{key}/history` | Страница истории поля аккаунта | `fields` |
-| `GET /v1/spaces/{space}/services/{service}/fields/{key}/series` | Ряд прироста или остатка поля | `fields` |
-| `POST /v1/spaces/{space}/fields/rebuild-hours` | Ручной пересчёт приростов за период | `fields` |
 | `GET, PUT, DELETE /v1/services/{service}/view` | Вид списка аккаунтов: итоговый, запись и сброс части | `views` |
 
 По умолчанию включены все разделы. Передайте `include={"catalog"}`, чтобы включить
@@ -507,22 +498,13 @@ UUID перед выполнением. Проверка ожидаемой ре
 аренды сейчас), `acquired` (взятые за период) и `last_acquired_at`. Пулы объявляет код воркеров,
 поэтому пул, по которому за период не было аренд, в списке не виден.
 
-## Аналитика
+## Почасовая аналитика
 
-Все отчёты требуют `read`. Передайте `start` и `end` в ISO 8601 с часовым поясом.
-Для `POST /series` в теле нужны также `metric` и `bucket_size` из `1m`, `1h`, `1d`.
-`group_by` группирует ряд, а `dimensions` задаёт фильтры по измерениям. Пример метрики —
-`identities.added` с группировкой по `service`. Ряды читаются из готовых rollups.
+В `GET /v1/me` поле `analytics` сообщает `off` или `hourly`. Только при включении раздела с `analytics="hourly"` доступен `GET /v1/spaces/{space}/analytics/hourly/{service}`. Требуется право `read`. [Формат, окна и ошибки](../admin/ANALYTICS.md).
 
-Для остальных отчётов передайте период и дополнительные параметры в URL.
-`time-to` требует `metric`, например `added_to_banned`. Для `ban-rate` укажите
-`group_by` из `service`, `batch`, `tag`, `proxy_pool`. Для `cohorts` повторяйте
-параметр `offsets` для каждого смещения в днях. `funnel`, `time-to`, `cohorts`,
-`ban-rate` и `utilization` принимают необязательный `service`.
+## Поля: итоги и история
 
-## Поля: итоги, история и ряды
-
-Раздел `fields` включён по умолчанию. Чтение требует `read`, пересчёт требует `write`.
+Раздел `fields` включён по умолчанию. Чтение требует `read`.
 Префикс ниже — `/v1/spaces/{space}`. Ключ поля в адресе пишется как в каталоге, например
 `data.farm.wallet.coins`: точки входят в ключ и не делят путь.
 
@@ -552,18 +534,6 @@ UUID перед выполнением. Проверка ожидаемой ре
 У записи есть `changed_at`, `kind` (`initial`, `change`, `correction`, `removed`), `old`, `new`,
 `delta`, `actor`, `lease_id` и `reason`. Числа приходят строкой. Поле без истории даёт 422,
 аккаунт другого пространства 404.
-
-`GET /services/{service}/fields/{key}/series` принимает `start` и `end` с часовым поясом,
-`mode` (`increase` по умолчанию или `balance`) и `bucket` (`hour` по умолчанию или `day`).
-Ответ содержит до 1000 точек `points` от старых к новым. У точки есть `start`, `value`,
-`increase`, `decrease`, `changes` для прироста и `accounts`, `standings`, `taken_at` для
-остатка. Если за интервал нет пересчитанного часа или среза, `value` равно `null`, а не нулю.
-Сутки считаются в часовом поясе пространства, смысл режимов описан у
-[`space.fields.series`](03-accounts.md#приросты-и-остатки).
-
-`POST /fields/rebuild-hours` принимает `start`, `end` с часовым поясом и `force` (по умолчанию
-`false`) и пересчитывает приросты полей пространства за период из журнала. Ответ содержит
-число строк итогов `rows`. Период старше срока хранения журнала без `force: true` даёт 422.
 
 ## Прокси
 
