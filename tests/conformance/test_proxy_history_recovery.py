@@ -24,6 +24,21 @@ async def _lose_current(hub, leases, sessions):
             )
 
 
+async def _reopen_history(session, lease):
+    # Open history owns the original request inline. Only closed rows can reference
+    # a packed document (0058). Recreate the lost lease without losing its request.
+    await session.execute(
+        update(LeaseHistoryRecord)
+        .where(LeaseHistoryRecord.lease_id == lease.lease_id)
+        .values(
+            released_at=None,
+            end_reason=None,
+            proxy_request=lease._row.proxy_request,
+            proxy_request_id=None,
+        )
+    )
+
+
 async def _history(space, lease):
     async with space._tx() as tx:
         return next(
@@ -96,11 +111,7 @@ async def test_previous_history_never_closes_new_live_use_of_same_binding(
         )
     else:
         async with backend_sessionmaker.begin() as session:
-            await session.execute(
-                update(LeaseHistoryRecord)
-                .where(LeaseHistoryRecord.lease_id == old.lease_id)
-                .values(released_at=None, end_reason=None)
-            )
+            await _reopen_history(session, old)
     assert await hub_under_test._proxy_recovery.close_orphan_history(space, limit=10) == 1
     assert (await _history(space, old)).end_reason == "lost"
     assert (await _history(space, current)).released_at is None
@@ -165,11 +176,7 @@ async def test_orphan_history_survives_deleted_identity_without_recreating_it(
         )
     else:
         async with backend_sessionmaker.begin() as session:
-            await session.execute(
-                update(LeaseHistoryRecord)
-                .where(LeaseHistoryRecord.lease_id == old.lease_id)
-                .values(released_at=None, end_reason=None)
-            )
+            await _reopen_history(session, old)
     assert await hub_under_test._proxy_recovery.close_orphan_history(space, limit=10) == 1
     events = await space.admin.event_page(filters=EventFilters(type="lease.lost", include_journal=True))
     assert events.items[0].identity_id is None and events.items[0].lease_id == old.lease_id
