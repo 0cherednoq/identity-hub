@@ -21,6 +21,7 @@ from pydantic import BaseModel
 
 from identity_hub._ids import new_id
 from identity_hub._space import logger, require_actor_and_reason
+from identity_hub.clock import FakeClock
 from identity_hub.context import LeaseContext, _current
 from identity_hub.diagnostics import DiagnosticPolicy
 from identity_hub.domain.credentials import ACTIVE, is_expired, session_event_data, session_mode
@@ -418,6 +419,10 @@ class Lease(Generic[TCreds, TSession]):  # noqa: UP046 - defaults preserve unpar
             try:
                 # одна попытка не забирает весь остаток: зависший запрос оставляет время на повтор
                 budget = min(self._deadline() - sent_at, max(interval, HEARTBEAT_MIN_BUDGET))
+                # A jump of the virtual clock can consume the whole budget before the
+                # task gets a turn. Keep a real I/O timeout above the Windows timer tick.
+                if isinstance(clock, FakeClock):
+                    budget = max(budget, HEARTBEAT_MIN_BUDGET)
                 renewal = await asyncio.wait_for(self._extend(), timeout=max(0.001, budget))
             except asyncio.CancelledError:
                 raise

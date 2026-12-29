@@ -1,7 +1,7 @@
 # 10. События и уведомления
 
 Каждое значимое изменение пишется в журнал событий в той же транзакции, что и само изменение.
-Журнал обслуживает подписчиков, вебхуки и Telegram-уведомления. Выдачу и штатное завершение аренды смотрите в истории аренд. Для них отдельные события больше не создаются. Сборщик сводок читает подтверждённые данные независимо от диспетчера.
+Журнал обслуживает подписчиков, вебхуки и Telegram-уведомления. Выдачу и штатное завершение аренды смотрите в истории аренд. Для них отдельные события больше не создаются. Типы `lease.acquired` и `lease.released` остаются в каталоге для чтения ранее записанного журнала. Сборщик сводок читает подтверждённые данные независимо от диспетчера.
 Для `identity.login.failed` берите `event.proxy_id` из события. Если попытка шла без прокси или контекст неизвестен, поле пустое. Текущая привязка могла измениться, а история аренды к моменту повтора уже удалена.
 
 Доставка — **at-least-once**: обработчик может получить событие повторно, дедуплицируйте по
@@ -168,9 +168,11 @@ for worker in hub.workers:                       # dispatch, maintenance, reconc
 | `identity.unlinked` | `linked_identity_id`, `reason`, `role` |
 | `identity.updated` | `fields`, `labels`, `tags` |
 | `identity.verification.changed` | `actor`, `attempts`, `code`, `from`, `key`, `raw_status`, `reason`, `region`, `source`, `to`, `until` |
+| `lease.acquired` | `exclusive`, `fencing`, `holder`, `pool`, `purpose`, `ref` |
 | `lease.expired` | `error`, `expired_at`, `fencing`, `holder`, `pool`, `purpose`, `reason`, `ref` |
 | `lease.failed` | `error`, `pool`, `purpose`, `reason`, `ref` |
 | `lease.lost` | `error`, `pool`, `purpose`, `reason`, `ref` |
+| `lease.released` | `error`, `pool`, `purpose`, `reason`, `ref` |
 | `lease.revoked` | `holder`, `pool`, `reason` |
 | `lease.yield_requested` | `holder`, `pool`, `priority`, `requested_priority` |
 | `operation.failed` | `blame`, `code`, `error`, `kind` |

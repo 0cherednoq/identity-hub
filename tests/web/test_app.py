@@ -166,6 +166,7 @@ async def test_openapi(memory_hub, api_client, enabled):
         assert root.json() == document
         assert set(document["paths"]) == {"/v1/me"}
         assert set(document["components"]["schemas"]["MeResponse"]["properties"]) == {
+            "analytics",
             "name",
             "permissions",
             "spaces",
