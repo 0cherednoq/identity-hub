@@ -129,7 +129,7 @@ async def test_cleanup_removes_expired_windows_and_old_retained_rows(
         )
         await session.execute(update(LeaseHistoryRecord).values(released_at=old))
         await session.execute(update(EventRecord).values(occurred_at=old))
-        await session.execute(update(WebhookDeliveryRecord).values(created_at=old))
+        await session.execute(update(WebhookDeliveryRecord).values(created_at=old, delivered_at=old))
         await session.execute(
             insert(ImportRunRecord).values(
                 space_id=ref.id,

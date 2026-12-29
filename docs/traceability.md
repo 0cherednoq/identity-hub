@@ -44,7 +44,7 @@
 | FR-6.1 | `tests/pg/test_pool_pick.py::test_tags_labels_profile_among` |
 | FR-6.2 | `tests/pg/test_lease_lifecycle.py::test_heartbeat_extends_and_release_closes` |
 | FR-6.3 | `tests/pg/test_lease_lifecycle.py::test_lost_before_ttl_when_heartbeat_fails` |
-| FR-6.4 | `tests/pg/test_acquire.py::test_acquire_writes_lease_history_and_event` |
+| FR-6.4 | `tests/pg/test_acquire.py::test_acquire_writes_lease_history_only` |
 | FR-6.5 | `tests/pg/test_acquire.py::test_idempotency_key_returns_same_lease` |
 | FR-6.6 | `tests/pg/test_acquire.py::test_shared_mode_does_not_block`, `tests/pg/test_acquire.py::test_shared_parallel_leases_keep_writing` |
 | FR-6.7 | `tests/pg/test_cards.py::test_lease_history_and_stats` |
@@ -117,7 +117,7 @@
 | G-2.3 | `tests/pg/test_operation.py::test_quota_not_rolled_back_by_user_exception` |
 | G-2.4 | `tests/unit/test_service.py::test_quota_windows_follow_date_bin` |
 | G-4.1 | `tests/pg/test_state.py::test_observation_writes_region_denormalizes_and_emits` |
-| G-4.2 | `tests/pg/test_acquire.py::test_acquire_writes_lease_history_and_event` |
+| G-4.2 | `tests/pg/test_acquire.py::test_acquire_writes_lease_history_only` |
 | G-4.3 | `tests/pg/test_register.py::test_register_in_user_transaction` |
 | G-4.4 | `tests/pg/test_import.py::test_import_mixed_batch_and_repeat` |
 | G-5.1 | `tests/pg/test_outbox.py::test_rollback_drops_events` |

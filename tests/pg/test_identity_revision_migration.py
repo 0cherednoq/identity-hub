@@ -72,7 +72,7 @@ async def test_backfill_keeps_seen_revisions(db: AsyncEngine, schema: str) -> No
 
 
 async def test_downgrade_drops_revision_columns(db: AsyncEngine, schema: str) -> None:
-    await migrate(db, db_schema=schema)
+    await migrate(db, db_schema=schema, revision="0056")
 
     async with db.begin() as conn:
         await conn.run_sync(lambda sync_conn: command.downgrade(alembic_config(schema, sync_conn), "0016"))

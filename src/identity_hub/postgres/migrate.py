@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import TYPE_CHECKING
 
@@ -84,7 +85,13 @@ async def migrate(engine: AsyncEngine, *, db_schema: str | None = None, revision
 
     async with engine.connect() as conn:
         # одна миграция на схему за раз; блокировка на сессию переживает commit отдельных ревизий
-        await conn.execute(text(f"SELECT pg_advisory_lock({_LOCK_KEY})"), lock)
+        # Waiting inside pg_advisory_lock keeps a snapshot that can block the
+        # owner's CREATE INDEX CONCURRENTLY. End each unsuccessful transaction
+        # before sleeping, without releasing the successful session-level lock.
+        acquire = text(f"SELECT pg_try_advisory_lock({_LOCK_KEY})")
+        while not await conn.scalar(acquire, lock):
+            await conn.rollback()
+            await asyncio.sleep(0.1)
         search_path: str | None = None
         try:
             if db_schema is not None:

@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from identity_hub import IdentityHub
-from identity_hub.postgres.migrate import SCHEMA_HEAD, alembic_config, migrate
+from identity_hub.postgres.migrate import alembic_config, migrate
 from tests.fixtures.api import register
 from tests.fixtures.services import FAKE_TG
 
@@ -153,20 +153,24 @@ async def test_downgrade_requires_disabling_empty_managed_group(
     db: AsyncEngine, allocation_schema: str
 ) -> None:
     schema = allocation_schema
-    await migrate(db, db_schema=schema)
-    hub = IdentityHub(
-        async_sessionmaker(db, expire_on_commit=False),
-        services=[FAKE_TG],
-        db_schema=schema,
-    )
-    await hub.start()
-    space = hub.space("switch", create=True)
-    await space.proxies.configure_group("g", capacity_accounting="allocations", actor="ops", reason="enable")
+    await migrate(db, db_schema=schema, revision="0045")
+    async with db.begin() as conn:
+        await conn.execute(text(f'SET LOCAL search_path TO "{schema}", public'))
+        await conn.execute(
+            text("INSERT INTO ih_spaces (id, slug, title) VALUES (gen_random_uuid(), 's', 'S')")
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO ih_proxy_groups (space_id, name, capacity_accounting) "
+                "SELECT id, 'g', 'allocations' FROM ih_spaces"
+            )
+        )
     with pytest.raises(RuntimeError, match="switch groups to bindings"):
         async with db.begin() as conn:
             await conn.run_sync(lambda sync: command.downgrade(alembic_config(schema, sync), "0044"))
-    await space.proxies.configure_group("g", capacity_accounting="bindings", actor="ops", reason="disable")
     async with db.begin() as conn:
+        await conn.execute(text(f'SET LOCAL search_path TO "{schema}", public'))
+        await conn.execute(text("UPDATE ih_proxy_groups SET capacity_accounting = 'bindings'"))
         await conn.run_sync(lambda sync: command.downgrade(alembic_config(schema, sync), "0044"))
     async with db.connect() as conn:
         assert (
@@ -211,16 +215,36 @@ async def test_active_foreign_keys_and_retained_tombstones_survive_resource_dele
             )
         ).one()
         assert tuple(refs) == (None, None)
+
+
+async def test_downgrade_requires_cleaning_retained_tombstones(
+    db: AsyncEngine, allocation_schema: str
+) -> None:
+    schema = allocation_schema
+    await migrate(db, db_schema=schema, revision="0046")
+    allocation_id = uuid4()
+    async with db.begin() as conn:
+        await conn.execute(text(f'SET LOCAL search_path TO "{schema}", public'))
+        await conn.execute(
+            text("INSERT INTO ih_spaces (id, slug, title) VALUES (gen_random_uuid(), 's', 'S')")
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO ih_proxy_allocations (id, space_id, identity_id, proxy_id, state, ended_at) "
+                "SELECT :id, id, gen_random_uuid(), gen_random_uuid(), 'released', now() FROM ih_spaces"
+            ),
+            {"id": allocation_id},
+        )
     with pytest.raises(RuntimeError, match="retained tombstones"):
         async with db.begin() as conn:
             await conn.run_sync(lambda sync: command.downgrade(alembic_config(schema, sync), "0045"))
     async with db.begin() as conn:
         assert (
             await conn.execute(text(f'SELECT version_num FROM "{schema}".ih_alembic_version'))
-        ).scalar_one() == SCHEMA_HEAD
+        ).scalar_one() == "0046"
         # Имитация явного retention после исчезновения всех ссылок, не часть downgrade.
         await conn.execute(
-            text(f'DELETE FROM "{schema}".ih_proxy_allocations WHERE id = :id'), {"id": allocation.id}
+            text(f'DELETE FROM "{schema}".ih_proxy_allocations WHERE id = :id'), {"id": allocation_id}
         )
         await conn.run_sync(lambda sync: command.downgrade(alembic_config(schema, sync), "0045"))
     await migrate(db, db_schema=schema)
